@@ -277,7 +277,13 @@ pub unsafe extern "efiapi" fn start_image(
         drop(unsafe { Box::from_raw(jump) });
         return Status::INVALID_PARAMETER;
     };
+    // An image that returns or exits at a raised TPL leaves the firmware at the TPL it started
+    // the image at, as edk2 does.
+    let tpl = super::events::current_tpl();
     let status = unsafe { cardea_call_image(entry, handle, tables::system_table(), jump) };
+    if super::events::current_tpl() != tpl {
+        super::events::restore_tpl(tpl);
+    }
     drop(unsafe { Box::from_raw(jump) });
     let (data, subsystem) = IMAGES.with(|v| {
         v.iter()

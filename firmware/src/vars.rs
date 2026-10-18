@@ -66,12 +66,15 @@ pub fn init(m: &Machine) {
     };
     let Some(nv) = open_or_format(nv_buf) else {
         println!("cardea: the variable store is unusable");
+        runtime::withdraw_variable_services();
         return;
     };
     let Some(vbuf) = region(efi::RUNTIME_SERVICES_DATA, VOLATILE_SIZE) else {
+        runtime::withdraw_variable_services();
         return;
     };
     let Ok(volatile) = VarStore::format(vbuf, HeaderFormat::Authenticated) else {
+        runtime::withdraw_variable_services();
         return;
     };
     STORES.set(Some(Stores { nv, volatile }));
@@ -149,14 +152,15 @@ pub unsafe fn get(
         Some(Err(e)) => status(e),
         Some(Ok((a, len))) => unsafe {
             *size = len;
+            // The attributes come back with BUFFER_TOO_SMALL too (UEFI 2.10 §8.2.1).
+            if !attrs.is_null() {
+                *attrs = a;
+            }
             if len > have {
                 return Status::BUFFER_TOO_SMALL;
             }
             if len > 0 && data.is_null() {
                 return Status::INVALID_PARAMETER;
-            }
-            if !attrs.is_null() {
-                *attrs = a;
             }
             Status::SUCCESS
         },

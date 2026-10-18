@@ -24,7 +24,8 @@ SECTIONS
         *(.text .text.*)
     }
 
-    . = ALIGN(4096);
+    /* Runtime code and data each start on a 64 KiB runtime granule (UEFI 2.10 §2.3.6.1). */
+    . = ALIGN(65536);
     __text_end = .;
 
     .rodata : AT(ADDR(.rodata) - RAM_BASE) {
@@ -51,6 +52,7 @@ SECTIONS
     __stack_bottom = .;
     . += 0x40000;
     __stack_top = .;
+    . = ALIGN(65536);
     __firmware_end = .;
 
     /DISCARD/ : {

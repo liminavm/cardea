@@ -287,6 +287,16 @@ pub static mut RUNTIME_SERVICES: efi::RuntimeServices = efi::RuntimeServices {
     query_variable_info,
 };
 
+/// The variable store could not be set up: tell the OS not to use the variable services.
+pub fn withdraw_variable_services() {
+    unsafe {
+        RT_PROPERTIES.runtime_services_supported &= !(efi::RT_SUPPORTED_GET_VARIABLE
+            | efi::RT_SUPPORTED_GET_NEXT_VARIABLE_NAME
+            | efi::RT_SUPPORTED_SET_VARIABLE
+            | efi::RT_SUPPORTED_QUERY_VARIABLE_INFO);
+    }
+}
+
 /// What the runtime services support, for the OS (EFI_RT_PROPERTIES_TABLE).
 pub static mut RT_PROPERTIES: efi::RtPropertiesTable = efi::RtPropertiesTable {
     version: efi::RT_PROPERTIES_TABLE_VERSION,

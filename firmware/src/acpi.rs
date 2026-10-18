@@ -96,14 +96,20 @@ pub fn install(m: &Machine, logo: Option<(u64, u32, u32)>) {
     if let Some(w) = m.acpi_tables
         && let Some(_) = rsdp(w.base, w.size)
     {
-        mem::MEMORY.with(|mm| {
-            let _ = mm.map.add(
+        // Outside RAM, so it joins the map; were it ever inside, the OS would reuse it.
+        let added = mem::MEMORY.with(|mm| {
+            mm.map.add(
                 w.base,
                 mem::pages_for(w.size),
                 efi::ACPI_RECLAIM_MEMORY,
                 efi::MEMORY_WB,
-            );
+            )
         });
+        if added.is_err() {
+            println!("cardea: the ACPI window overlaps memory; not handing the tables over");
+            tables::install_config_table(efi::DTB_TABLE_GUID, m.fdt.base as *mut _);
+            return;
+        }
         if let Some((image, x, y)) = logo
             && let Some(t) = bgrt(image, x, y)
             && !append_table(w.base, t)

@@ -15,6 +15,23 @@ use r_efi::efi;
 use crate::sync::Global;
 
 pub const PAGE: u64 = 4096;
+
+/// AArch64 UEFI (2.10 §2.3.6.1) puts runtime-services and ACPI memory in 64 KiB-aligned,
+/// 64 KiB-sized ranges, so an OS with 16 or 64 KiB pages can map them without sharing a page
+/// with memory it reclaims.
+pub const RUNTIME_GRANULE: u64 = 64 * 1024;
+const GRANULE_PAGES: u64 = RUNTIME_GRANULE / PAGE;
+
+/// Whether memory of this type is allocated in runtime granules.
+pub fn granular(kind: u32) -> bool {
+    matches!(
+        kind,
+        efi::RUNTIME_SERVICES_CODE
+            | efi::RUNTIME_SERVICES_DATA
+            | efi::ACPI_RECLAIM_MEMORY
+            | efi::ACPI_MEMORY_NVS
+    )
+}
 const MAX_DESCRIPTORS: usize = 1024;
 
 /// Attributes of RAM: every cacheability the OS may choose.
@@ -205,6 +222,36 @@ impl MemoryMap {
         if pages == 0 {
             return Err(Error::InvalidParameter);
         }
+        if granular(kind) {
+            let pages = pages.next_multiple_of(GRANULE_PAGES);
+            return match how {
+                efi::ALLOCATE_ADDRESS if !addr.is_multiple_of(RUNTIME_GRANULE) => {
+                    Err(Error::InvalidParameter)
+                }
+                efi::ALLOCATE_ADDRESS => {
+                    self.retype(addr, pages, efi::CONVENTIONAL_MEMORY, kind)?;
+                    Ok(addr)
+                }
+                efi::ALLOCATE_ANY_PAGES => self.allocate_aligned(kind, pages, RUNTIME_GRANULE),
+                efi::ALLOCATE_MAX_ADDRESS => {
+                    let size = pages * PAGE;
+                    let start = self
+                        .regions()
+                        .iter()
+                        .rev()
+                        .filter(|r| r.kind == efi::CONVENTIONAL_MEMORY)
+                        .find_map(|r| {
+                            let top = r.end().min(addr.saturating_add(1));
+                            let s = top.checked_sub(size)? & !(RUNTIME_GRANULE - 1);
+                            (s >= r.start).then_some(s)
+                        })
+                        .ok_or(Error::OutOfResources)?;
+                    self.retype(start, pages, efi::CONVENTIONAL_MEMORY, kind)?;
+                    Ok(start)
+                }
+                _ => Err(Error::InvalidParameter),
+            };
+        }
         let size = pages * PAGE;
         let start = match how {
             efi::ALLOCATE_ADDRESS => {
@@ -245,6 +292,14 @@ impl MemoryMap {
         if pages == 0 || !align.is_power_of_two() || align < PAGE {
             return Err(Error::InvalidParameter);
         }
+        let (pages, align) = if granular(kind) {
+            (
+                pages.next_multiple_of(GRANULE_PAGES),
+                align.max(RUNTIME_GRANULE),
+            )
+        } else {
+            (pages, align)
+        };
         let size = pages * PAGE;
         let start = self
             .regions()
@@ -287,6 +342,18 @@ impl MemoryMap {
             efi::CONVENTIONAL_MEMORY | efi::MEMORY_MAPPED_IO | efi::RESERVED_MEMORY_TYPE
         ) || r.attrs & efi::MEMORY_WB == 0
         {
+            return Err(Error::NotFound);
+        }
+        // Runtime memory went out in whole granules, and comes back the same way.
+        let pages = if granular(r.kind) {
+            if !start.is_multiple_of(RUNTIME_GRANULE) {
+                return Err(Error::InvalidParameter);
+            }
+            pages.next_multiple_of(GRANULE_PAGES)
+        } else {
+            pages
+        };
+        if start + pages * PAGE > r.end() {
             return Err(Error::NotFound);
         }
         self.retype(start, pages, r.kind, efi::CONVENTIONAL_MEMORY)
@@ -386,10 +453,13 @@ impl Memory {
         let block = 1usize << (class + MIN_CLASS);
         let pool = self.pool(kind).ok_or(Error::OutOfResources)?;
         if pool.free[class] == 0 {
-            // Refill: split one page of this type into blocks of the class.
-            let page = self.map.allocate(efi::ALLOCATE_ANY_PAGES, kind, 1, 0)? as usize;
+            // Refill: split one page (one granule for runtime types) into blocks of the class.
+            let refill = if granular(kind) { GRANULE_PAGES } else { 1 };
+            let page =
+                self.map
+                    .allocate(efi::ALLOCATE_ANY_PAGES, kind, refill, 0)? as usize;
             let pool = self.pool(kind).ok_or(Error::OutOfResources)?;
-            let mut a = page + PAGE as usize - block;
+            let mut a = page + (refill * PAGE) as usize - block;
             loop {
                 unsafe { (a as *mut usize).write(pool.free[class]) };
                 pool.free[class] = a;

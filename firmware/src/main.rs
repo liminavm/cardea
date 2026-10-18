@@ -143,9 +143,13 @@ fn init_memory(m: &machine::Machine) {
             uefi::BOOT_SERVICES_DATA,
         );
         if let Some(size) = smbios_size() {
+            // The whole runtime granule around the tables (the device tree shares it).
+            let g = mem::RUNTIME_GRANULE;
+            let first = SMBIOS_ADDR & !(g - 1);
+            let last = (SMBIOS_ADDR + size).next_multiple_of(g);
             let _ = map.retype(
-                SMBIOS_ADDR,
-                mem::pages_for(SMBIOS_ADDR % mem::PAGE + size),
+                first,
+                (last - first) / mem::PAGE,
                 uefi::BOOT_SERVICES_DATA,
                 uefi::RUNTIME_SERVICES_DATA,
             );
@@ -172,9 +176,10 @@ fn init_memory(m: &machine::Machine) {
             );
         }
         if let Some(rtc) = m.rtc {
+            let g = mem::RUNTIME_GRANULE;
             let _ = map.add(
-                rtc,
-                1,
+                rtc & !(g - 1),
+                g / mem::PAGE,
                 uefi::MEMORY_MAPPED_IO,
                 uefi::MEMORY_UC | uefi::MEMORY_RUNTIME,
             );

@@ -28,6 +28,8 @@ pub struct EventData {
     /// Queued for its notification function (a signal event signalled while the TPL was too
     /// high to run it).
     pub queued: bool,
+    /// When it was queued: notifications of one TPL run in signal order, as edk2's queues do.
+    pub queued_at: u64,
     /// Counter deadline and, for periodic timers, the period in counter ticks.
     pub timer: Option<(u64, u64)>,
 }
@@ -92,6 +94,7 @@ pub fn create(
             context,
             group,
             signaled: false,
+            queued_at: 0,
             queued: false,
             timer: None,
         })
@@ -149,6 +152,8 @@ pub fn signal_group(group: &Guid) {
     dispatch();
 }
 
+static QUEUE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn mark_signaled(x: &mut EventData) {
     if x.signaled {
         return;
@@ -156,6 +161,7 @@ fn mark_signaled(x: &mut EventData) {
     x.signaled = true;
     if x.kind & efi::EVT_NOTIFY_SIGNAL != 0 {
         x.queued = true;
+        x.queued_at = QUEUE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -193,7 +199,7 @@ pub fn dispatch() {
                 .iter()
                 .enumerate()
                 .filter(|(_, x)| x.queued && x.tpl > cur)
-                .max_by_key(|(_, x)| x.tpl)
+                .max_by(|(_, a), (_, b)| a.tpl.cmp(&b.tpl).then(b.queued_at.cmp(&a.queued_at)))
                 .map(|(i, _)| i)?;
             let x = &mut e.list[i];
             x.queued = false;

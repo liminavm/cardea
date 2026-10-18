@@ -85,16 +85,30 @@ struct Tcg {
 static TCG: Global<Option<Tcg>> = Global::new(None);
 
 impl Tcg {
-    /// HashLogExtendEvent with digests already known.
+    /// HashLogExtendEvent with digests already known. A full log is VOLUME_FULL (the PCR was
+    /// extended), a TPM failure DEVICE_ERROR, as edk2's Tcg2Dxe reports them.
     fn extend_log(&mut self, pcr: u32, kind: u32, digests: &DigestList, data: &[u8]) -> bool {
+        self.try_extend_log(pcr, kind, digests, data) == Status::SUCCESS
+    }
+
+    fn try_extend_log(&mut self, pcr: u32, kind: u32, digests: &DigestList, data: &[u8]) -> Status {
         let tpm = &mut self.tpm;
         let r = self
             .log
             .measure_digests(pcr, kind, digests, data, |p, d| tpm.pcr_extend(p, d));
-        if let Err(e) = &r {
-            println!("cardea: TPM measurement into PCR {pcr} failed: {e:?}");
+        match r {
+            Ok(_) => Status::SUCCESS,
+            Err(e) => {
+                println!("cardea: TPM measurement into PCR {pcr} failed: {e:?}");
+                match e {
+                    cardea_tpm::MeasureError::Log(cardea_tpm::LogError::Full) => {
+                        Status::VOLUME_FULL
+                    }
+                    cardea_tpm::MeasureError::Log(_) => Status::INVALID_PARAMETER,
+                    cardea_tpm::MeasureError::Extend(_) => Status::DEVICE_ERROR,
+                }
+            }
         }
-        r.is_ok()
     }
 
     fn measure(&mut self, pcr: u32, kind: u32, data: &[u8]) -> bool {
@@ -466,16 +480,16 @@ unsafe extern "efiapi" fn hash_log_extend_event(
             DigestList::hash(t.log.banks(), to_hash)
         };
         if flags & EXTEND_ONLY != 0 {
-            return Some(t.tpm.pcr_extend(pcr, &digests).is_ok());
+            return Some(if t.tpm.pcr_extend(pcr, &digests).is_ok() {
+                Status::SUCCESS
+            } else {
+                Status::DEVICE_ERROR
+            });
         }
-        Some(t.extend_log(pcr, kind, &digests, event_data))
+        Some(t.try_extend_log(pcr, kind, &digests, event_data))
     })
     .flatten();
-    match ok {
-        Some(true) => Status::SUCCESS,
-        Some(false) => Status::DEVICE_ERROR,
-        None => Status::UNSUPPORTED,
-    }
+    ok.unwrap_or(Status::UNSUPPORTED)
 }
 
 unsafe extern "efiapi" fn submit_command(
@@ -486,6 +500,9 @@ unsafe extern "efiapi" fn submit_command(
     output: *mut u8,
 ) -> Status {
     if input.is_null() || output.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    if with(|t| in_size > t.max_command as u32).unwrap_or(true) {
         return Status::INVALID_PARAMETER;
     }
     let cmd = unsafe { core::slice::from_raw_parts(input, in_size as usize) };
