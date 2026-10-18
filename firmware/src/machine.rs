@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+//! The machine as the VMM describes it in its device tree.
+//!
+//! Read once, before the MMU and the heap exist, into fixed-size storage.
+
+use fdt::Fdt;
+
+const FDT_MAGIC: u32 = 0xd00d_feed;
+pub const MAX_VIRTIO: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+pub struct Range {
+    pub base: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Machine {
+    pub fdt: Range,
+    pub ram_start: u64,
+    pub ram_end: u64,
+    pub uart: Option<u64>,
+    pub rtc: Option<u64>,
+    pub tpm: Option<u64>,
+    /// PSCI's conduit: `hvc` under KVM and QEMU TCG, `smc` under libkrun on macOS.
+    pub psci_hvc: bool,
+    pub virtio: [Range; MAX_VIRTIO],
+    pub virtio_count: usize,
+    pub efi_vars: Option<Range>,
+    pub acpi_tables: Option<Range>,
+}
+
+pub fn looks_like_fdt(addr: u64) -> bool {
+    // libkrun and QEMU place the tree in RAM, which starts at 1 GiB on both.
+    addr >= 0x4000_0000 && addr.is_multiple_of(8) && unsafe { be32(addr) } == FDT_MAGIC
+}
+
+unsafe fn be32(addr: u64) -> u32 {
+    u32::from_be(unsafe { core::ptr::read_volatile(addr as *const u32) })
+}
+
+fn first_reg(node: fdt::node::FdtNode) -> Option<Range> {
+    let r = node.reg()?.next()?;
+    Some(Range {
+        base: r.starting_address as u64,
+        size: r.size.unwrap_or(0) as u64,
+    })
+}
+
+impl Machine {
+    pub fn from_fdt(addr: u64) -> Option<Machine> {
+        if !looks_like_fdt(addr) {
+            return None;
+        }
+        let size = unsafe { be32(addr + 4) } as usize;
+        // SAFETY: the VMM wrote `size` bytes of device tree at `addr`.
+        let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
+        let fdt = Fdt::new(bytes).ok()?;
+        let mut m = Machine {
+            fdt: Range {
+                base: addr,
+                size: size as u64,
+            },
+            ..Default::default()
+        };
+        for node in fdt.all_nodes() {
+            if node.name.starts_with("memory") && m.ram_end == 0 {
+                if let Some(r) = first_reg(node) {
+                    m.ram_start = r.base;
+                    m.ram_end = r.base + r.size;
+                }
+                continue;
+            }
+            let Some(compat) = node.compatible() else {
+                continue;
+            };
+            for c in compat.all() {
+                match c {
+                    "arm,pl011" => m.uart = m.uart.or(first_reg(node).map(|r| r.base)),
+                    "arm,pl031" => m.rtc = first_reg(node).map(|r| r.base),
+                    "tcg,tpm-tis-mmio" => m.tpm = first_reg(node).map(|r| r.base),
+                    "arm,psci" | "arm,psci-0.2" | "arm,psci-1.0" => {
+                        m.psci_hvc = node
+                            .property("method")
+                            .and_then(|p| p.as_str())
+                            .is_some_and(|s| s == "hvc");
+                    }
+                    "virtio,mmio" => {
+                        if let Some(r) = first_reg(node)
+                            && m.virtio_count < MAX_VIRTIO
+                        {
+                            m.virtio[m.virtio_count] = r;
+                            m.virtio_count += 1;
+                        }
+                    }
+                    "libkrun,efi-variable-store" => m.efi_vars = first_reg(node),
+                    "libkrun,acpi-tables" => m.acpi_tables = first_reg(node),
+                    _ => continue,
+                }
+                break;
+            }
+        }
+        // The console the VMM chose wins over the first UART found.
+        if let Some(path) = fdt
+            .find_node("/chosen")
+            .and_then(|c| c.property("stdout-path"))
+            .and_then(|p| p.as_str())
+            && let Some(node) = fdt.find_node(path.split(':').next().unwrap_or(path))
+            && let Some(r) = first_reg(node)
+        {
+            m.uart = Some(r.base);
+        }
+        if m.ram_end == 0 {
+            return None;
+        }
+        Some(m)
+    }
+
+    pub fn virtio(&self) -> &[Range] {
+        &self.virtio[..self.virtio_count]
+    }
+}

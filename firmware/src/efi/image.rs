@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+//! LoadImage, StartImage, Exit and UnloadImage (UEFI 2.10 §7.4), and the loaded-image protocols.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::arch::global_asm;
+use core::ffi::c_void;
+use core::ptr::null_mut;
+
+use r_efi::efi::{self, Boolean, Handle, Status};
+use r_efi::protocols::{device_path as dp, loaded_image, loaded_image_device_path};
+
+use super::{bs, devpath, handles, tables};
+use crate::sync::Global;
+use crate::{fs, mem, peload, println};
+
+// `cardea_call_image(entry, handle, system_table, jump)` saves the callee-saved state in `jump`
+// and calls the image's entry point. It returns once: either with the entry point's status, or
+// with the status `cardea_exit_image(jump, status)` passes when the image calls Exit from
+// anywhere down its stack.
+global_asm!(
+    r#"
+    .section .text
+    .global cardea_call_image
+cardea_call_image:
+    stp     x19, x20, [x3, #0]
+    stp     x21, x22, [x3, #16]
+    stp     x23, x24, [x3, #32]
+    stp     x25, x26, [x3, #48]
+    stp     x27, x28, [x3, #64]
+    stp     x29, x30, [x3, #80]
+    mov     x9, sp
+    str     x9, [x3, #96]
+    stp     d8, d9, [x3, #104]
+    stp     d10, d11, [x3, #120]
+    stp     d12, d13, [x3, #136]
+    stp     d14, d15, [x3, #152]
+    mov     x19, x3
+    mov     x9, x0
+    mov     x0, x1
+    mov     x1, x2
+    blr     x9
+    mov     x1, x19
+    b       1f
+
+    .global cardea_exit_image
+cardea_exit_image:
+    mov     x2, x0
+    mov     x0, x1
+    mov     x1, x2
+1:  ldp     x19, x20, [x1, #0]
+    ldp     x21, x22, [x1, #16]
+    ldp     x23, x24, [x1, #32]
+    ldp     x25, x26, [x1, #48]
+    ldp     x27, x28, [x1, #64]
+    ldp     x29, x30, [x1, #80]
+    ldr     x9, [x1, #96]
+    mov     sp, x9
+    ldp     d8, d9, [x1, #104]
+    ldp     d10, d11, [x1, #120]
+    ldp     d12, d13, [x1, #136]
+    ldp     d14, d15, [x1, #152]
+    ret
+"#
+);
+
+unsafe extern "C" {
+    fn cardea_call_image(
+        entry: u64,
+        handle: Handle,
+        st: *mut efi::SystemTable,
+        jump: *mut JumpBuffer,
+    ) -> Status;
+    fn cardea_exit_image(jump: *mut JumpBuffer, status: Status) -> !;
+}
+
+#[repr(C)]
+pub struct JumpBuffer([u64; 21]);
+
+struct Image {
+    handle: Handle,
+    loaded: *mut loaded_image::Protocol,
+    path: *mut dp::Protocol,
+    entry: u64,
+    base: u64,
+    pages: u64,
+    subsystem: u16,
+    started: bool,
+    jump: *mut JumpBuffer,
+    exit_data: (usize, *mut u16),
+}
+
+static IMAGES: Global<Vec<Image>> = Global::new(Vec::new());
+static FIRMWARE: Global<Handle> = Global::new(null_mut());
+
+/// The firmware's own image handle: the agent for its own protocol opens and the parent of the
+/// boot manager's images.
+pub fn firmware_handle() -> Handle {
+    FIRMWARE.with(|h| *h)
+}
+
+pub fn init() {
+    let mut h: Handle = null_mut();
+    let li = Box::into_raw(Box::new(loaded_image::Protocol {
+        revision: loaded_image::REVISION,
+        parent_handle: null_mut(),
+        system_table: tables::system_table(),
+        device_handle: null_mut(),
+        file_path: null_mut(),
+        reserved: null_mut(),
+        load_options_size: 0,
+        load_options: null_mut(),
+        image_base: crate::image_range().0 as *mut c_void,
+        image_size: crate::image_range().1 - crate::image_range().0,
+        image_code_type: efi::RUNTIME_SERVICES_CODE,
+        image_data_type: efi::RUNTIME_SERVICES_DATA,
+        unload: None,
+    }));
+    let _ = handles::install_many(&mut h, &[(loaded_image::PROTOCOL_GUID, li as *mut c_void)]);
+    FIRMWARE.set(h);
+}
+
+/// Name the image containing `addr`, for exception reports.
+pub fn describe_address(addr: u64) {
+    let found = IMAGES.with(|v| {
+        v.iter()
+            .find(|i| addr >= i.base && addr < i.base + i.pages * mem::PAGE)
+            .map(|i| (i.base, i.path))
+    });
+    if let Some((base, path)) = found {
+        let p = unsafe { devpath::raw(path) };
+        let name = devpath::file_path_text(p);
+        println!("  in image at {base:#x} (+{:#x}) {name}", addr - base);
+    }
+}
+
+/// Read an image from the file system a device path names.
+fn read_from_path(path: &[u8]) -> Result<(Vec<u8>, Handle, usize), Status> {
+    let (dev, n) =
+        bs::locate_device_path_in(&r_efi::protocols::simple_file_system::PROTOCOL_GUID, path)
+            .ok_or(Status::NOT_FOUND)?;
+    let rest = &path[n..];
+    let file = devpath::file_path(rest).ok_or(Status::NOT_FOUND)?;
+    let data = fs::read_file(dev, &file)?;
+    Ok((data, dev, n))
+}
+
+pub unsafe extern "efiapi" fn load_image(
+    _boot_policy: Boolean,
+    parent: Handle,
+    path: *mut dp::Protocol,
+    source: *mut c_void,
+    size: usize,
+    out: *mut Handle,
+) -> Status {
+    if out.is_null() || !handles::DB.with(|db| db.is_handle(parent)) {
+        return Status::INVALID_PARAMETER;
+    }
+    let full = unsafe { devpath::raw(path) }.to_vec();
+    let (bytes, device, consumed) = if !source.is_null() && size > 0 {
+        let device = bs::locate_device_path_in(&dp::PROTOCOL_GUID, &full);
+        (
+            unsafe { core::slice::from_raw_parts(source as *const u8, size) }.to_vec(),
+            device.map(|d| d.0).unwrap_or(null_mut()),
+            device.map(|d| d.1).unwrap_or(0),
+        )
+    } else {
+        if full.is_empty() {
+            return Status::NOT_FOUND;
+        }
+        match read_from_path(&full) {
+            Ok(r) => r,
+            Err(s) => return s,
+        }
+    };
+    match load(&bytes, parent, device, &full, consumed) {
+        Ok(h) => {
+            unsafe { *out = h };
+            Status::SUCCESS
+        }
+        Err(s) => s,
+    }
+}
+
+/// Load an image from memory and give it a handle. `full` is its device path, of which the first
+/// `consumed` bytes name `device`.
+pub fn load(
+    bytes: &[u8],
+    parent: Handle,
+    device: Handle,
+    full: &[u8],
+    consumed: usize,
+) -> Result<Handle, Status> {
+    let loaded = peload::load(bytes)?;
+    let rest = if full.is_empty() {
+        devpath::DevicePath::new()
+    } else {
+        devpath::DevicePath::new().append(&full[consumed.min(full.len())..])
+    };
+    let file_path = rest.leak();
+    let full_path = if full.is_empty() {
+        null_mut()
+    } else {
+        devpath::DevicePath::new().append(full).leak()
+    };
+    let (code_type, data_type) = match loaded.subsystem {
+        11 => (efi::BOOT_SERVICES_CODE, efi::BOOT_SERVICES_DATA),
+        12 => (efi::RUNTIME_SERVICES_CODE, efi::RUNTIME_SERVICES_DATA),
+        _ => (efi::LOADER_CODE, efi::LOADER_DATA),
+    };
+    let li = Box::into_raw(Box::new(loaded_image::Protocol {
+        revision: loaded_image::REVISION,
+        parent_handle: parent,
+        system_table: tables::system_table(),
+        device_handle: device,
+        file_path,
+        reserved: null_mut(),
+        load_options_size: 0,
+        load_options: null_mut(),
+        image_base: loaded.base as *mut c_void,
+        image_size: loaded.pages * mem::PAGE,
+        image_code_type: code_type,
+        image_data_type: data_type,
+        unload: None,
+    }));
+    let mut h: Handle = null_mut();
+    let mut protos: Vec<(efi::Guid, *mut c_void)> =
+        alloc::vec![(loaded_image::PROTOCOL_GUID, li as *mut c_void)];
+    if !full_path.is_null() {
+        protos.push((
+            loaded_image_device_path::PROTOCOL_GUID,
+            full_path as *mut c_void,
+        ));
+    }
+    handles::install_many(&mut h, &protos)?;
+    crate::tcg::measure_image(bytes, loaded.base, loaded.pages * mem::PAGE, full);
+    IMAGES.with(|v| {
+        v.push(Image {
+            handle: h,
+            loaded: li,
+            path: full_path,
+            entry: loaded.entry,
+            base: loaded.base,
+            pages: loaded.pages,
+            subsystem: loaded.subsystem,
+            started: false,
+            jump: null_mut(),
+            exit_data: (0, null_mut()),
+        })
+    });
+    crate::debug!(
+        "cardea: loaded image at {:#x}, entry {:#x}",
+        loaded.base,
+        loaded.entry
+    );
+    Ok(h)
+}
+
+pub unsafe extern "efiapi" fn start_image(
+    handle: Handle,
+    exit_size: *mut usize,
+    exit_data: *mut *mut u16,
+) -> Status {
+    let jump = Box::into_raw(Box::new(JumpBuffer([0; 21])));
+    let entry = IMAGES.with(|v| {
+        let i = v.iter_mut().find(|i| i.handle == handle)?;
+        if i.started {
+            return None;
+        }
+        i.started = true;
+        i.jump = jump;
+        Some(i.entry)
+    });
+    let Some(entry) = entry else {
+        drop(unsafe { Box::from_raw(jump) });
+        return Status::INVALID_PARAMETER;
+    };
+    let status = unsafe { cardea_call_image(entry, handle, tables::system_table(), jump) };
+    drop(unsafe { Box::from_raw(jump) });
+    let (data, subsystem) = IMAGES.with(|v| {
+        v.iter()
+            .find(|i| i.handle == handle)
+            .map(|i| (i.exit_data, i.subsystem))
+            .unwrap_or(((0, null_mut()), 10))
+    });
+    unsafe {
+        if !exit_size.is_null() {
+            *exit_size = data.0;
+        }
+        if !exit_data.is_null() {
+            *exit_data = data.1;
+        }
+    }
+    // An application is unloaded when it returns; a driver that succeeded stays resident.
+    if subsystem == 10 || status != Status::SUCCESS {
+        unload(handle);
+    } else {
+        IMAGES.with(|v| {
+            if let Some(i) = v.iter_mut().find(|i| i.handle == handle) {
+                i.jump = null_mut();
+            }
+        });
+    }
+    status
+}
+
+pub unsafe extern "efiapi" fn exit(
+    handle: Handle,
+    status: Status,
+    size: usize,
+    data: *mut u16,
+) -> Status {
+    let state = IMAGES.with(|v| {
+        let i = v.iter_mut().find(|i| i.handle == handle)?;
+        i.exit_data = (size, data);
+        Some((i.started, i.jump))
+    });
+    match state {
+        None => Status::INVALID_PARAMETER,
+        Some((false, _)) => {
+            unload(handle);
+            Status::SUCCESS
+        }
+        Some((true, jump)) if !jump.is_null() => unsafe { cardea_exit_image(jump, status) },
+        Some(_) => Status::INVALID_PARAMETER,
+    }
+}
+
+pub unsafe extern "efiapi" fn unload_image(handle: Handle) -> Status {
+    let unload_fn = IMAGES.with(|v| {
+        v.iter()
+            .find(|i| i.handle == handle)
+            .map(|i| unsafe { (*i.loaded).unload })
+    });
+    match unload_fn {
+        None => Status::INVALID_PARAMETER,
+        Some(Some(f)) => {
+            let s = unsafe { f(handle) };
+            if s == Status::SUCCESS {
+                unload(handle);
+            }
+            s
+        }
+        Some(None) => {
+            let started = IMAGES.with(|v| v.iter().any(|i| i.handle == handle && i.started));
+            if started {
+                Status::UNSUPPORTED
+            } else {
+                unload(handle);
+                Status::SUCCESS
+            }
+        }
+    }
+}
+
+fn unload(handle: Handle) {
+    let img = IMAGES.with(|v| {
+        let pos = v.iter().position(|i| i.handle == handle)?;
+        Some(v.remove(pos))
+    });
+    let Some(img) = img else {
+        return;
+    };
+    let _ = handles::uninstall(
+        handle,
+        &loaded_image::PROTOCOL_GUID,
+        img.loaded as *mut c_void,
+    );
+    if !img.path.is_null() {
+        let _ = handles::uninstall(
+            handle,
+            &loaded_image_device_path::PROTOCOL_GUID,
+            img.path as *mut c_void,
+        );
+    }
+    let _ = mem::free_pages(img.base, img.pages);
+}

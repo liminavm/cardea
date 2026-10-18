@@ -1,10 +1,226 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
+//! Cardea: a UEFI firmware for arm64 virtual machines.
+
 #![no_std]
 #![no_main]
+// Bring-up: the UEFI core lands ahead of the drivers that use all of it.
+#![allow(dead_code)]
+
+extern crate alloc;
+
+mod arch;
+mod boot;
+mod crc32;
+mod efi;
+mod exception;
+mod fs;
+mod machine;
+mod mem;
+mod peload;
+mod runtime;
+mod serial;
+mod sync;
+mod tcg;
+mod vars;
+
+use core::arch::global_asm;
+
+use r_efi::efi as uefi;
+
+pub use crc32::crc32;
+
+/// Verbose firmware diagnostics on the serial console.
+pub const DEBUG: bool = option_env!("CARDEA_DEBUG").is_some();
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Where QEMU's `virt` machine and libkrun put the device tree for a firmware boot. libkrun also
+/// passes it in x0; QEMU does not.
+const DEFAULT_FDT: u64 = 0x4000_0000;
+
+/// Where libkrun writes its SMBIOS 3.0 entry point (`arch::aarch64::layout::SMBIOS_START`).
+const SMBIOS_ADDR: u64 = 0x4000_F000;
+
+/// The stack images run on: boot loaders and the kernel's EFI stub assume a generous one.
+const STACK_SIZE: u64 = 1 << 20;
+
+unsafe extern "C" {
+    static __image_start: u8;
+    static __text_end: u8;
+    static __firmware_end: u8;
+    fn cardea_switch_stack(top: u64, next: extern "C" fn() -> !) -> !;
+}
+
+global_asm!(
+    r#"
+    .section .text
+    .global cardea_switch_stack
+cardea_switch_stack:
+    mov     sp, x0
+    mov     x29, #0
+    mov     x30, #0
+    br      x1
+"#
+);
+
+/// The firmware's own footprint in RAM: [start, end).
+pub fn image_range() -> (u64, u64) {
+    (
+        core::ptr::addr_of!(__image_start) as u64,
+        core::ptr::addr_of!(__firmware_end) as u64,
+    )
+}
+
+fn text_end() -> u64 {
+    core::ptr::addr_of!(__text_end) as u64
+}
+
+static MACHINE: sync::Global<Option<machine::Machine>> = sync::Global::new(None);
+
+pub fn machine() -> machine::Machine {
+    MACHINE.with(|m| m.expect("machine described"))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn cardea_main(x0: u64) -> ! {
+    let fdt_addr = if machine::looks_like_fdt(x0) {
+        x0
+    } else {
+        DEFAULT_FDT
+    };
+    let Some(m) = machine::Machine::from_fdt(fdt_addr) else {
+        halt()
+    };
+    if let Some(uart) = m.uart {
+        serial::init(uart as usize);
+    }
+    println!("Cardea UEFI firmware {VERSION}");
+    arch::enable_mmu(m.ram_start, m.ram_end);
+    MACHINE.set(Some(m));
+    init_memory(&m);
+    let stack = mem::allocate_pages(
+        uefi::ALLOCATE_ANY_PAGES,
+        uefi::BOOT_SERVICES_DATA,
+        STACK_SIZE / mem::PAGE,
+        0,
+    )
+    .expect("a stack for images");
+    unsafe { cardea_switch_stack(stack + STACK_SIZE, boot_services_phase) }
+}
+
+/// Describe RAM and the firmware-owned ranges in the UEFI memory map.
+fn init_memory(m: &machine::Machine) {
+    let ram_pages = (m.ram_end - m.ram_start) / mem::PAGE;
+    mem::MEMORY.with(|mm| {
+        let map = &mut mm.map;
+        map.add(
+            m.ram_start,
+            ram_pages,
+            uefi::CONVENTIONAL_MEMORY,
+            mem::RAM_ATTRS,
+        )
+        .expect("RAM in the memory map");
+        let (start, end) = image_range();
+        // The device tree and SMBIOS window below the image: the tree is handed to the OS as a
+        // configuration table (it copies it before ExitBootServices); SMBIOS stays for good.
+        let low = (start - m.ram_start) / mem::PAGE;
+        let _ = map.retype(
+            m.ram_start,
+            low,
+            uefi::CONVENTIONAL_MEMORY,
+            uefi::BOOT_SERVICES_DATA,
+        );
+        if let Some(size) = smbios_size() {
+            let _ = map.retype(
+                SMBIOS_ADDR,
+                mem::pages_for(SMBIOS_ADDR % mem::PAGE + size),
+                uefi::BOOT_SERVICES_DATA,
+                uefi::RUNTIME_SERVICES_DATA,
+            );
+        }
+        let text = (text_end() - start) / mem::PAGE;
+        let _ = map.retype(
+            start,
+            text,
+            uefi::CONVENTIONAL_MEMORY,
+            uefi::RUNTIME_SERVICES_CODE,
+        );
+        let _ = map.retype(
+            text_end(),
+            mem::pages_for(end - text_end()),
+            uefi::CONVENTIONAL_MEMORY,
+            uefi::RUNTIME_SERVICES_DATA,
+        );
+        if let Some(vars) = m.efi_vars {
+            let _ = map.add(
+                vars.base,
+                mem::pages_for(vars.size),
+                uefi::RUNTIME_SERVICES_DATA,
+                uefi::MEMORY_WB | uefi::MEMORY_RUNTIME,
+            );
+        }
+        if let Some(rtc) = m.rtc {
+            let _ = map.add(
+                rtc,
+                1,
+                uefi::MEMORY_MAPPED_IO,
+                uefi::MEMORY_UC | uefi::MEMORY_RUNTIME,
+            );
+        }
+    });
+}
+
+/// The size of the SMBIOS 3.0 entry point and tables the VMM left, if it left any.
+fn smbios_size() -> Option<u64> {
+    let m = MACHINE.with(|m| *m)?;
+    if SMBIOS_ADDR < m.ram_start || SMBIOS_ADDR + 24 > m.ram_end {
+        return None;
+    }
+    let ep = unsafe { core::slice::from_raw_parts(SMBIOS_ADDR as *const u8, 24) };
+    if &ep[0..5] != b"_SM3_" {
+        return None;
+    }
+    let len = ep[6] as u64;
+    let max = u32::from_le_bytes(ep[12..16].try_into().ok()?) as u64;
+    let table = u64::from_le_bytes(ep[16..24].try_into().ok()?);
+    (table >= SMBIOS_ADDR + len).then(|| table + max - SMBIOS_ADDR)
+}
+
+extern "C" fn boot_services_phase() -> ! {
+    let m = machine();
+    efi::bs::init();
+    runtime::init(m.rtc, m.psci_hvc);
+    efi::image::init();
+    if smbios_size().is_some() {
+        efi::tables::install_config_table(uefi::SMBIOS3_TABLE_GUID, SMBIOS_ADDR as *mut _);
+    }
+    if DEBUG {
+        mem::MEMORY.with(|mm| {
+            for r in mm.map.regions() {
+                println!(
+                    "  {:#014x}-{:#014x} type {:2} attr {:#x}",
+                    r.start,
+                    r.start + r.pages * mem::PAGE,
+                    r.kind,
+                    r.attrs
+                );
+            }
+        });
+    }
+    println!("cardea: boot services up");
+    halt()
+}
+
+pub fn halt() -> ! {
+    loop {
+        arch::wfe();
+    }
+}
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    println!("cardea: panic: {info}");
+    halt()
 }
