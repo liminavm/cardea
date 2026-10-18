@@ -228,20 +228,20 @@ unsafe extern "efiapi" fn query_mode(
         return Status::INVALID_PARAMETER;
     }
     match with(|s| s.modes.get(mode).copied()).flatten() {
-        Some((c, r)) => {
+        Some((c, r)) if c != 0 && r != 0 => {
             unsafe {
                 *cols = c;
                 *rows = r;
             }
             Status::SUCCESS
         }
-        None => Status::UNSUPPORTED,
+        _ => Status::UNSUPPORTED,
     }
 }
 
 unsafe extern "efiapi" fn set_mode(_this: *mut sto::Protocol, mode: usize) -> Status {
     let ok = with(|s| {
-        if mode >= s.modes.len() {
+        if s.modes.get(mode).is_none_or(|&(c, r)| c == 0 || r == 0) {
             return false;
         }
         s.mode.mode = mode as i32;
@@ -612,6 +612,17 @@ pub fn init() {
         st.con_in = addr_of_mut!(IN);
     }
     tables::refresh_system_table_crc();
+}
+
+/// Drop the displays: the serial terminal alone, at 80x25.
+pub fn remove_sinks() {
+    with(|s| {
+        s.sinks.clear();
+        s.modes = alloc::vec![(80, 25)];
+        s.mode.max_mode = 1;
+        s.mode.mode = 0;
+        sync_mode(s);
+    });
 }
 
 /// Add a display to the console. Its modes replace the serial-only 80x25 list: mode 0 stays

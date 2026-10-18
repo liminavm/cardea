@@ -24,7 +24,10 @@ pub fn connect(m: &machine::Machine) {
                 }
                 None => println!("cardea: virtio-blk at {:#x} did not initialise", r.base),
             },
-            virtio::ID_GPU => virtio::gpu::add(t),
+            virtio::ID_GPU => {
+                virtio::gpu::add(t);
+                crate::gfxcon::attach();
+            }
             virtio::ID_INPUT => virtio::input::add(t),
             virtio::ID_RNG => virtio::rng::add(t),
             _ => {}
