@@ -427,6 +427,29 @@ fn le64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every start and length: a `Partition` is built only when it is not empty and its
+    /// last block fits a 64-bit LBA, and then `end_lba` is that last block.
+    #[kani::proof]
+    fn partitions_are_never_empty_and_end_within_lbas() {
+        let start: u64 = kani::any();
+        let len: u64 = kani::any();
+        let kind = PartitionKind::ElTorito(ElToritoEntry { boot_entry: 0 });
+        match Partition::new(1, start, len, kind) {
+            Some(p) => {
+                assert!(len != 0);
+                assert_eq!(p.num_blocks(), len);
+                assert_eq!(p.end_lba(), start + (len - 1));
+                assert!(p.end_lba() >= p.start_lba());
+            }
+            None => assert!(len == 0 || start.checked_add(len - 1).is_none()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -88,26 +88,7 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
     let disk_signature = le32(block0, 440);
     let num_blocks = disk.num_blocks();
     let entries: [Entry; 4] = core::array::from_fn(|i| entry(block0, i));
-
-    // As edk2's PartitionValidMbr: one impossible primary entry means this is not a partition
-    // table, and a table with no entries is not one either.
-    let mut found = false;
-    for (i, e) in entries.iter().enumerate() {
-        if !e.used() {
-            continue;
-        }
-        let end = e.start as u64 + e.size as u64;
-        if e.start == 0 || end > num_blocks {
-            return Ok(none);
-        }
-        for other in &entries[i + 1..] {
-            if other.used() && overlaps(e, other) {
-                return Ok(none);
-            }
-        }
-        found = true;
-    }
-    if !found {
+    if !valid_table(&entries, num_blocks) {
         return Ok(none);
     }
 
@@ -187,8 +168,90 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
     })
 }
 
+/// As edk2's PartitionValidMbr: one impossible primary entry (starting at 0, running past the
+/// disk, or overlapping another) means this is not a partition table, and a table with no
+/// entries is not one either.
+fn valid_table(entries: &[Entry; 4], num_blocks: u64) -> bool {
+    let mut found = false;
+    for (i, e) in entries.iter().enumerate() {
+        if !e.used() {
+            continue;
+        }
+        let end = e.start as u64 + e.size as u64;
+        if e.start == 0 || end > num_blocks {
+            return false;
+        }
+        for other in &entries[i + 1..] {
+            if other.used() && overlaps(e, other) {
+                return false;
+            }
+        }
+        found = true;
+    }
+    found
+}
+
 fn overlaps(a: &Entry, b: &Entry) -> bool {
     let (a0, a1) = (a.start as u64, a.start as u64 + a.size as u64);
     let (b0, b1) = (b.start as u64, b.start as u64 + b.size as u64);
     a0 < b1 && b0 < a1
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_entry() -> Entry {
+        Entry {
+            boot: kani::any(),
+            os_type: kani::any(),
+            start: kani::any(),
+            size: kani::any(),
+        }
+    }
+
+    /// For every table of four entries and every disk: a table `valid_table` accepts has at
+    /// least one entry in use, every entry in use starts after block 0 and ends on the disk,
+    /// and no two entries in use share a block.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn accepted_tables_lie_on_the_disk() {
+        let entries = [any_entry(), any_entry(), any_entry(), any_entry()];
+        let num_blocks: u64 = kani::any();
+        if !valid_table(&entries, num_blocks) {
+            return;
+        }
+        assert!(entries.iter().any(|e| e.used()));
+        for (i, e) in entries.iter().enumerate() {
+            if !e.used() {
+                continue;
+            }
+            assert!(e.start != 0);
+            assert!(e.start as u64 + e.size as u64 <= num_blocks);
+            for (j, o) in entries.iter().enumerate() {
+                if i != j && o.used() {
+                    assert!(!overlaps(e, o));
+                }
+            }
+        }
+    }
+
+    /// For every first block: it is protective only when an entry of type `0xEE` starts at
+    /// LBA 1, and never without the boot signature.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn protective_means_an_ee_entry_at_lba_1() {
+        let block: [u8; 512] = kani::any();
+        match classify(&block) {
+            Classified::NotMbr => assert!(!has_signature(&block)),
+            Classified::Protective => {
+                assert!(has_signature(&block));
+                assert!((0..4).any(|i| {
+                    let e = entry(&block, i);
+                    e.os_type == PROTECTIVE && e.start == 1
+                }));
+            }
+            Classified::Mbr => assert!(has_signature(&block)),
+        }
+    }
 }
