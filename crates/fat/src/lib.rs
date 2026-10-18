@@ -121,6 +121,8 @@ pub enum Error {
     /// An operation UEFI does not define for this kind of handle, e.g. a non-zero position on
     /// a directory (`EFI_UNSUPPORTED`).
     Unsupported,
+    /// The handle belongs to another mounted filesystem (`EFI_INVALID_PARAMETER`).
+    ForeignHandle,
 }
 
 impl From<IoError> for Error {
@@ -159,6 +161,13 @@ pub struct FixedClock(pub Timestamp);
 impl Clock for FixedClock {
     fn now(&mut self) -> Timestamp {
         self.0
+    }
+}
+
+/// Any closure returning the time is a clock, e.g. one reading the RTC.
+impl<F: FnMut() -> Timestamp> Clock for F {
+    fn now(&mut self) -> Timestamp {
+        self()
     }
 }
 

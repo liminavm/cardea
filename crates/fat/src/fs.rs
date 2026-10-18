@@ -13,6 +13,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::bpb::{self, Layout};
 use crate::cache::Cache;
@@ -27,6 +28,8 @@ use crate::{
 /// The FAT specification's limit on directory size.
 const MAX_DIR_ENTRIES: u32 = 65536;
 const ROOT: usize = 0;
+
+static NEXT_MOUNT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Mount-time settings.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +64,9 @@ pub enum OpenMode {
 /// given back with [`FileSystem::close`] or [`FileSystem::delete`].
 #[derive(Debug)]
 pub struct File {
+    /// The filesystem that issued it, so a handle given to another mount is refused rather
+    /// than read as an index into the wrong table.
+    mount: u32,
     node: usize,
     pos: u64,
     writable: bool,
@@ -155,6 +161,7 @@ impl Record {
 
 /// A mounted FAT volume.
 pub struct FileSystem<D, C> {
+    mount_id: u32,
     vol: Volume<D>,
     clock: C,
     nodes: Vec<Option<Node>>,
@@ -197,6 +204,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             extents: None,
         };
         Ok(FileSystem {
+            mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
             vol,
             clock,
             nodes: vec![Some(root)],
@@ -229,6 +237,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             r.refs += 1;
         }
         File {
+            mount: self.mount_id,
             node: ROOT,
             pos: 0,
             writable: !self.read_only,
@@ -236,6 +245,13 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     }
 
     // ---- node table ----
+
+    fn check(&self, file: &File) -> Result<()> {
+        if file.mount != self.mount_id {
+            return Err(Error::ForeignHandle);
+        }
+        Ok(())
+    }
 
     fn node(&self, i: usize) -> Result<&Node> {
         self.nodes
@@ -666,6 +682,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         mode: OpenMode,
         attributes: u8,
     ) -> Result<File> {
+        self.check(from)?;
         let writable = mode != OpenMode::Read;
         if writable && self.read_only {
             return Err(Error::WriteProtected);
@@ -684,6 +701,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             return Err(Error::AccessDenied);
         }
         Ok(File {
+            mount: self.mount_id,
             node,
             pos: 0,
             writable,
@@ -772,6 +790,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
 
     /// Close a handle (`EFI_FILE_PROTOCOL.Close`), writing back everything cached.
     pub fn close(&mut self, file: File) -> Result<()> {
+        self.check(&file)?;
         self.release(file.node);
         if self.read_only {
             return Ok(());
@@ -790,6 +809,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     /// Delete the file or empty directory and close the handle (`EFI_FILE_PROTOCOL.Delete`).
     /// The handle is closed whatever the result.
     pub fn delete(&mut self, file: File) -> Result<()> {
+        self.check(&file)?;
         let i = file.node;
         let result = self.delete_node(&file);
         self.release(i);
@@ -828,6 +848,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     /// Read from the current position (`EFI_FILE_PROTOCOL.Read` on a file). Returns the
     /// number of bytes read: less than `buf.len()` only at the end of the file.
     pub fn read(&mut self, file: &mut File, buf: &mut [u8]) -> Result<usize> {
+        self.check(file)?;
         let n = self.live(file.node)?;
         if n.is_dir() {
             return Err(Error::IsADirectory);
@@ -879,6 +900,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     }
 
     fn check_writable(&self, file: &File) -> Result<()> {
+        self.check(file)?;
         if self.read_only {
             return Err(Error::WriteProtected);
         }
@@ -953,6 +975,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     /// Set the position (`SetPosition`): `u64::MAX` means the end of the file; directories
     /// accept only 0, which restarts the listing.
     pub fn set_position(&mut self, file: &mut File, pos: u64) -> Result<()> {
+        self.check(file)?;
         let n = self.live(file.node)?;
         if n.is_dir() {
             if pos != 0 {
@@ -989,6 +1012,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     }
 
     fn peek_dir_record(&mut self, file: &File) -> Result<Option<Record>> {
+        self.check(file)?;
         if !self.live(file.node)?.is_dir() {
             return Err(Error::NotADirectory);
         }
@@ -1028,6 +1052,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
 
     /// `GetInfo(EFI_FILE_INFO)` for an open handle.
     pub fn info(&mut self, file: &File) -> Result<FileInfo> {
+        self.check(file)?;
         let i = file.node;
         self.live(i)?;
         if i == ROOT {

@@ -560,3 +560,39 @@ fn large_file_round_trip() {
         assert!(back == data);
     }
 }
+
+#[test]
+fn handles_are_bound_to_their_filesystem_and_closures_are_clocks() {
+    let mut a = mount(MemDevice::new(mkfs(FatType::Fat12, 4096, 1), 512));
+    let mut ticks = 0u8;
+    let clock = move || {
+        ticks += 1;
+        Timestamp {
+            year: 2030,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: ticks,
+            second: 0,
+            nanosecond: 0,
+        }
+    };
+    let mut b = FileSystem::mount(
+        MemDevice::new(mkfs(FatType::Fat12, 4096, 1), 512),
+        clock,
+        MountOptions::default(),
+    )
+    .unwrap();
+    let ra = a.root();
+    let rb = b.root();
+    assert_eq!(
+        b.open(&ra, &u("x"), OpenMode::Create, 0).unwrap_err(),
+        Error::ForeignHandle
+    );
+    let f = b.open(&rb, &u("x"), OpenMode::Create, 0).unwrap();
+    assert_eq!(b.info(&f).unwrap().create_time.year, 2030);
+    assert_eq!(a.info(&f).unwrap_err(), Error::ForeignHandle);
+    assert_eq!(a.close(f).unwrap_err(), Error::ForeignHandle);
+    a.close(ra).unwrap();
+    b.close(rb).unwrap();
+}
