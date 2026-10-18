@@ -42,32 +42,47 @@ fn region(kind: u32, size: usize) -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size) })
 }
 
-fn open_or_format(buf: &'static mut [u8]) -> Option<VarStore<'static>> {
-    let p = buf.as_mut_ptr();
-    let len = buf.len();
-    if let Ok(s) = VarStore::open(buf) {
-        return Some(s);
+/// The VMM's store window, opened; formatted first when nothing ever wrote it. A window that
+/// held a store and no longer parses is left exactly as it is — the OS wrote it, and wiping it
+/// would turn one bad byte into a lost BootOrder — and this boot runs on RAM instead.
+fn open_window(r: crate::machine::Range) -> Option<VarStore<'static>> {
+    let buf = unsafe { core::slice::from_raw_parts_mut(r.base as *mut u8, r.size as usize) };
+    match VarStore::open_or_format(buf) {
+        Ok((store, formatted)) => {
+            if formatted {
+                println!("cardea: formatted the VMM's variable store");
+            }
+            Some(store)
+        }
+        Err(e) => {
+            println!(
+                "cardea: the VMM's variable store {e}: left untouched; variables last for this boot"
+            );
+            None
+        }
     }
-    // A new store file is all zeroes; an erased one all 0xFF. Either way, start afresh.
-    let buf = unsafe { core::slice::from_raw_parts_mut(p, len) };
-    VarStore::format(buf, HeaderFormat::Authenticated).ok()
 }
 
 pub fn init(m: &Machine) {
-    let nv_buf = match m.efi_vars {
-        Some(r) => unsafe { core::slice::from_raw_parts_mut(r.base as *mut u8, r.size as usize) },
+    let nv = match m.efi_vars {
+        Some(r) => open_window(r),
         None => {
             println!("cardea: no variable store from the VMM; variables last for this boot");
-            match region(efi::RUNTIME_SERVICES_DATA, RAM_NV_SIZE) {
-                Some(b) => b,
-                None => return,
-            }
+            None
         }
     };
-    let Some(nv) = open_or_format(nv_buf) else {
-        println!("cardea: the variable store is unusable");
-        runtime::withdraw_variable_services();
-        return;
+    let nv = match nv {
+        Some(s) => s,
+        None => {
+            let ram = region(efi::RUNTIME_SERVICES_DATA, RAM_NV_SIZE)
+                .and_then(|b| VarStore::format(b, HeaderFormat::Authenticated).ok());
+            let Some(s) = ram else {
+                println!("cardea: no memory for a variable store");
+                runtime::withdraw_variable_services();
+                return;
+            };
+            s
+        }
     };
     let Some(vbuf) = region(efi::RUNTIME_SERVICES_DATA, VOLATILE_SIZE) else {
         runtime::withdraw_variable_services();

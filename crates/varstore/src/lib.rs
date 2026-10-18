@@ -191,12 +191,29 @@ pub enum OpenError {
     BufferTooSmall,
     /// Every header byte is 0xFF: the region was never formatted (edk2's `EfiRaw`).
     Erased,
+    /// Every header byte is 0: a store file the VMM created and nothing wrote yet.
+    Blank,
     /// The signature is neither variable-store GUID.
     BadSignature,
     /// `Format` is not `VARIABLE_STORE_FORMATTED` or `State` is not `VARIABLE_STORE_HEALTHY`.
     NotHealthy,
-    /// `Size` is smaller than the header or larger than the buffer.
+    /// `Size` is smaller than the header, larger than the buffer, or not a multiple of the
+    /// record alignment (a record could then end inside the store with its successor's offset
+    /// past it).
     BadSize,
+}
+
+impl core::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            OpenError::BufferTooSmall => "is too small for a store header",
+            OpenError::Erased => "is erased",
+            OpenError::Blank => "is blank",
+            OpenError::BadSignature => "has no variable-store signature",
+            OpenError::NotHealthy => "is not marked formatted and healthy",
+            OpenError::BadSize => "has a Size outside the window or not a multiple of 4",
+        })
+    }
 }
 
 /// Whether the caller runs before or after ExitBootServices. At runtime, variables without
@@ -382,19 +399,21 @@ fn name_size(name: &[u16]) -> Result<usize, Status> {
 }
 
 impl<'a> VarStore<'a> {
-    /// Writes an empty store over `buf`: the header for `format`, the rest erased to 0xFF.
+    /// Writes an empty store over `buf`: the header for `format`, the rest erased to 0xFF. The
+    /// store's `Size` is the buffer's length rounded down to the record alignment; any bytes
+    /// past it are erased and never used.
     pub fn format(buf: &'a mut [u8], format: HeaderFormat) -> Result<Self, OpenError> {
-        if buf.len() < FIRST_RECORD + format.header_size() || u32::try_from(buf.len()).is_err() {
+        let end = buf.len() & !(HEADER_ALIGNMENT - 1);
+        if end < FIRST_RECORD + format.header_size() || u32::try_from(end).is_err() {
             return Err(OpenError::BufferTooSmall);
         }
-        let size = buf.len() as u32;
+        let size = end as u32;
         buf.fill(ERASED);
         buf[..16].copy_from_slice(&format.signature());
         buf[16..20].copy_from_slice(&size.to_le_bytes());
         buf[20] = VARIABLE_STORE_FORMATTED;
         buf[21] = VARIABLE_STORE_HEALTHY;
         buf[22..28].fill(0);
-        let end = buf.len();
         Ok(Self::new(buf, format, end))
     }
 
@@ -415,6 +434,8 @@ impl<'a> VarStore<'a> {
             HeaderFormat::Plain
         } else if buf[..22].iter().all(|&b| b == ERASED) {
             return Err(OpenError::Erased);
+        } else if buf[..STORE_HEADER_SIZE].iter().all(|&b| b == 0) {
+            return Err(OpenError::Blank);
         } else {
             return Err(OpenError::BadSignature);
         };
@@ -422,19 +443,26 @@ impl<'a> VarStore<'a> {
             return Err(OpenError::NotHealthy);
         }
         let size = rd32(buf, 16) as usize;
-        if size < FIRST_RECORD || size > buf.len() {
+        // Records sit on `HEADER_ALIGNMENT` boundaries, so a `Size` off that grid lets a record
+        // end inside the store while its successor's offset lies past it; every walk would then
+        // step outside. `record` relies on `Size` being aligned.
+        if size < FIRST_RECORD || size > buf.len() || !size.is_multiple_of(HEADER_ALIGNMENT) {
             return Err(OpenError::BadSize);
         }
         Ok((format, size))
     }
 
-    /// [`open`](Self::open)s `buf`, or formats it as an authenticated store when it holds no
-    /// valid store. The flag reports whether it was formatted.
+    /// [`open`](Self::open)s `buf`, or formats it as an authenticated store when it is
+    /// [`Erased`](OpenError::Erased) or [`Blank`](OpenError::Blank): a region nothing has
+    /// written yet. Any other refusal is returned with `buf` untouched, so a damaged store is
+    /// never wiped. The flag reports whether it was formatted.
     pub fn open_or_format(buf: &'a mut [u8]) -> Result<(Self, bool), OpenError> {
         match Self::check_header(buf) {
             Ok((format, size)) => Ok((Self::new(buf, format, size), false)),
-            Err(OpenError::BufferTooSmall) => Err(OpenError::BufferTooSmall),
-            Err(_) => Ok((Self::format(buf, HeaderFormat::Authenticated)?, true)),
+            Err(OpenError::Erased | OpenError::Blank) => {
+                Ok((Self::format(buf, HeaderFormat::Authenticated)?, true))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -1167,6 +1195,47 @@ impl<'s> Iterator for Variables<'s, '_> {
         let (v, next) = store.first_live_from(self.offset, self.phase)?;
         self.offset = next;
         Some(v)
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A header `open` accepts names a `Size` inside the buffer, on the record grid and past
+    /// the store header, for every header and every buffer of up to 96 bytes.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn accepted_size_is_bounded_and_aligned() {
+        let bytes: [u8; 96] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 96);
+        if let Ok((_, size)) = VarStore::check_header(&bytes[..len]) {
+            assert!(size <= len);
+            assert!(size.is_multiple_of(HEADER_ALIGNMENT));
+            assert!(size >= FIRST_RECORD);
+        }
+    }
+
+    /// Every record `record` returns ends inside the store, and the offset it names for the
+    /// next record lies after it and never past `Size`: a walk cannot step outside the store.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn records_end_inside_the_store() {
+        let mut bytes: [u8; 128] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 128);
+        let Ok((format, size)) = VarStore::check_header(&bytes[..len]) else {
+            return;
+        };
+        let store = VarStore::new(&mut bytes[..len], format, size);
+        let offset: usize = kani::any();
+        kani::assume(offset.is_multiple_of(HEADER_ALIGNMENT) && offset <= size);
+        if let Some(r) = store.record(offset) {
+            assert!(r.data + r.data_size <= size);
+            assert!(r.next > r.offset);
+            assert!(r.next <= size);
+        }
     }
 }
 

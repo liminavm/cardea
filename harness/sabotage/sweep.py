@@ -55,6 +55,20 @@ SABOTAGES = [
         '    let end = off.checked_add(3).ok_or(Error::Truncated)?;\n    let b = data.get(off..end + 1)',
         'kani:cardea-pe:proofs::readers_stay_inside_the_buffer',
     ),
+    (
+        'a variable store whose Size is off the record grid is opened',
+        'crates/varstore/src/lib.rs',
+        ' || !size.is_multiple_of(HEADER_ALIGNMENT) {',
+        ' {',
+        'cardea-varstore:unaligned_size_is_refused',
+    ),
+    (
+        'a damaged variable store header is reformatted',
+        'crates/varstore/src/lib.rs',
+        '            Err(OpenError::Erased | OpenError::Blank) => {',
+        '            Err(_) => {',
+        'cardea-varstore:open_or_format_reformats_only_a_blank_or_erased_store',
+    ),
 ]
 
 

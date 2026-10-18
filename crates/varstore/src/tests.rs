@@ -863,6 +863,104 @@ fn hostile_store_never_panics() {
     }
 }
 
+/// A formatted store holding one variable whose record ends at byte 93 (header 60, "A\0" 4,
+/// one data byte), with the header's `Size` overwritten to `size`.
+fn store_with_size(size: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x1000];
+    {
+        let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+        s.set(&u("A"), &VENDOR, NV_BS_RT, b"x", BOOT).unwrap();
+        assert_eq!(s.used_end(), 96);
+    }
+    buf[16..20].copy_from_slice(&size.to_le_bytes());
+    buf
+}
+
+#[test]
+fn unaligned_size_is_refused() {
+    // Records are placed on 4-byte boundaries (`HEADER_ALIGN`), so a store whose `Size` is not
+    // a multiple of 4 can hold a record whose aligned end lies past the store: here the record
+    // ends at 93 and the next one would start at 96. Walking it would run past `Size`.
+    for size in [93u32, 94, 95] {
+        let mut buf = store_with_size(size);
+        assert_eq!(
+            VarStore::open(&mut buf).err(),
+            Some(OpenError::BadSize),
+            "size {size}"
+        );
+    }
+    let mut buf = store_with_size(96);
+    let s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(s.get(&u("A"), &VENDOR, BOOT).unwrap().data, b"x");
+}
+
+#[test]
+fn format_rounds_an_unaligned_buffer_down() {
+    let mut buf = vec![0u8; 0x1003];
+    {
+        let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+        assert_eq!(s.size(), 0x1000);
+        s.set(&u("A"), &VENDOR, NV_BS_RT, &[1; 0x1000 - 28 - 64], BOOT)
+            .unwrap();
+        assert_eq!(s.used_end(), 0x1000);
+    }
+    assert_eq!(&buf[16..20], &0x1000u32.to_le_bytes());
+    let s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(s.size(), 0x1000);
+    assert_eq!(
+        s.get(&u("A"), &VENDOR, BOOT).unwrap().data.len(),
+        0x1000 - 92
+    );
+}
+
+#[test]
+fn open_or_format_reformats_only_a_blank_or_erased_store() {
+    let mut erased = vec![0xffu8; 4096];
+    let (_, formatted) = VarStore::open_or_format(&mut erased).unwrap();
+    assert!(formatted);
+    let mut blank = vec![0u8; 4096];
+    let (_, formatted) = VarStore::open_or_format(&mut blank).unwrap();
+    assert!(formatted);
+    assert_eq!(&blank[..16], &AUTHENTICATED_VARIABLE_STORE_SIGNATURE);
+
+    // Anything that was once a store, or is not recognisably empty, is refused and left as
+    // it is: the firmware runs without it rather than destroying what the OS wrote.
+    let good = store_with_size(96);
+    // (offset, byte) patches and the refusal each earns.
+    let cases = [
+        (21, 0xff, OpenError::NotHealthy),
+        (20, 0, OpenError::NotHealthy),
+        (16, 95, OpenError::BadSize),
+        (3, good[3] ^ 1, OpenError::BadSignature),
+    ];
+    for (at, byte, want) in cases {
+        let mut buf = good.clone();
+        buf[at] = byte;
+        let before = buf.clone();
+        assert_eq!(VarStore::open_or_format(&mut buf).err(), Some(want));
+        assert_eq!(buf, before, "{want:?}");
+        assert_eq!(VarStore::open(&mut buf).err(), Some(want));
+    }
+    let mut junk = vec![0x11u8; 4096];
+    assert_eq!(
+        VarStore::open_or_format(&mut junk).err(),
+        Some(OpenError::BadSignature)
+    );
+    let mut tiny = vec![0xffu8; 20];
+    assert_eq!(
+        VarStore::open_or_format(&mut tiny).err(),
+        Some(OpenError::BufferTooSmall)
+    );
+    assert_eq!(
+        VarStore::open(&mut blank[..0]).err(),
+        Some(OpenError::BufferTooSmall)
+    );
+    assert_eq!(
+        VarStore::open(&mut vec![0u8; 4096]).err(),
+        Some(OpenError::Blank)
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Load options
 
