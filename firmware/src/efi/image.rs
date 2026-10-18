@@ -3,6 +3,7 @@
 
 //! LoadImage, StartImage, Exit and UnloadImage (UEFI 2.10 §7.4), and the loaded-image protocols.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::global_asm;
@@ -79,6 +80,19 @@ unsafe extern "C" {
 #[repr(C)]
 pub struct JumpBuffer([u64; 21]);
 
+/// Where an image is in its life: the only state `Exit` can act on is `Running`, and only
+/// while the image is the innermost one running.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Loaded, not started: UnloadImage and Exit both just unload it.
+    Loaded,
+    /// Its entry point is on the stack; the buffer `Exit` returns through lives in the
+    /// `start_image` frame that called it.
+    Running(*mut JumpBuffer),
+    /// A driver whose entry point returned success: stays until unloaded.
+    Resident,
+}
+
 struct Image {
     handle: Handle,
     loaded: *mut loaded_image::Protocol,
@@ -87,13 +101,16 @@ struct Image {
     base: u64,
     pages: u64,
     subsystem: u16,
-    started: bool,
-    jump: *mut JumpBuffer,
+    state: State,
     exit_data: (usize, *mut u16),
 }
 
 static IMAGES: Global<Vec<Image>> = Global::new(Vec::new());
 static FIRMWARE: Global<Handle> = Global::new(null_mut());
+/// The images whose entry points are on the stack, outermost first: `Exit` is honoured only
+/// for the last, as edk2 honours it only for `mCurrentImage`. An `Exit` for an outer image would
+/// unwind through the inner ones' frames and leave their jump buffers pointing into dead stack.
+static RUNNING: Global<Vec<Handle>> = Global::new(Vec::new());
 
 /// The firmware's own image handle: the agent for its own protocol opens and the parent of the
 /// boot manager's images.
@@ -155,14 +172,24 @@ pub unsafe extern "efiapi" fn load_image(
     size: usize,
     out: *mut Handle,
 ) -> Status {
-    if out.is_null() || !handles::DB.with(|db| db.is_handle(parent)) {
+    // UEFI 2.10 §7.4.1: the parent must be an image handle, and one of the path and the
+    // buffer must be given; a buffer with no size is not a loadable image (edk2's order).
+    if out.is_null()
+        || !handles::DB.with(|db| db.is_image(parent))
+        || (path.is_null() && source.is_null())
+    {
         return Status::INVALID_PARAMETER;
     }
+    if !source.is_null() && size == 0 {
+        return Status::LOAD_ERROR;
+    }
     let full = unsafe { devpath::raw(path) }.to_vec();
-    let (bytes, device, consumed) = if !source.is_null() && size > 0 {
+    let (bytes, device, consumed): (Cow<[u8]>, Handle, usize) = if !source.is_null() {
         let device = bs::locate_device_path_in(&dp::PROTOCOL_GUID, &full);
+        // SAFETY: the caller's word on its own buffer; it is read in place, never copied.
+        let source = unsafe { core::slice::from_raw_parts(source as *const u8, size) };
         (
-            unsafe { core::slice::from_raw_parts(source as *const u8, size) }.to_vec(),
+            Cow::Borrowed(source),
             device.map(|d| d.0).unwrap_or(null_mut()),
             device.map(|d| d.1).unwrap_or(0),
         )
@@ -171,7 +198,7 @@ pub unsafe extern "efiapi" fn load_image(
             return Status::NOT_FOUND;
         }
         match read_from_path(&full) {
-            Ok(r) => r,
+            Ok((data, dev, n)) => (Cow::Owned(data), dev, n),
             Err(s) => return s,
         }
     };
@@ -245,8 +272,7 @@ pub fn load(
             base: loaded.base,
             pages: loaded.pages,
             subsystem: loaded.subsystem,
-            started: false,
-            jump: null_mut(),
+            state: State::Loaded,
             exit_data: (0, null_mut()),
         })
     });
@@ -263,28 +289,38 @@ pub unsafe extern "efiapi" fn start_image(
     exit_size: *mut usize,
     exit_data: *mut *mut u16,
 ) -> Status {
-    let jump = Box::into_raw(Box::new(JumpBuffer([0; 21])));
+    // The buffer `Exit` returns through lives in this frame: both the entry point's return
+    // and `cardea_exit_image` land here, and nothing is allocated to start an image.
+    let mut jump = JumpBuffer([0; 21]);
+    let jump_ptr: *mut JumpBuffer = &mut jump;
     let entry = IMAGES.with(|v| {
         let i = v.iter_mut().find(|i| i.handle == handle)?;
-        if i.started {
+        if i.state != State::Loaded {
             return None;
         }
-        i.started = true;
-        i.jump = jump;
+        i.state = State::Running(jump_ptr);
         Some(i.entry)
     });
     let Some(entry) = entry else {
-        drop(unsafe { Box::from_raw(jump) });
         return Status::INVALID_PARAMETER;
     };
+    let pushed = RUNNING.with(|r| handles::push(r, handle));
+    if pushed.is_err() {
+        IMAGES.with(|v| {
+            if let Some(i) = v.iter_mut().find(|i| i.handle == handle) {
+                i.state = State::Loaded;
+            }
+        });
+        return Status::OUT_OF_RESOURCES;
+    }
     // An image that returns or exits at a raised TPL leaves the firmware at the TPL it started
     // the image at, as edk2 does.
     let tpl = super::events::current_tpl();
-    let status = unsafe { cardea_call_image(entry, handle, tables::system_table(), jump) };
+    let status = unsafe { cardea_call_image(entry, handle, tables::system_table(), jump_ptr) };
+    RUNNING.with(|r| r.pop());
     if super::events::current_tpl() != tpl {
         super::events::restore_tpl(tpl);
     }
-    drop(unsafe { Box::from_raw(jump) });
     let (data, subsystem) = IMAGES.with(|v| {
         v.iter()
             .find(|i| i.handle == handle)
@@ -305,7 +341,7 @@ pub unsafe extern "efiapi" fn start_image(
     } else {
         IMAGES.with(|v| {
             if let Some(i) = v.iter_mut().find(|i| i.handle == handle) {
-                i.jump = null_mut();
+                i.state = State::Resident;
             }
         });
     }
@@ -318,49 +354,53 @@ pub unsafe extern "efiapi" fn exit(
     size: usize,
     data: *mut u16,
 ) -> Status {
-    let state = IMAGES.with(|v| {
-        let i = v.iter_mut().find(|i| i.handle == handle)?;
-        i.exit_data = (size, data);
-        Some((i.started, i.jump))
-    });
+    let current = RUNNING.with(|r| r.last().copied());
+    let state = IMAGES.with(|v| v.iter().find(|i| i.handle == handle).map(|i| i.state));
     match state {
         None => Status::INVALID_PARAMETER,
-        Some((false, _)) => {
+        Some(State::Loaded) => {
             unload(handle);
             Status::SUCCESS
         }
-        Some((true, jump)) if !jump.is_null() => unsafe { cardea_exit_image(jump, status) },
-        Some(_) => Status::INVALID_PARAMETER,
+        // Only the image whose entry point is innermost on the stack may exit (UEFI 2.10
+        // §7.4.5 and edk2's `CoreExit`: `Image != mCurrentImage` is EFI_INVALID_PARAMETER).
+        Some(State::Running(jump)) if current == Some(handle) => {
+            IMAGES.with(|v| {
+                if let Some(i) = v.iter_mut().find(|i| i.handle == handle) {
+                    i.exit_data = (size, data);
+                }
+            });
+            unsafe { cardea_exit_image(jump, status) }
+        }
+        Some(State::Running(_)) | Some(State::Resident) => Status::INVALID_PARAMETER,
     }
 }
 
 pub unsafe extern "efiapi" fn unload_image(handle: Handle) -> Status {
-    let unload_fn = IMAGES.with(|v| {
+    let found = IMAGES.with(|v| {
         v.iter()
             .find(|i| i.handle == handle)
-            .map(|i| unsafe { (*i.loaded).unload })
+            .map(|i| (unsafe { (*i.loaded).unload }, i.state))
     });
-    match unload_fn {
+    match found {
         None => Status::INVALID_PARAMETER,
-        Some(Some(f)) => {
+        Some((_, State::Loaded)) => {
+            unload(handle);
+            Status::SUCCESS
+        }
+        Some((Some(f), _)) => {
             let s = unsafe { f(handle) };
             if s == Status::SUCCESS {
                 unload(handle);
             }
             s
         }
-        Some(None) => {
-            let started = IMAGES.with(|v| v.iter().any(|i| i.handle == handle && i.started));
-            if started {
-                Status::UNSUPPORTED
-            } else {
-                unload(handle);
-                Status::SUCCESS
-            }
-        }
+        Some((None, _)) => Status::UNSUPPORTED,
     }
 }
 
+/// Forget an image: its record, the protocols it opened (an image that is gone holds nothing),
+/// the protocols on its handle, and its memory.
 fn unload(handle: Handle) {
     let img = IMAGES.with(|v| {
         let pos = v.iter().position(|i| i.handle == handle)?;
@@ -369,6 +409,7 @@ fn unload(handle: Handle) {
     let Some(img) = img else {
         return;
     };
+    handles::close_opens_by(handle);
     let _ = handles::uninstall(
         handle,
         &loaded_image::PROTOCOL_GUID,

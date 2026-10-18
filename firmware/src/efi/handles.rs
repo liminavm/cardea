@@ -6,13 +6,27 @@
 //! Handles are kept in creation order, which is the order LocateHandle reports them in: boot
 //! loaders enumerate disks that way, so it must be stable.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
-use r_efi::efi::{self, Guid, Handle, Status};
+use r_efi::efi::{self, Guid, Handle};
 
 use crate::sync::Global;
+
+/// What the database refuses, in the words of UEFI 2.10 §7.3; the boot-services table turns
+/// each into its status code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Not a handle the database knows.
+    NoSuchHandle,
+    /// The handle already has the protocol (InstallProtocolInterface).
+    Duplicate,
+    /// The handle does not have the protocol, or not with that interface.
+    NotInstalled,
+    /// The protocol is held open BY_DRIVER or EXCLUSIVE by an image that has not let go.
+    InUse,
+    OutOfResources,
+}
 
 #[derive(Clone, Copy)]
 pub struct Open {
@@ -26,6 +40,15 @@ pub struct Interface {
     pub guid: Guid,
     pub ptr: *mut c_void,
     pub opens: Vec<Open>,
+}
+
+impl Interface {
+    /// Whether an image holds the protocol in a way that blocks its removal.
+    pub fn held(&self) -> bool {
+        self.opens.iter().any(|o| {
+            o.attributes & (efi::OPEN_PROTOCOL_BY_DRIVER | efi::OPEN_PROTOCOL_EXCLUSIVE) != 0
+        })
+    }
 }
 
 pub struct HandleEntry {
@@ -46,20 +69,38 @@ pub struct Notify {
 pub struct Database {
     pub handles: Vec<HandleEntry>,
     pub notifies: Vec<Notify>,
+    /// The last handle value given out; see `new_handle`.
+    last: usize,
 }
 
 pub static DB: Global<Database> = Global::new(Database {
     handles: Vec::new(),
     notifies: Vec::new(),
+    last: 0,
 });
 
-/// A handle is the address of a small allocation that lives as long as the handle: unique,
-/// non-null and never reused while valid.
-fn new_handle() -> Handle {
-    Box::into_raw(Box::new(0u64)) as Handle
+/// Grow a vector by one, answering `OutOfResources` rather than aborting when the heap is
+/// exhausted (an image can drain it with AllocatePages, legitimately).
+pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), Error> {
+    v.try_reserve(1).map_err(|_| Error::OutOfResources)?;
+    v.push(x);
+    Ok(())
 }
 
 impl Database {
+    /// A handle is a value that was never a handle before and is never reused, so a stale one
+    /// an image kept fails on its own: a counter stepping by the alignment of a pointer,
+    /// starting above null. It is not an address and nothing dereferences it.
+    fn new_handle(&mut self) -> Handle {
+        self.last += 8;
+        self.last as Handle
+    }
+
+    /// A RegisterProtocolNotify token: the same counter, so it is never a handle either.
+    pub fn new_key(&mut self) -> *mut c_void {
+        self.new_handle()
+    }
+
     pub fn find(&self, h: Handle) -> Option<&HandleEntry> {
         self.handles.iter().find(|e| e.handle == h)
     }
@@ -76,16 +117,24 @@ impl Database {
             .map(|i| i.ptr)
     }
 
-    pub fn handles_with(&self, guid: &Guid) -> Vec<Handle> {
-        self.handles
-            .iter()
-            .filter(|e| e.protocols.iter().any(|i| i.guid == *guid))
-            .map(|e| e.handle)
-            .collect()
+    pub fn handles_with(&self, guid: &Guid) -> Result<Vec<Handle>, Error> {
+        let mut out = Vec::new();
+        for e in &self.handles {
+            if e.protocols.iter().any(|i| i.guid == *guid) {
+                push(&mut out, e.handle)?;
+            }
+        }
+        Ok(out)
     }
 
     pub fn is_handle(&self, h: Handle) -> bool {
         !h.is_null() && self.find(h).is_some()
+    }
+
+    /// Whether `h` is the handle of a loaded image: the only kind that may act as an agent.
+    pub fn is_image(&self, h: Handle) -> bool {
+        self.interface(h, &r_efi::protocols::loaded_image::PROTOCOL_GUID)
+            .is_some()
     }
 }
 
@@ -95,10 +144,14 @@ pub fn install(
     handle: &mut Handle,
     guid: Guid,
     ptr: *mut c_void,
-) -> Result<Vec<efi::Event>, Status> {
+) -> Result<Vec<efi::Event>, Error> {
     DB.with(|db| {
-        if handle.is_null() {
-            let h = new_handle();
+        let fresh = handle.is_null();
+        if fresh {
+            db.handles
+                .try_reserve(1)
+                .map_err(|_| Error::OutOfResources)?;
+            let h = db.new_handle();
             db.handles.push(HandleEntry {
                 handle: h,
                 protocols: Vec::new(),
@@ -106,38 +159,48 @@ pub fn install(
             *handle = h;
         }
         let h = *handle;
-        let entry = db.find_mut(h).ok_or(Status::INVALID_PARAMETER)?;
+        let entry = db.find_mut(h).ok_or(Error::NoSuchHandle)?;
         if entry.protocols.iter().any(|i| i.guid == guid) {
-            return Err(Status::INVALID_PARAMETER);
+            return Err(Error::Duplicate);
         }
-        entry.protocols.push(Interface {
-            guid,
-            ptr,
-            opens: Vec::new(),
-        });
+        let r = push(
+            &mut entry.protocols,
+            Interface {
+                guid,
+                ptr,
+                opens: Vec::new(),
+            },
+        );
+        if let Err(e) = r {
+            if fresh {
+                db.handles.pop();
+                *handle = core::ptr::null_mut();
+            }
+            return Err(e);
+        }
         let mut events = Vec::new();
         for n in db.notifies.iter_mut().filter(|n| n.guid == guid) {
-            n.pending.push(h);
-            events.push(n.event);
+            // A registration the heap cannot serve misses this handle; the install stands.
+            if push(&mut n.pending, h).is_ok() {
+                let _ = push(&mut events, n.event);
+            }
         }
         Ok(events)
     })
 }
 
-pub fn uninstall(h: Handle, guid: &Guid, ptr: *mut c_void) -> Result<(), Status> {
+pub fn uninstall(h: Handle, guid: &Guid, ptr: *mut c_void) -> Result<(), Error> {
     DB.with(|db| {
-        let entry = db.find_mut(h).ok_or(Status::INVALID_PARAMETER)?;
+        let entry = db.find_mut(h).ok_or(Error::NoSuchHandle)?;
         let i = entry
             .protocols
             .iter()
             .position(|i| i.guid == *guid && i.ptr == ptr)
-            .ok_or(Status::NOT_FOUND)?;
+            .ok_or(Error::NotInstalled)?;
         // A protocol opened BY_DRIVER/EXCLUSIVE cannot be removed without the driver letting go;
         // the firmware's own drivers never open that way, so any such open is an image's.
-        if entry.protocols[i].opens.iter().any(|o| {
-            o.attributes & (efi::OPEN_PROTOCOL_BY_DRIVER | efi::OPEN_PROTOCOL_EXCLUSIVE) != 0
-        }) {
-            return Err(Status::ACCESS_DENIED);
+        if entry.protocols[i].held() {
+            return Err(Error::InUse);
         }
         entry.protocols.remove(i);
         if entry.protocols.is_empty() {
@@ -146,7 +209,7 @@ pub fn uninstall(h: Handle, guid: &Guid, ptr: *mut c_void) -> Result<(), Status>
             for n in db.notifies.iter_mut() {
                 n.pending.retain(|p| *p != gone.handle);
             }
-            // The handle token is deliberately leaked: an image may still compare against it.
+            // The handle value is never reused: an image may still compare against it.
         }
         Ok(())
     })
@@ -157,34 +220,53 @@ pub fn reinstall(
     guid: &Guid,
     old: *mut c_void,
     new: *mut c_void,
-) -> Result<Vec<efi::Event>, Status> {
+) -> Result<Vec<efi::Event>, Error> {
     DB.with(|db| {
-        let entry = db.find_mut(h).ok_or(Status::INVALID_PARAMETER)?;
+        let entry = db.find_mut(h).ok_or(Error::NoSuchHandle)?;
         let i = entry
             .protocols
             .iter_mut()
             .find(|i| i.guid == *guid && i.ptr == old)
-            .ok_or(Status::NOT_FOUND)?;
+            .ok_or(Error::NotInstalled)?;
+        // The consumer holding it BY_DRIVER/EXCLUSIVE would keep using the old interface.
+        if i.held() {
+            return Err(Error::InUse);
+        }
         i.ptr = new;
         let mut events = Vec::new();
         for n in db.notifies.iter_mut().filter(|n| n.guid == *guid) {
-            n.pending.push(h);
-            events.push(n.event);
+            if push(&mut n.pending, h).is_ok() {
+                let _ = push(&mut events, n.event);
+            }
         }
         Ok(events)
     })
+}
+
+/// Forget every protocol open held by `agent`: an image that is gone holds nothing, so what it
+/// opened BY_DRIVER no longer blocks uninstalling (edk2's `CoreUnloadAndCloseImage` does the
+/// same walk).
+pub fn close_opens_by(agent: Handle) {
+    DB.with(|db| {
+        for e in db.handles.iter_mut() {
+            for i in e.protocols.iter_mut() {
+                i.opens.retain(|o| o.agent != agent);
+            }
+        }
+    });
 }
 
 pub fn interface(h: Handle, guid: &Guid) -> Option<*mut c_void> {
     DB.with(|db| db.interface(h, guid))
 }
 
+/// Every handle with the protocol; an exhausted heap reads as none.
 pub fn handles_with(guid: &Guid) -> Vec<Handle> {
-    DB.with(|db| db.handles_with(guid))
+    DB.with(|db| db.handles_with(guid).unwrap_or_default())
 }
 
 /// Convenience for the firmware's own drivers: install several protocols on one handle.
-pub fn install_many(handle: &mut Handle, protocols: &[(Guid, *mut c_void)]) -> Result<(), Status> {
+pub fn install_many(handle: &mut Handle, protocols: &[(Guid, *mut c_void)]) -> Result<(), Error> {
     for &(guid, ptr) in protocols {
         let events = install(handle, guid, ptr)?;
         for e in events {

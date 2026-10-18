@@ -4,20 +4,32 @@
 //! The system table and its configuration tables.
 //!
 //! The tables are statics: they live in the firmware image, which the memory map describes as
-//! runtime-services memory, so the OS can still read them after ExitBootServices.
+//! runtime-services memory, so the OS can still read them after ExitBootServices. The OS keeps
+//! their addresses, so they are reached through `Global::as_ptr`.
 
 use core::ffi::c_void;
-use core::ptr::{addr_of, addr_of_mut, null_mut};
+use core::ptr::null_mut;
 
-use r_efi::efi::{self, Guid, Status};
+use r_efi::efi::{self, Guid};
+
+use crate::sync::Global;
 
 pub const MAX_CONFIG_TABLES: usize = 32;
 
-pub static mut CONFIG_TABLES: [efi::ConfigurationTable; MAX_CONFIG_TABLES] =
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Removing a table that is not installed.
+    NotInstalled,
+    /// No slot left for another table.
+    Full,
+}
+
+pub static CONFIG_TABLES: Global<[efi::ConfigurationTable; MAX_CONFIG_TABLES]> = Global::new(
     [efi::ConfigurationTable {
         vendor_guid: Guid::from_fields(0, 0, 0, 0, 0, &[0; 6]),
         vendor_table: null_mut(),
-    }; MAX_CONFIG_TABLES];
+    }; MAX_CONFIG_TABLES],
+);
 
 /// "Cardea", NUL-terminated UTF-16: the system table's FirmwareVendor.
 pub static VENDOR: [u16; 7] = [
@@ -30,7 +42,7 @@ pub static VENDOR: [u16; 7] = [
     0,
 ];
 
-pub static mut ST: efi::SystemTable = efi::SystemTable {
+pub static ST: Global<efi::SystemTable> = Global::new(efi::SystemTable {
     hdr: efi::TableHeader {
         signature: efi::SYSTEM_TABLE_SIGNATURE,
         revision: efi::SYSTEM_TABLE_REVISION_2_70,
@@ -50,66 +62,79 @@ pub static mut ST: efi::SystemTable = efi::SystemTable {
     boot_services: null_mut(),
     number_of_table_entries: 0,
     configuration_table: null_mut(),
-};
+});
 
+/// The system table's address, for the OS and the images.
 pub fn system_table() -> *mut efi::SystemTable {
-    addr_of_mut!(ST)
+    ST.as_ptr()
 }
 
-/// Recompute a table header's CRC32 over `size` bytes (the header's own CRC zeroed first).
-pub unsafe fn update_crc(hdr: *mut efi::TableHeader) {
-    unsafe {
-        (*hdr).crc32 = 0;
-        let size = (*hdr).header_size as usize;
-        let bytes = core::slice::from_raw_parts(hdr as *const u8, size);
-        (*hdr).crc32 = crate::crc32(bytes);
-    }
+/// Recompute a UEFI table's header CRC32 over the `header_size` bytes the header announces (the
+/// CRC field itself zeroed first). `hdr` names the table's header field.
+pub fn stamp_crc<T>(table: &mut T, hdr: impl Fn(&mut T) -> &mut efi::TableHeader) {
+    hdr(table).crc32 = 0;
+    let size = (hdr(table).header_size as usize).min(core::mem::size_of::<T>());
+    // SAFETY: a UEFI table is a `repr(C)` struct of plain integers and pointers, so its bytes
+    // are initialised; `size` is bounded by the struct's own size.
+    let bytes = unsafe { core::slice::from_raw_parts(table as *const T as *const u8, size) };
+    let crc = crate::crc32(bytes);
+    hdr(table).crc32 = crc;
 }
 
 pub fn refresh_system_table_crc() {
-    unsafe { update_crc(addr_of_mut!(ST.hdr)) };
+    ST.with(|st| stamp_crc(st, |st| &mut st.hdr));
+}
+
+/// InstallConfigurationTable for the firmware's own tables: the status is for callers that
+/// only log it.
+pub fn install_config_table(guid: Guid, table: *mut c_void) -> efi::Status {
+    match install(guid, table) {
+        Ok(()) => efi::Status::SUCCESS,
+        Err(Error::NotInstalled) => efi::Status::NOT_FOUND,
+        Err(Error::Full) => efi::Status::OUT_OF_RESOURCES,
+    }
 }
 
 /// InstallConfigurationTable: add, replace, or (with a null table) remove the entry for `guid`.
-pub fn install_config_table(guid: Guid, table: *mut c_void) -> Status {
-    // SAFETY: firmware state, single CPU; the array is only touched here and read by images.
-    unsafe {
-        let st = &mut *addr_of_mut!(ST);
-        let tables = &mut *addr_of_mut!(CONFIG_TABLES);
-        let n = st.number_of_table_entries;
-        let pos = tables[..n].iter().position(|t| t.vendor_guid == guid);
-        match (pos, table.is_null()) {
-            (Some(i), false) => tables[i].vendor_table = table,
-            (Some(i), true) => {
-                tables.copy_within(i + 1..n, i);
-                st.number_of_table_entries -= 1;
-            }
-            (None, true) => return Status::NOT_FOUND,
-            (None, false) => {
-                if n == MAX_CONFIG_TABLES {
-                    return Status::OUT_OF_RESOURCES;
+pub fn install(guid: Guid, table: *mut c_void) -> Result<(), Error> {
+    let r = ST.with(|st| {
+        CONFIG_TABLES.with(|tables| {
+            let n = st.number_of_table_entries;
+            let pos = tables[..n].iter().position(|t| t.vendor_guid == guid);
+            match (pos, table.is_null()) {
+                (Some(i), false) => tables[i].vendor_table = table,
+                (Some(i), true) => {
+                    tables.copy_within(i + 1..n, i);
+                    st.number_of_table_entries -= 1;
                 }
-                tables[n] = efi::ConfigurationTable {
-                    vendor_guid: guid,
-                    vendor_table: table,
-                };
-                st.number_of_table_entries += 1;
+                (None, true) => return Err(Error::NotInstalled),
+                (None, false) => {
+                    if n == MAX_CONFIG_TABLES {
+                        return Err(Error::Full);
+                    }
+                    tables[n] = efi::ConfigurationTable {
+                        vendor_guid: guid,
+                        vendor_table: table,
+                    };
+                    st.number_of_table_entries += 1;
+                }
             }
-        }
-        st.configuration_table = addr_of_mut!(CONFIG_TABLES) as *mut efi::ConfigurationTable;
-    }
+            st.configuration_table = CONFIG_TABLES.as_ptr() as *mut efi::ConfigurationTable;
+            Ok(())
+        })
+    });
+    r?;
     refresh_system_table_crc();
     crate::efi::events::signal_group(&guid);
-    Status::SUCCESS
+    Ok(())
 }
 
 pub fn config_table(guid: &Guid) -> Option<*mut c_void> {
-    unsafe {
-        let st = &*addr_of!(ST);
-        let tables = &*addr_of!(CONFIG_TABLES);
-        tables[..st.number_of_table_entries]
+    let n = ST.with(|st| st.number_of_table_entries);
+    CONFIG_TABLES.with(|tables| {
+        tables[..n]
             .iter()
             .find(|t| t.vendor_guid == *guid)
             .map(|t| t.vendor_table)
-    }
+    })
 }

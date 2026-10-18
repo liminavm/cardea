@@ -84,10 +84,10 @@ SABOTAGES = [
         'kani:cardea-memmap:proofs::images_cannot_free_firmware_or_platform_memory',
     ),
     (
-        'an allocation may overlap the region above it',
+        'a split may leave the head overlapping the allocation',
         'crates/memmap/src/lib.rs',
-        '                let s = top.checked_sub(size)? & !(align - 1);\n                (s >= r.start.0).then_some(PhysAddr(s))',
-        '                let s = top.checked_sub(size)? & !(align - 1);\n                (s + size >= r.start.0).then_some(PhysAddr(s))',
+        '            self.regions[i].pages = Pages(head);',
+        '            self.regions[i].pages = Pages(head + 1);',
         'kani:cardea-memmap:proofs::allocate_never_wraps_and_keeps_the_invariant',
     ),
     (
@@ -96,6 +96,20 @@ SABOTAGES = [
         '            .position(|r| r.start <= start && end <= r.end())\n            .ok_or(Error::NotFound)?;\n        let r = self.regions[i];\n        if r.kind != from {',
         '            .position(|r| r.start <= start)\n            .ok_or(Error::NotFound)?;\n        let r = self.regions[i];\n        if r.kind != from {',
         'kani:cardea-memmap:proofs::retype_never_wraps_and_keeps_the_invariant',
+    ),
+    (
+        'a day the month does not have is accepted',
+        'crates/time/src/lib.rs',
+        '            && self.day <= days_in_month(self.year, self.month)\n',
+        '            && self.day <= 31\n',
+        'cardea-time:invalid_fields_are_refused',
+    ),
+    (
+        'a leap day is lost converting the clock',
+        'crates/time/src/lib.rs',
+        '    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;',
+        '    let doe = yoe * 365 + yoe / 4 + doy;',
+        'kani:cardea-time:proofs::pl031_seconds_round_trip',
     ),
 ]
 
