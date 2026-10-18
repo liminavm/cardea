@@ -569,4 +569,48 @@ mod proofs {
         assert_eq!(read_u16(data, off).is_ok(), off.saturating_add(2) <= len);
         assert_eq!(read_u64(data, off).is_ok(), off.saturating_add(8) <= len);
     }
+
+    /// Whatever a section header says, what `load` copies never exceeds the raw data, and what
+    /// the section occupies never falls short of either its virtual size or what is copied.
+    #[kani::proof]
+    fn section_sizes_nest() {
+        let bytes: [u8; SECTION_HEADER_SIZE] = kani::any();
+        let s = Section::from_bytes(&bytes);
+        assert!(s.copy_size() <= s.size_of_raw_data);
+        assert!(s.loaded_size() >= s.virtual_size);
+        assert!(s.loaded_size() >= s.copy_size());
+        assert!(s.name_bytes().len() <= 8);
+    }
+
+    /// The certificate table iterator stays inside its table for every table of up to 24
+    /// bytes: each certificate's data lies within it, and the walk ends.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn certificates_stay_inside_the_table() {
+        let bytes: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 24);
+        let table = &bytes[..len];
+        let mut it = Certificates { table, offset: 0 };
+        let mut n = 0;
+        while let Some(c) = it.next() {
+            n += 1;
+            assert!(n <= 3);
+            if let Ok(c) = c {
+                assert!(
+                    c.data.len() <= len.saturating_sub(authenticode::WIN_CERTIFICATE_HEADER_SIZE)
+                );
+            }
+        }
+    }
+
+    /// Rounding a size up to a page never goes below it, lands on a page, and saturates at
+    /// the last page rather than wrapping.
+    #[kani::proof]
+    fn page_round_up_is_monotone_and_aligned() {
+        let v: u32 = kani::any();
+        let r = load::page_round_up(v);
+        assert!(r >= v || v > !(PAGE_SIZE - 1));
+        assert!(r % PAGE_SIZE == 0);
+    }
 }

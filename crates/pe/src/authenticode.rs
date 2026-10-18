@@ -26,7 +26,7 @@ pub const WIN_CERT_TYPE_EFI_PKCS115: u16 = 0x0EF0;
 /// `WIN_CERT_TYPE_EFI_GUID`.
 pub const WIN_CERT_TYPE_EFI_GUID: u16 = 0x0EF1;
 
-const WIN_CERTIFICATE_HEADER_SIZE: usize = 8;
+pub(crate) const WIN_CERTIFICATE_HEADER_SIZE: usize = 8;
 
 impl<'a> PeImage<'a> {
     /// Feeds the Authenticode-covered byte ranges of the image file to `update`, in hashing
@@ -122,8 +122,8 @@ pub struct Certificate<'a> {
 /// length is impossible.
 #[derive(Clone)]
 pub struct Certificates<'a> {
-    table: &'a [u8],
-    offset: usize,
+    pub(crate) table: &'a [u8],
+    pub(crate) offset: usize,
 }
 
 impl<'a> Iterator for Certificates<'a> {

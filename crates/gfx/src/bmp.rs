@@ -268,6 +268,35 @@ pub fn draw_bmp_centered<F: Framebuffer + ?Sized>(
     draw_bmp(fb, bmp, x, y)
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every header and every file of up to 72 bytes, `parse` returns, and what it
+    /// accepts names a pixel array and a palette inside the file, the palette before the
+    /// pixels.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn parse_stays_inside_the_file() {
+        let bytes: [u8; 72] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 72);
+        let raw = &bytes[..len];
+        if let Ok(b) = Bmp::parse(raw) {
+            let base = raw.as_ptr() as usize;
+            let pixels = b.pixels.as_ptr() as usize;
+            assert!(pixels >= base && pixels + b.pixels.len() <= base + len);
+            assert!(b.pixels.len() == b.row_stride * b.height as usize);
+            if !b.palette.is_empty() {
+                let palette = b.palette.as_ptr() as usize;
+                assert!(palette >= base && palette + b.palette.len() <= pixels);
+            }
+            assert!(b.width >= 1 && b.width <= MAX_DIMENSION);
+            assert!(b.height >= 1 && b.height <= MAX_DIMENSION);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -414,6 +443,9 @@ pub(crate) mod tests {
         let pal8 = build(1, 1, 8, &[[0; 4]], &[vec![0]]);
         let mut d = pal8.clone();
         d[46..50].copy_from_slice(&200u32.to_le_bytes());
+        assert_eq!(Bmp::parse(&d).err(), Some(BmpError::BadPalette));
+        // Two entries fit in the file (over the pixel byte) but not before the pixels.
+        d[46..50].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(Bmp::parse(&d).err(), Some(BmpError::BadPalette));
         d[46..50].copy_from_slice(&257u32.to_le_bytes());
         assert_eq!(Bmp::parse(&d).err(), Some(BmpError::BadPalette));

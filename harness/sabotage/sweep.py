@@ -104,6 +104,62 @@ SABOTAGES = [
         '        matches!(self.state, VAR_ADDED | VAR_ADDED_IN_TRANSITION)',
         'cardea-varstore:records_with_impossible_attributes_are_not_variables',
     ),
+    (
+        "a section's raw data may run past the file",
+        'crates/pe/src/lib.rs',
+        '                if raw_end as usize > data.len() {',
+        '                if raw_end as usize > data.len() + 0x1000 {',
+        'cardea-pe:rejects_raw_data_past_the_file',
+    ),
+    (
+        'SectionAlignment may be zero',
+        'crates/pe/src/lib.rs',
+        '        if !section_alignment.is_power_of_two() {',
+        '        if section_alignment != 0 && !section_alignment.is_power_of_two() {',
+        'cardea-pe:rejects_zero_section_alignment',
+    ),
+    (
+        'a certificate table may overlap the hashed data',
+        'crates/pe/src/authenticode.rs',
+        '            } else if file_size < hashed + cert_size {',
+        '            } else if false {',
+        'cardea-pe:certificate_table_overlapping_hashed_data_is_an_error',
+    ),
+    (
+        'a WIN_CERTIFICATE may claim a length past its table',
+        'crates/pe/src/authenticode.rs',
+        '            if length < WIN_CERTIFICATE_HEADER_SIZE || length > self.table.len() - at {',
+        '            if length < WIN_CERTIFICATE_HEADER_SIZE {',
+        'cardea-pe:bad_certificate_length_is_reported',
+    ),
+    (
+        'a BMP palette may overlap the pixel array',
+        'crates/gfx/src/bmp.rs',
+        '            if end > pixel_offset {',
+        '            if false {',
+        'cardea-gfx:hostile_headers',
+    ),
+    (
+        'a BMP pixel array may run past the file',
+        'crates/gfx/src/bmp.rs',
+        '            .and_then(|end| raw.get(pixel_offset..end))',
+        '            .and_then(|end| raw.get(pixel_offset..end.min(raw.len())))',
+        'cardea-gfx:hostile_headers',
+    ),
+    (
+        'a variable name without its NUL is a variable',
+        'crates/varstore/src/lib.rs',
+        '        (nul == [0, 0]).then_some(body)',
+        '        Some(body).filter(|_| nul.len() == 2)',
+        'cardea-varstore:malformed_names_are_not_variables',
+    ),
+    (
+        'a second VAR_ADDED copy of a variable is live too',
+        'crates/varstore/src/lib.rs',
+        '                !self.has_earlier_added_twin(r)\n            } else {',
+        '                true\n            } else {',
+        'cardea-varstore:two_added_copies_walk_once',
+    ),
 ]
 
 

@@ -198,7 +198,7 @@ pub struct MemoryProtections<'a> {
     sections: crate::Sections<'a>,
 }
 
-fn page_round_up(v: u32) -> u32 {
+pub(crate) fn page_round_up(v: u32) -> u32 {
     // SizeOfImage-bounded values plus one page cannot overflow u64; saturate the u32 result.
     let r = (u64::from(v) + u64::from(PAGE_SIZE) - 1) & !(u64::from(PAGE_SIZE) - 1);
     r.min(u64::from(!(PAGE_SIZE - 1))) as u32
