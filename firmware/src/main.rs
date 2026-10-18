@@ -56,6 +56,7 @@ const STACK_SIZE: u64 = 1 << 20;
 unsafe extern "C" {
     static __image_start: u8;
     static __text_end: u8;
+    static __image_end: u8;
     static __firmware_end: u8;
     fn cardea_switch_stack(top: u64, next: extern "C" fn() -> !) -> !;
 }
@@ -200,7 +201,15 @@ extern "C" fn boot_services_phase() -> ! {
     efi::bs::init();
     runtime::init(m.rtc, m.psci_hvc);
     efi::image::init();
+    vars::init(&m);
     console::init();
+    if let Some(tpm) = m.tpm {
+        let (start, _) = image_range();
+        let end = core::ptr::addr_of!(__image_end) as u64;
+        let image =
+            unsafe { core::slice::from_raw_parts(start as *const u8, (end - start) as usize) };
+        tcg::init(tpm, image);
+    }
     devices::connect(&m);
     acpi::install(&m, None);
     if smbios_size().is_some() {

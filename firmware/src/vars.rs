@@ -2,50 +2,345 @@
 // Copyright © 2026 Gustavo Noronha Silva
 
 //! UEFI variables: the VMM-provided non-volatile store and a RAM store for volatile variables.
+//!
+//! The non-volatile store is libkrun's `libkrun,efi-variable-store` window, file-backed by the
+//! VMM, in edk2's emulated-NV authenticated format, so a VM keeps its variables across a change
+//! of firmware in either direction. A machine without the window gets a RAM store that lasts
+//! for the boot.
+//!
+//! The runtime services run here too, after ExitBootServices: nothing on these paths may use
+//! the heap, and both stores live in runtime-services memory.
 
 use core::ffi::c_void;
 
-use r_efi::efi::{Guid, Status};
+use cardea_varstore::{HeaderFormat, Phase, VarStore};
+use r_efi::efi::{self, Guid, Status};
 
-pub unsafe fn get(
-    _name: *mut u16,
-    _guid: *mut Guid,
-    _attrs: *mut u32,
-    _size: *mut usize,
-    _data: *mut c_void,
-) -> Status {
-    Status::NOT_FOUND
+use crate::machine::Machine;
+use crate::sync::Global;
+use crate::{mem, println, runtime};
+
+const VOLATILE_SIZE: usize = 64 * 1024;
+const RAM_NV_SIZE: usize = 256 * 1024;
+const MAX_NAME: usize = 512;
+
+struct Stores {
+    nv: VarStore<'static>,
+    volatile: VarStore<'static>,
 }
 
-pub unsafe fn next_name(_size: *mut usize, _name: *mut u16, _guid: *mut Guid) -> Status {
-    Status::NOT_FOUND
+static STORES: Global<Option<Stores>> = Global::new(None);
+
+fn region(kind: u32, size: usize) -> Option<&'static mut [u8]> {
+    let base = mem::allocate_pages(
+        efi::ALLOCATE_ANY_PAGES,
+        kind,
+        mem::pages_for(size as u64),
+        0,
+    )
+    .ok()?;
+    Some(unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size) })
+}
+
+fn open_or_format(buf: &'static mut [u8]) -> Option<VarStore<'static>> {
+    let p = buf.as_mut_ptr();
+    let len = buf.len();
+    if let Ok(s) = VarStore::open(buf) {
+        return Some(s);
+    }
+    // A new store file is all zeroes; an erased one all 0xFF. Either way, start afresh.
+    let buf = unsafe { core::slice::from_raw_parts_mut(p, len) };
+    VarStore::format(buf, HeaderFormat::Authenticated).ok()
+}
+
+pub fn init(m: &Machine) {
+    let nv_buf = match m.efi_vars {
+        Some(r) => unsafe { core::slice::from_raw_parts_mut(r.base as *mut u8, r.size as usize) },
+        None => {
+            println!("cardea: no variable store from the VMM; variables last for this boot");
+            match region(efi::RUNTIME_SERVICES_DATA, RAM_NV_SIZE) {
+                Some(b) => b,
+                None => return,
+            }
+        }
+    };
+    let Some(nv) = open_or_format(nv_buf) else {
+        println!("cardea: the variable store is unusable");
+        return;
+    };
+    let Some(vbuf) = region(efi::RUNTIME_SERVICES_DATA, VOLATILE_SIZE) else {
+        return;
+    };
+    let Ok(volatile) = VarStore::format(vbuf, HeaderFormat::Authenticated) else {
+        return;
+    };
+    STORES.set(Some(Stores { nv, volatile }));
+}
+
+/// Volatile variables cannot change once the OS runs.
+pub fn exit_boot_services() {
+    STORES.with(|s| {
+        if let Some(s) = s {
+            s.volatile.set_read_only(true);
+        }
+    });
+}
+
+fn phase() -> Phase {
+    if runtime::at_runtime() {
+        Phase::Runtime
+    } else {
+        Phase::BootServices
+    }
+}
+
+fn status(e: cardea_varstore::Status) -> Status {
+    Status::from_usize(e.efi_status())
+}
+
+fn guid_bytes(g: &Guid) -> [u8; 16] {
+    *g.as_bytes()
+}
+
+/// A NUL-terminated name, without the NUL; None if it is unterminated within MAX_NAME.
+unsafe fn name<'a>(p: *const u16) -> Option<&'a [u16]> {
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0;
+    while unsafe { *p.add(n) } != 0 {
+        n += 1;
+        if n >= MAX_NAME {
+            return None;
+        }
+    }
+    Some(unsafe { core::slice::from_raw_parts(p, n) })
+}
+
+pub unsafe fn get(
+    name_p: *mut u16,
+    guid: *mut Guid,
+    attrs: *mut u32,
+    size: *mut usize,
+    data: *mut c_void,
+) -> Status {
+    let Some(n) = (unsafe { name(name_p) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    if guid.is_null() || size.is_null() || n.is_empty() {
+        return Status::INVALID_PARAMETER;
+    }
+    let g = guid_bytes(unsafe { &*guid });
+    let have = unsafe { *size };
+    let ph = phase();
+    let r = STORES.with(|s| {
+        let s = s.as_ref()?;
+        let v = s.volatile.get(n, &g, ph).or_else(|_| s.nv.get(n, &g, ph));
+        Some(v.map(|v| {
+            let len = v.data.len();
+            if len <= have && !(len > 0 && data.is_null()) {
+                unsafe { core::ptr::copy_nonoverlapping(v.data.as_ptr(), data as *mut u8, len) };
+            }
+            (v.attributes, len)
+        }))
+    });
+    match r {
+        None => Status::NOT_FOUND,
+        Some(Err(e)) => status(e),
+        Some(Ok((a, len))) => unsafe {
+            *size = len;
+            if len > have {
+                return Status::BUFFER_TOO_SMALL;
+            }
+            if len > 0 && data.is_null() {
+                return Status::INVALID_PARAMETER;
+            }
+            if !attrs.is_null() {
+                *attrs = a;
+            }
+            Status::SUCCESS
+        },
+    }
+}
+
+pub unsafe fn next_name(size: *mut usize, name_p: *mut u16, guid: *mut Guid) -> Status {
+    if size.is_null() || name_p.is_null() || guid.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    let cap = unsafe { *size } / 2;
+    // The caller's previous name must be terminated within its buffer.
+    let Some(prev) = (0..cap)
+        .position(|i| unsafe { *name_p.add(i) } == 0)
+        .map(|n| unsafe { core::slice::from_raw_parts(name_p, n) })
+    else {
+        return Status::INVALID_PARAMETER;
+    };
+    let g = guid_bytes(unsafe { &*guid });
+    let ph = phase();
+    STORES.with(|s| {
+        let Some(s) = s.as_ref() else {
+            return Status::NOT_FOUND;
+        };
+        // Volatile variables first, then non-volatile ones.
+        let next = if prev.is_empty() {
+            s.volatile
+                .next_variable_name(&[], &g, ph)
+                .or_else(|_| s.nv.next_variable_name(&[], &g, ph))
+        } else if s.volatile.get(prev, &g, ph).is_ok() {
+            match s.volatile.next_variable_name(prev, &g, ph) {
+                Err(cardea_varstore::Status::NotFound) => s.nv.next_variable_name(&[], &g, ph),
+                r => r,
+            }
+        } else {
+            s.nv.next_variable_name(prev, &g, ph)
+        };
+        let v = match next {
+            Ok(v) => v,
+            Err(e) => return status(e),
+        };
+        let out = unsafe { core::slice::from_raw_parts_mut(name_p, cap) };
+        match v.name.copy_with_nul(out) {
+            Ok(_) => {
+                unsafe {
+                    *(guid as *mut [u8; 16]) = v.guid;
+                    *size = v.name.size_with_nul();
+                }
+                Status::SUCCESS
+            }
+            Err(e) => {
+                if let cardea_varstore::Status::BufferTooSmall(n) = e {
+                    unsafe { *size = n };
+                }
+                status(e)
+            }
+        }
+    })
 }
 
 pub unsafe fn set(
-    _name: *mut u16,
-    _guid: *mut Guid,
-    _attrs: u32,
-    _size: usize,
-    _data: *mut c_void,
+    name_p: *mut u16,
+    guid: *mut Guid,
+    attrs: u32,
+    size: usize,
+    data: *mut c_void,
 ) -> Status {
-    Status::SUCCESS
+    let Some(n) = (unsafe { name(name_p) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    if guid.is_null() || n.is_empty() || (size > 0 && data.is_null()) {
+        return Status::INVALID_PARAMETER;
+    }
+    let g = guid_bytes(unsafe { &*guid });
+    let bytes = if size == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(data as *const u8, size) }
+    };
+    write_units(n, &g, attrs, bytes)
+}
+
+fn write_units(n: &[u16], g: &[u8; 16], attrs: u32, bytes: &[u8]) -> Status {
+    let ph = phase();
+    STORES.with(|s| {
+        let Some(s) = s.as_mut() else {
+            return Status::NOT_FOUND;
+        };
+        let deleting = attrs & !efi::VARIABLE_APPEND_WRITE == 0
+            || (bytes.is_empty() && attrs & efi::VARIABLE_APPEND_WRITE == 0);
+        // A variable lives in one store: a delete goes where it is, and a change of
+        // volatility is refused, as the variable's attributes must match.
+        let in_volatile = s.volatile.get(n, g, Phase::BootServices).is_ok();
+        let in_nv = s.nv.get(n, g, Phase::BootServices).is_ok();
+        let r = if deleting {
+            if in_volatile {
+                s.volatile.set(n, g, attrs, bytes, ph)
+            } else {
+                s.nv.set(n, g, attrs, bytes, ph)
+            }
+        } else if attrs & efi::VARIABLE_NON_VOLATILE != 0 {
+            if in_volatile {
+                Err(cardea_varstore::Status::InvalidParameter)
+            } else {
+                s.nv.set(n, g, attrs, bytes, ph)
+            }
+        } else if in_nv {
+            Err(cardea_varstore::Status::InvalidParameter)
+        } else {
+            s.volatile.set(n, g, attrs, bytes, ph)
+        };
+        match r {
+            Ok(()) => Status::SUCCESS,
+            Err(e) => status(e),
+        }
+    })
 }
 
 pub unsafe fn query_info(
-    _attrs: u32,
-    _max: *mut u64,
-    _remaining: *mut u64,
-    _max_var: *mut u64,
+    attrs: u32,
+    max: *mut u64,
+    remaining: *mut u64,
+    max_var: *mut u64,
 ) -> Status {
-    Status::UNSUPPORTED
+    if max.is_null() || remaining.is_null() || max_var.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    let ph = phase();
+    STORES.with(|s| {
+        let Some(s) = s.as_ref() else {
+            return Status::UNSUPPORTED;
+        };
+        let store = if attrs & efi::VARIABLE_NON_VOLATILE != 0 {
+            &s.nv
+        } else {
+            &s.volatile
+        };
+        match store.query_info(attrs, ph) {
+            Ok(i) => {
+                unsafe {
+                    *max = i.maximum_variable_storage_size;
+                    *remaining = i.remaining_variable_storage_size;
+                    *max_var = i.maximum_variable_size;
+                }
+                Status::SUCCESS
+            }
+            Err(e) => status(e),
+        }
+    })
 }
 
-pub fn read(_name: &str, _guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
-    None
+fn units(name: &str, out: &mut [u16; 64]) -> Option<usize> {
+    let mut n = 0;
+    for c in name.encode_utf16() {
+        *out.get_mut(n)? = c;
+        n += 1;
+    }
+    Some(n)
 }
 
-pub fn write(_name: &str, _guid: &Guid, _attrs: u32, _data: &[u8]) -> Status {
-    Status::SUCCESS
+/// A variable's data, for the firmware itself (boot services only).
+pub fn read(name: &str, guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
+    let mut buf = [0u16; 64];
+    let n = units(name, &mut buf)?;
+    let g = guid_bytes(guid);
+    STORES.with(|s| {
+        let s = s.as_ref()?;
+        let v = s
+            .volatile
+            .get(&buf[..n], &g, Phase::BootServices)
+            .or_else(|_| s.nv.get(&buf[..n], &g, Phase::BootServices))
+            .ok()?;
+        Some(v.data.to_vec())
+    })
 }
 
-pub fn delete(_name: &str, _guid: &Guid) {}
+pub fn write(name: &str, guid: &Guid, attrs: u32, data: &[u8]) -> Status {
+    let mut buf = [0u16; 64];
+    let Some(n) = units(name, &mut buf) else {
+        return Status::INVALID_PARAMETER;
+    };
+    write_units(&buf[..n], &guid_bytes(guid), attrs, data)
+}
+
+pub fn delete(name: &str, guid: &Guid) {
+    let _ = write(name, guid, 0, &[]);
+}

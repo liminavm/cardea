@@ -235,7 +235,7 @@ pub fn load(
         ));
     }
     handles::install_many(&mut h, &protos)?;
-    crate::tcg::measure_image(bytes, loaded.base, loaded.pages * mem::PAGE, full);
+    crate::tcg::measure_image(bytes, full, loaded.subsystem);
     IMAGES.with(|v| {
         v.push(Image {
             handle: h,

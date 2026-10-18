@@ -239,6 +239,27 @@ impl MemoryMap {
         Ok(start)
     }
 
+    /// Allocate pages of conventional memory starting on an `align` boundary (a power of two of
+    /// at least a page), top-down.
+    pub fn allocate_aligned(&mut self, kind: u32, pages: u64, align: u64) -> Result<u64, Error> {
+        if pages == 0 || !align.is_power_of_two() || align < PAGE {
+            return Err(Error::InvalidParameter);
+        }
+        let size = pages * PAGE;
+        let start = self
+            .regions()
+            .iter()
+            .rev()
+            .filter(|r| r.kind == efi::CONVENTIONAL_MEMORY)
+            .find_map(|r| {
+                let s = r.end().checked_sub(size)? & !(align - 1);
+                (s >= r.start).then_some(s)
+            })
+            .ok_or(Error::OutOfResources)?;
+        self.retype(start, pages, efi::CONVENTIONAL_MEMORY, kind)?;
+        Ok(start)
+    }
+
     /// The lowest conventional range that fits, for things that must sit low in RAM.
     pub fn allocate_lowest(&mut self, kind: u32, pages: u64) -> Result<u64, Error> {
         let start = self
@@ -425,6 +446,10 @@ pub fn allocate_pages(
     addr: u64,
 ) -> Result<u64, Error> {
     MEMORY.with(|m| m.map.allocate(how, kind, pages, addr))
+}
+
+pub fn allocate_aligned(kind: u32, pages: u64, align: u64) -> Result<u64, Error> {
+    MEMORY.with(|m| m.map.allocate_aligned(kind, pages, align))
 }
 
 pub fn free_pages(start: u64, pages: u64) -> Result<(), Error> {

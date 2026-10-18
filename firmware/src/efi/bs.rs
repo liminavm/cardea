@@ -474,6 +474,7 @@ unsafe extern "efiapi" fn exit_boot_services(_image: Handle, key: usize) -> Stat
         st.standard_error_handle = null_mut();
     }
     tables::refresh_system_table_crc();
+    crate::vars::exit_boot_services();
     crate::runtime::enter_runtime();
     Status::SUCCESS
 }

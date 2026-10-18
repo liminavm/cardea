@@ -117,8 +117,6 @@ fn names_a_file(path: &[u8]) -> bool {
     devpath::nodes(path).any(|n| n.ty == devpath::TYPE_MEDIA && n.sub == devpath::MEDIA_FILEPATH)
 }
 
-static mut READY_TO_BOOT_SIGNALLED: bool = false;
-
 /// Load and start one image. Returns only if the image could not be loaded or returned.
 fn launch(path: &[u8], options: &[u8], description: &str) -> Status {
     let mut handle: Handle = null_mut();
@@ -146,16 +144,11 @@ fn launch(path: &[u8], options: &[u8], description: &str) -> Status {
             (*li).load_options_size = opts.len() as u32;
         }
     }
-    if !unsafe { READY_TO_BOOT_SIGNALLED } {
-        unsafe { READY_TO_BOOT_SIGNALLED = true };
-        tcg::ready_to_boot();
-    }
-    tcg::calling_boot_option();
+    tcg::ready_to_boot();
     events::signal_group(&efi::EVENT_GROUP_READY_TO_BOOT);
     events::signal_group(&efi::EVENT_GROUP_AFTER_READY_TO_BOOT);
     println!("cardea: booting {description}");
     let s = unsafe { image::start_image(handle, null_mut(), null_mut()) };
-    tcg::returning_from_boot_option();
     println!("cardea: {description} returned {:#x}", s.as_usize());
     s
 }
