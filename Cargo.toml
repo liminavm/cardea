@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fat",
+    "crates/gfx",
+    "crates/partition",
+    "crates/pe",
+    "crates/tpm",
+    "crates/varstore",
+    "firmware",
+]
+# The firmware only builds for aarch64-unknown-none (`scripts/build.sh`); everything else is a
+# no_std library whose tests run on the host.
+default-members = [
+    "crates/fat",
+    "crates/gfx",
+    "crates/partition",
+    "crates/pe",
+    "crates/tpm",
+    "crates/varstore",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Gustavo Noronha Silva <gustavo@noronha.dev.br>"]
+repository = "https://github.com/liminavm/cardea"
+publish = false
+
+[workspace.dependencies]
+cardea-fat = { path = "crates/fat" }
+cardea-gfx = { path = "crates/gfx" }
+cardea-partition = { path = "crates/partition" }
+cardea-pe = { path = "crates/pe" }
+cardea-tpm = { path = "crates/tpm" }
+cardea-varstore = { path = "crates/varstore" }
+fdt = "0.1.5"
+r-efi = "7.1.0"
+sha1 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.1", default-features = false }
+talc = "5.1.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = true
+
+[profile.dev]
+panic = "abort"
+opt-level = 1

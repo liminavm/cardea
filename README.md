@@ -1,0 +1,47 @@
+# Cardea
+
+A UEFI firmware for arm64 virtual machines, written in Rust. Cardea boots stock distribution
+disks (shim, GRUB, systemd-boot, the Linux EFI stub) on [libkrun](https://github.com/libkrun/libkrun)
+machines, and on QEMU's `virt` machine for development.
+
+Cardea is one image, not a PEI/DXE stack: reset vector → MMU → the VMM's device tree → drivers →
+boot manager → OS loader → runtime services.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `firmware/` | The firmware image (`aarch64-unknown-none`): boot, the UEFI system table, boot and runtime services, drivers, boot manager |
+| `crates/fat` | FAT12/16/32 with long names, read and write |
+| `crates/partition` | GPT and MBR partition tables |
+| `crates/pe` | PE/COFF image loading and Authenticode digests |
+| `crates/varstore` | The UEFI variable store, in edk2's authenticated-variable format |
+| `crates/tpm` | TPM 2.0 over TIS, and the TCG crypto-agile event log |
+| `crates/gfx` | Framebuffer text console, font, BMP decoding |
+
+The libraries are `no_std` with `alloc` and are tested on the host: `cargo test`.
+
+## Building
+
+```sh
+rustup target add aarch64-unknown-none
+rustup component add llvm-tools
+scripts/build.sh            # out/cardea.fd
+```
+
+## The machine contract
+
+Cardea reads the machine from the device tree the VMM passes in `x0` (or finds at the base of RAM,
+`0x4000_0000`, where QEMU's `virt` puts it for `-bios`):
+
+- RAM, the PL011 console, the PL031 RTC, PSCI and its conduit, virtio-mmio devices, a TPM TIS
+  (`tcg,tpm-tis-mmio`);
+- `libkrun,efi-variable-store`: a file-backed range holding the variable store, kept across boots;
+- `libkrun,acpi-tables`: a range holding ACPI tables, RSDP first. When present the OS gets ACPI
+  and not the device tree.
+
+SMBIOS tables written by the VMM at `0x4000_F000` are passed through.
+
+## License
+
+MIT, see `LICENSE`.

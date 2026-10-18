@@ -1,0 +1,25 @@
+[package]
+name = "cardea"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cardea"
+test = false
+bench = false
+
+[dependencies]
+cardea-fat.workspace = true
+cardea-gfx.workspace = true
+cardea-partition.workspace = true
+cardea-pe.workspace = true
+cardea-tpm.workspace = true
+cardea-varstore.workspace = true
+fdt.workspace = true
+r-efi.workspace = true
+sha2.workspace = true
+talc.workspace = true
