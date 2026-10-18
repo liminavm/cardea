@@ -640,3 +640,48 @@ fn delete_refuses_in_edk2_order() {
     let root = ro.root();
     assert_eq!(ro.delete(root).unwrap_err(), Error::WriteProtected);
 }
+
+/// A file whose chain runs past its size (an interrupted write left the size behind) is
+/// extended after the chain's real end, as edk2 does, never cut at the size.
+#[test]
+fn append_follows_a_chain_longer_than_the_size() {
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    // Root at reserved 1 + 2 FATs of 128 sectors; data right after the 512-entry root.
+    let root_off = (1 + 2 * 128) * 512;
+    let data_off = root_off + 512 * 32;
+    let fat_off = 512;
+    let set = |img: &mut Vec<u8>, c: usize, v: u16| {
+        for copy in 0..2 {
+            let o = fat_off + copy * 128 * 512 + c * 2;
+            img[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    set(&mut img, 2, 3);
+    set(&mut img, 3, 4);
+    set(&mut img, 4, 0xFFFF);
+    let mut e = [0u8; 32];
+    e[..11].copy_from_slice(b"SHORT   BIN");
+    e[11] = 0x20;
+    e[26..28].copy_from_slice(&2u16.to_le_bytes());
+    e[28..32].copy_from_slice(&10u32.to_le_bytes());
+    img[root_off..root_off + 32].copy_from_slice(&e);
+    img[data_off..data_off + 10].copy_from_slice(b"0123456789");
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let mut f = open(&mut fs, &root, "short.bin", OpenMode::ReadWrite).unwrap();
+    fs.set_position(&mut f, u64::MAX).unwrap();
+    let more = pattern(2000, 4);
+    fs.write(&mut f, &more).unwrap();
+    let back = read_all(&mut fs, &mut f);
+    assert_eq!(&back[..10], b"0123456789");
+    assert_eq!(&back[10..], &more[..]);
+    fs.close(f).unwrap();
+    fs.close(root).unwrap();
+    let dev = fs.unmount().unwrap();
+    // Clusters 2, 3, 4 are still the file's, followed by the new ones.
+    let fat16 =
+        |c: usize| u16::from_le_bytes([dev.data[fat_off + c * 2], dev.data[fat_off + c * 2 + 1]]);
+    assert_eq!((fat16(2), fat16(3)), (3, 4));
+    assert_ne!(fat16(4), 0xFFFF);
+    fsck("longer-chain.img", &dev.data);
+}

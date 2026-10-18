@@ -412,3 +412,76 @@ fn new_entries_never_land_behind_the_end_marker() {
     let dev = fs.unmount().unwrap();
     fsck("end-marker.img", &dev.data);
 }
+
+/// A hostile chain must cost what the entry claims to address, not what the volume holds:
+/// listing a directory whose subdirectories loop on themselves walks at most a directory's
+/// worth of clusters per entry. A self-loop never leaves its FAT page, so device reads
+/// measure nothing here; the old walk spent one extent per cluster of the volume (16.7M of
+/// them, ~0.5 s and 200 MB) per entry, so the oracle is time, with a wide margin: the 16
+/// entries of the root cluster took ~8 s before, and take milliseconds now.
+#[test]
+fn cyclic_subdirectories_list_in_bounded_work() {
+    // 2^24 sectors, 1-sector clusters: ~16.7M clusters, a 64 MiB FAT.
+    let (mut dev, l) = fat32_sparse(1 << 24, 1);
+    let n = 16u32;
+    for i in 0..n {
+        let c = 3 + i;
+        dev.put(l.fat_off + c as u64 * 4, &c.to_le_bytes());
+        let mut name = *b"D          ";
+        name[1] = b'A' + i as u8;
+        put_entry32(&mut dev, l.data_off + i as u64 * 32, &name, 0x10, c, 0);
+    }
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut root = fs.root();
+    let start = std::time::Instant::now();
+    let mut count = 0;
+    while fs.read_dir(&mut root).unwrap().is_some() {
+        count += 1;
+    }
+    let took = start.elapsed();
+    assert_eq!(count, n);
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "{took:?} for {n} entries"
+    );
+}
+
+/// A cycle is found within a few times its length, whatever size the entry claims, with
+/// no memory spent on the clusters walked: the old walk materialised one extent per cluster
+/// of the volume (67M here, ~800 MB and seconds) before reporting the cycle.
+#[test]
+fn cyclic_chain_under_a_huge_size_is_refused_cheaply() {
+    let (mut dev, l) = fat32_sparse(1 << 26, 1);
+    dev.put(l.fat_off + 3 * 4, &5u32.to_le_bytes());
+    dev.put(l.fat_off + 5 * 4, &3u32.to_le_bytes());
+    put_entry32(&mut dev, l.data_off, b"CYC     BIN", 0x20, 3, u32::MAX);
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let root = fs.root();
+    let mut f = fs.open(&root, &u("CYC.BIN"), OpenMode::Read, 0).unwrap();
+    let mut b = [0u8; 1];
+    let start = std::time::Instant::now();
+    assert_eq!(fs.read(&mut f, &mut b).unwrap_err(), Error::Corrupt);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+}
+
+/// A chain split into more runs than the extent table may hold is refused rather than
+/// materialised.
+#[test]
+fn over_fragmented_chain_is_refused() {
+    let (mut dev, l) = fat32_sparse(1 << 24, 1);
+    // Every other cluster: one run per cluster, (1 << 20) + 1 of them.
+    let runs = (1u32 << 20) + 1;
+    let mut c = 3u32;
+    for _ in 0..runs {
+        dev.put(l.fat_off + c as u64 * 4, &(c + 2).to_le_bytes());
+        c += 2;
+    }
+    dev.put(l.fat_off + c as u64 * 4, &0x0FFF_FFFFu32.to_le_bytes());
+    put_entry32(&mut dev, l.data_off, b"FRAG    BIN", 0x20, 3, u32::MAX);
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let root = fs.root();
+    let mut f = fs.open(&root, &u("FRAG.BIN"), OpenMode::Read, 0).unwrap();
+    let mut b = [0u8; 1];
+    assert_eq!(fs.read(&mut f, &mut b).unwrap_err(), Error::Corrupt);
+}

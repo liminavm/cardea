@@ -124,7 +124,14 @@ struct Node {
     size: u32,
     attr: u8,
     deleted: bool,
-    extents: Option<Vec<Extent>>,
+    extents: Option<table::Chain>,
+}
+
+/// The clusters a directory can address: the specification's entry limit, in clusters.
+fn dir_chain_limit(cluster_size: u64) -> u32 {
+    (MAX_DIR_ENTRIES as u64 * ENTRY_SIZE)
+        .div_ceil(cluster_size)
+        .max(1) as u32
 }
 
 impl Node {
@@ -346,13 +353,48 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         i == ROOT && self.vol.layout.fat_type != FatType::Fat32
     }
 
-    fn extents(&mut self, i: usize) -> Result<&Vec<Extent>> {
-        if self.node(i)?.extents.is_none() {
+    /// How far a node's chain is walked for reading: what its contents can address, so a
+    /// hostile chain costs no more than the entry claims.
+    fn chain_limit(&self, i: usize) -> Result<u32> {
+        let n = self.node(i)?;
+        let cs = self.cluster_size();
+        Ok(if n.is_dir() {
+            dir_chain_limit(cs)
+        } else {
+            (n.size as u64).div_ceil(cs) as u32
+        })
+    }
+
+    /// Node `i`'s chain, walked and cached: bounded by [`chain_limit`](Self::chain_limit),
+    /// or in `full` to its real end for the operations that extend it. Memory stays bounded
+    /// and cycles are caught either way (`Volume::extents`).
+    fn chain(&mut self, i: usize, full: bool) -> Result<&table::Chain> {
+        let cached = self
+            .node(i)?
+            .extents
+            .as_ref()
+            .is_some_and(|c| c.complete || !full);
+        if !cached {
             let first = self.node(i)?.first_cluster;
-            let ext = self.vol.extents(first)?;
-            self.node_mut(i)?.extents = Some(ext);
+            let limit = if full {
+                self.vol.layout.cluster_count
+            } else {
+                self.chain_limit(i)?
+            };
+            let chain = self.vol.extents(first, limit)?;
+            self.node_mut(i)?.extents = Some(chain);
         }
         self.node(i)?.extents.as_ref().ok_or(Error::Corrupt)
+    }
+
+    /// The runs a read of node `i` can address.
+    fn extents(&mut self, i: usize) -> Result<&Vec<Extent>> {
+        Ok(&self.chain(i, false)?.extents)
+    }
+
+    /// The whole chain of node `i`, for appending to it.
+    fn full_extents(&mut self, i: usize) -> Result<&Vec<Extent>> {
+        Ok(&self.chain(i, true)?.extents)
     }
 
     fn cluster_size(&self) -> u64 {
@@ -482,7 +524,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     /// Allocate `n` zeroed clusters and append them to directory `dir`'s chain.
     fn grow_dir(&mut self, dir: usize, n: u32) -> Result<()> {
         let last = {
-            let ext = self.extents(dir)?;
+            let ext = self.full_extents(dir)?;
             let len = table::chain_len(ext);
             if len == 0 {
                 return Err(Error::Corrupt);
@@ -496,9 +538,9 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             self.vol.cache.fill(&mut self.vol.dev, off, cs, 0)?;
         }
         let node = self.node_mut(dir)?;
-        if let Some(ext) = node.extents.as_mut() {
+        if let Some(chain) = node.extents.as_mut() {
             for c in new {
-                table::push_cluster(ext, c);
+                table::push_cluster(&mut chain.extents, c);
             }
         }
         Ok(())
@@ -957,7 +999,9 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         let cs = self.cluster_size();
         let need = bytes.div_ceil(cs) as u32;
         let (have, last) = {
-            let ext = self.extents(i)?;
+            // The whole chain: appending after a bounded walk would cut the chain where the
+            // size ends and orphan what a damaged entry still links beyond it.
+            let ext = self.full_extents(i)?;
             let have = table::chain_len(ext);
             let last = have
                 .checked_sub(1)
@@ -973,9 +1017,9 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         if n.first_cluster == 0 {
             n.first_cluster = new[0];
         }
-        let ext = n.extents.get_or_insert_with(Vec::new);
+        let chain = n.extents.get_or_insert_with(table::Chain::empty);
         for c in new {
-            table::push_cluster(ext, c);
+            table::push_cluster(&mut chain.extents, c);
         }
         let first = n.first_cluster;
         self.update_entry(i, |e| e.set_cluster(first))
@@ -1072,8 +1116,8 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 0
             } else {
                 self.vol
-                    .extents(c)
-                    .map_or(0, |e| table::chain_len(&e) as u64 * cs)
+                    .extents(c, dir_chain_limit(cs))
+                    .map_or(0, |ch| table::chain_len(&ch.extents) as u64 * cs)
             };
             (phys, phys)
         } else {
@@ -1167,13 +1211,14 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 self.vol.free_chain(first)?;
                 let n = self.node_mut(i)?;
                 n.first_cluster = 0;
-                n.extents = Some(Vec::new());
+                n.extents = Some(table::Chain::empty());
             } else if keep < have {
                 let (last, _) =
                     table::cluster_at(self.extents(i)?, keep - 1).ok_or(Error::Corrupt)?;
                 self.vol.truncate_after(last)?;
-                if let Some(ext) = self.node_mut(i)?.extents.as_mut() {
-                    table::truncate_extents(ext, keep);
+                if let Some(chain) = self.node_mut(i)?.extents.as_mut() {
+                    table::truncate_extents(&mut chain.extents, keep);
+                    chain.complete = true;
                 }
             }
         }
