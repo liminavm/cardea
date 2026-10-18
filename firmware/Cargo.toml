@@ -18,6 +18,7 @@ cardea-gfx.workspace = true
 cardea-memmap.workspace = true
 cardea-partition.workspace = true
 cardea-pe.workspace = true
+cardea-time.workspace = true
 cardea-tpm.workspace = true
 cardea-varstore.workspace = true
 fdt.workspace = true

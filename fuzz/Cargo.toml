@@ -14,6 +14,7 @@ cardea-pe = { path = "../crates/pe" }
 sha2 = { version = "0.11.1", default-features = false }
 arbitrary = { version = "1.4.2", features = ["derive"] }
 cardea-memmap = { path = "../crates/memmap" }
+cardea-time = { path = "../crates/time" }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
 # sees it.
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "memmap_ops"
 path = "fuzz_targets/memmap_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "time_fields"
+path = "fuzz_targets/time_fields.rs"
 test = false
 doc = false
 bench = false

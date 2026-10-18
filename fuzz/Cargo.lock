@@ -27,6 +27,7 @@ dependencies = [
  "arbitrary",
  "cardea-memmap",
  "cardea-pe",
+ "cardea-time",
  "libfuzzer-sys",
  "sha2",
 ]
@@ -41,6 +42,10 @@ version = "0.1.0"
 dependencies = [
  "sha2",
 ]
+
+[[package]]
+name = "cardea-time"
+version = "0.1.0"
 
 [[package]]
 name = "cc"

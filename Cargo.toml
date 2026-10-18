@@ -6,6 +6,7 @@ members = [
     "crates/memmap",
     "crates/partition",
     "crates/pe",
+    "crates/time",
     "crates/tpm",
     "crates/varstore",
     "firmware",
@@ -35,6 +36,7 @@ cardea-gfx = { path = "crates/gfx" }
 cardea-memmap = { path = "crates/memmap" }
 cardea-partition = { path = "crates/partition" }
 cardea-pe = { path = "crates/pe" }
+cardea-time = { path = "crates/time" }
 cardea-tpm = { path = "crates/tpm" }
 cardea-varstore = { path = "crates/varstore" }
 fdt = "0.1.5"
