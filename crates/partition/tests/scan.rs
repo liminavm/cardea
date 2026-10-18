@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+use std::path::PathBuf;
+
+use cardea_partition::{
+    BlockRead, ESP_TYPE_GUID, Error, Guid, IoError, MBR_TYPE_GPT, MBR_TYPE_PCAT, MemoryDisk,
+    PartitionKind, SIGNATURE_TYPE_GUID, SIGNATURE_TYPE_MBR, TableKind, crc32, scan,
+};
+
+/// A large disk of which only a few byte ranges are populated; the rest reads as zeros.
+struct SparseDisk {
+    block_size: u32,
+    num_blocks: u64,
+    chunks: Vec<(u64, Vec<u8>)>,
+}
+
+impl BlockRead for SparseDisk {
+    fn block_size(&self) -> u32 {
+        self.block_size
+    }
+    fn num_blocks(&self) -> u64 {
+        self.num_blocks
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let bs = self.block_size as u64;
+        if !(buf.len() as u64).is_multiple_of(bs) || lba + buf.len() as u64 / bs > self.num_blocks {
+            return Err(IoError::OutOfRange);
+        }
+        buf.fill(0);
+        let start = lba * bs;
+        let end = start + buf.len() as u64;
+        for (off, data) in &self.chunks {
+            let (c0, c1) = (*off, *off + data.len() as u64);
+            let (s, e) = (start.max(c0), end.min(c1));
+            if s < e {
+                buf[(s - start) as usize..(e - start) as usize]
+                    .copy_from_slice(&data[(s - c0) as usize..(e - c0) as usize]);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fixtures_dir() -> PathBuf {
+    std::env::var_os("CARDEA_FIXTURES").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(
+            "/private/tmp/claude-501/-Users-kov-Projects-limina/df036c0c-4ab4-45aa-b348-b1e9c5a7849d/scratchpad/agent-storage",
+        )
+    })
+}
+
+/// The first and last MiB of a 40 GiB Debian disk (GPT, 512-byte blocks).
+fn debian_disk() -> Option<SparseDisk> {
+    let dir = fixtures_dir();
+    let head = std::fs::read(dir.join("debian-head.img")).ok();
+    let tail = std::fs::read(dir.join("debian-tail.img")).ok();
+    match (head, tail) {
+        (Some(head), Some(tail)) => {
+            let size: u64 = 40 << 30;
+            Some(SparseDisk {
+                block_size: 512,
+                num_blocks: size / 512,
+                chunks: vec![(0, head), (size - (1 << 20), tail)],
+            })
+        }
+        _ => {
+            eprintln!(
+                "skipping: debian-head.img / debian-tail.img not found in {} (set CARDEA_FIXTURES)",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+fn check_debian(disk: &mut SparseDisk, expect_backup: bool) {
+    let t = scan(disk).unwrap();
+    match t.kind {
+        TableKind::Gpt {
+            disk_guid,
+            used_backup,
+        } => {
+            assert_eq!(used_backup, expect_backup);
+            assert_eq!(
+                disk_guid.to_string(),
+                "A0D69230-7657-440E-A9B1-81D1EC7E29FD"
+            );
+        }
+        k => panic!("expected GPT, got {k:?}"),
+    }
+    let spans: Vec<(u32, u64, u64)> = t
+        .partitions
+        .iter()
+        .map(|p| (p.number, p.start_lba, p.num_blocks))
+        .collect();
+    assert_eq!(
+        spans,
+        vec![
+            (1, 2048, 32768),
+            (2, 34816, 2000896),
+            (3, 2035712, 2000896),
+            (4, 4036608, 79847424)
+        ]
+    );
+    let esp: Vec<u32> = t
+        .partitions
+        .iter()
+        .filter(|p| p.is_esp())
+        .map(|p| p.number)
+        .collect();
+    assert_eq!(esp, vec![2]);
+    for p in &t.partitions {
+        assert_eq!(p.mbr_type, MBR_TYPE_GPT);
+        assert_eq!(p.signature_type, SIGNATURE_TYPE_GUID);
+        let PartitionKind::Gpt(g) = &p.kind else {
+            panic!()
+        };
+        assert_eq!(g.unique_guid.0, p.signature);
+    }
+}
+
+#[test]
+fn debian_gpt() {
+    let Some(mut disk) = debian_disk() else {
+        return;
+    };
+    // The primary header's stored CRC, recomputed independently.
+    let mut h = disk.chunks[0].1[512..512 + 92].to_vec();
+    let stored = u32::from_le_bytes(h[16..20].try_into().unwrap());
+    h[16..20].fill(0);
+    assert_eq!(crc32(&h), stored);
+    check_debian(&mut disk, false);
+}
+
+#[test]
+fn debian_gpt_falls_back_to_backup() {
+    let Some(mut disk) = debian_disk() else {
+        return;
+    };
+    disk.chunks[0].1[512 + 40] ^= 1; // first usable LBA: header CRC now fails
+    check_debian(&mut disk, true);
+
+    let mut disk = debian_disk().unwrap();
+    disk.chunks[0].1[1024 + 100] ^= 1; // a name byte: entry-array CRC now fails
+    check_debian(&mut disk, true);
+
+    let mut disk = debian_disk().unwrap();
+    disk.chunks[0].1[512..1024].fill(0);
+    let tail = disk.chunks[1].1.len();
+    disk.chunks[1].1[tail - 512] ^= 1; // and the backup signature
+    assert_eq!(scan(&mut disk), Err(Error::CorruptGpt));
+}
+
+// ---- in-memory GPT construction ----
+
+struct GptEntry {
+    type_guid: Guid,
+    unique: Guid,
+    start: u64,
+    end: u64,
+    name: &'static str,
+}
+
+fn put_header(disk: &mut [u8], bs: usize, lba: u64, alt: u64, entries_lba: u64, array: &[u8]) {
+    let nblocks = (disk.len() / bs) as u64;
+    let array_blocks = (array.len() as u64).div_ceil(bs as u64);
+    let mut h = vec![0u8; 92];
+    h[..8].copy_from_slice(b"EFI PART");
+    h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    h[24..32].copy_from_slice(&lba.to_le_bytes());
+    h[32..40].copy_from_slice(&alt.to_le_bytes());
+    h[40..48].copy_from_slice(&(2 + array_blocks).to_le_bytes());
+    h[48..56].copy_from_slice(&(nblocks - 2 - array_blocks).to_le_bytes());
+    h[56..72].copy_from_slice(&[0x11; 16]);
+    h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    h[80..84].copy_from_slice(&((array.len() / 128) as u32).to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&crc32(array).to_le_bytes());
+    let c = crc32(&h);
+    h[16..20].copy_from_slice(&c.to_le_bytes());
+    let o = lba as usize * bs;
+    disk[o..o + 92].copy_from_slice(&h);
+    let a = entries_lba as usize * bs;
+    disk[a..a + array.len()].copy_from_slice(array);
+}
+
+fn build_gpt(bs: usize, nblocks: usize, entries: &[GptEntry]) -> Vec<u8> {
+    let mut disk = vec![0u8; bs * nblocks];
+    // Protective MBR.
+    disk[446 + 4] = 0xEE;
+    disk[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    disk[446 + 12..446 + 16].copy_from_slice(&((nblocks - 1) as u32).to_le_bytes());
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+    let mut array = vec![0u8; 128 * 128];
+    for (i, e) in entries.iter().enumerate() {
+        let r = &mut array[i * 128..(i + 1) * 128];
+        r[0..16].copy_from_slice(&e.type_guid.0);
+        r[16..32].copy_from_slice(&e.unique.0);
+        r[32..40].copy_from_slice(&e.start.to_le_bytes());
+        r[40..48].copy_from_slice(&e.end.to_le_bytes());
+        r[48..56].copy_from_slice(&(1u64 << 63).to_le_bytes());
+        for (j, c) in e.name.encode_utf16().enumerate() {
+            r[56 + j * 2..58 + j * 2].copy_from_slice(&c.to_le_bytes());
+        }
+    }
+    let array_blocks = array.len().div_ceil(bs) as u64;
+    let last = nblocks as u64 - 1;
+    put_header(&mut disk, bs, 1, last, 2, &array);
+    put_header(&mut disk, bs, last, 1, last - array_blocks, &array);
+    disk
+}
+
+const LINUX: Guid = Guid::from_fields(
+    0x0FC6_3DAF,
+    0x8483,
+    0x4772,
+    [0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4],
+);
+
+fn sample_entries(first: u64) -> Vec<GptEntry> {
+    vec![
+        GptEntry {
+            type_guid: ESP_TYPE_GUID,
+            unique: Guid([1; 16]),
+            start: first,
+            end: first + 99,
+            name: "EFI System",
+        },
+        GptEntry {
+            type_guid: Guid::ZERO,
+            unique: Guid::ZERO,
+            start: 0,
+            end: 0,
+            name: "",
+        },
+        GptEntry {
+            type_guid: LINUX,
+            unique: Guid([3; 16]),
+            start: first + 100,
+            end: first + 199,
+            name: "root",
+        },
+    ]
+}
+
+#[test]
+fn gpt_512_and_4096() {
+    for (bs, first) in [(512usize, 34u64), (4096, 6)] {
+        let disk = build_gpt(bs, 400, &sample_entries(first));
+        let t = scan(&mut MemoryDisk::new(&disk[..], bs as u32)).unwrap();
+        assert_eq!(
+            t.kind,
+            TableKind::Gpt {
+                disk_guid: Guid([0x11; 16]),
+                used_backup: false
+            }
+        );
+        assert_eq!(t.partitions.len(), 2);
+        let esp = &t.partitions[0];
+        assert!(esp.is_esp());
+        assert_eq!((esp.number, esp.start_lba, esp.num_blocks), (1, first, 100));
+        assert_eq!(esp.signature, [1; 16]);
+        let PartitionKind::Gpt(g) = &esp.kind else {
+            panic!()
+        };
+        assert_eq!(String::from_utf16(g.name()).unwrap(), "EFI System");
+        assert_eq!(g.attributes, 1 << 63);
+        // The unused slot keeps its number: entry index + 1.
+        assert_eq!(t.partitions[1].number, 3);
+        assert!(!t.partitions[1].is_esp());
+
+        // Corrupt the primary array: backup at the end of the disk is used.
+        let mut bad = disk.clone();
+        bad[2 * bs] ^= 0xFF;
+        let t2 = scan(&mut MemoryDisk::new(&bad[..], bs as u32)).unwrap();
+        assert!(matches!(
+            t2.kind,
+            TableKind::Gpt {
+                used_backup: true,
+                ..
+            }
+        ));
+        assert_eq!(t2.partitions, t.partitions);
+    }
+}
+
+#[test]
+fn gpt_skips_bad_entries() {
+    let mut entries = sample_entries(34);
+    entries.push(GptEntry {
+        type_guid: LINUX,
+        unique: Guid([4; 16]),
+        start: 300,
+        end: 10_000, // past the last usable LBA
+        name: "big",
+    });
+    entries.push(GptEntry {
+        type_guid: LINUX,
+        unique: Guid([5; 16]),
+        start: 250,
+        end: 240, // end before start
+        name: "backwards",
+    });
+    entries.push(GptEntry {
+        type_guid: LINUX,
+        unique: Guid([6; 16]),
+        start: 260,
+        end: 280,
+        name: "a",
+    });
+    entries.push(GptEntry {
+        type_guid: LINUX,
+        unique: Guid([7; 16]),
+        start: 270,
+        end: 290, // overlaps "a": both go
+        name: "b",
+    });
+    let disk = build_gpt(512, 400, &entries);
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    let nums: Vec<u32> = t.partitions.iter().map(|p| p.number).collect();
+    assert_eq!(nums, vec![1, 3]);
+}
+
+#[test]
+fn gpt_hostile_header_is_rejected() {
+    let mut disk = build_gpt(512, 400, &sample_entries(34));
+    // A header claiming 2^32-1 entries with a valid CRC: must not allocate, falls back.
+    let h = &mut disk[512..512 + 92];
+    h[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+    h[16..20].fill(0);
+    let c = crc32(h);
+    h[16..20].copy_from_slice(&c.to_le_bytes());
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    assert!(matches!(
+        t.kind,
+        TableKind::Gpt {
+            used_backup: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn hybrid_mbr_means_gpt() {
+    let mut disk = build_gpt(512, 400, &sample_entries(34));
+    // Move the 0xEE entry to slot 2 and put a FAT entry in slot 1, as gdisk's hybrid MBR does.
+    let ee: Vec<u8> = disk[446..462].to_vec();
+    disk[462..478].copy_from_slice(&ee);
+    disk[446..462].fill(0);
+    disk[446 + 4] = 0x0C;
+    disk[446 + 8..446 + 12].copy_from_slice(&34u32.to_le_bytes());
+    disk[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    assert!(matches!(t.kind, TableKind::Gpt { .. }));
+    assert_eq!(t.partitions.len(), 2);
+}
+
+// ---- MBR ----
+
+fn mbr_entry(block: &mut [u8], slot: usize, boot: u8, t: u8, start: u32, size: u32) {
+    let o = 446 + slot * 16;
+    block[o] = boot;
+    block[o + 4] = t;
+    block[o + 8..o + 12].copy_from_slice(&start.to_le_bytes());
+    block[o + 12..o + 16].copy_from_slice(&size.to_le_bytes());
+    block[510] = 0x55;
+    block[511] = 0xAA;
+}
+
+#[test]
+fn fedora_style_mbr() {
+    // The stock Fedora aarch64 raw image layout.
+    let nblocks = 34816 + 1024000 + 2097152 + 1000;
+    let mut b0 = vec![0u8; 512];
+    b0[440..444].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    mbr_entry(&mut b0, 0, 0x80, 0x06, 34816, 1024000);
+    mbr_entry(&mut b0, 1, 0, 0xEA, 34816 + 1024000, 2097152);
+    mbr_entry(&mut b0, 2, 0, 0x83, 34816 + 1024000 + 2097152, 1000);
+    let mut disk = SparseDisk {
+        block_size: 512,
+        num_blocks: nblocks,
+        chunks: vec![(0, b0)],
+    };
+    let t = scan(&mut disk).unwrap();
+    assert_eq!(
+        t.kind,
+        TableKind::Mbr {
+            disk_signature: 0xDEAD_BEEF
+        }
+    );
+    assert_eq!(t.partitions.len(), 3);
+    let p = &t.partitions[0];
+    assert_eq!((p.number, p.start_lba, p.num_blocks), (1, 34816, 1024000));
+    assert_eq!(p.mbr_type, MBR_TYPE_PCAT);
+    assert_eq!(p.signature_type, SIGNATURE_TYPE_MBR);
+    assert_eq!(&p.signature[..4], &[0xEF, 0xBE, 0xAD, 0xDE]);
+    assert_eq!(&p.signature[4..], &[0; 12]);
+    assert_eq!(
+        p.kind,
+        PartitionKind::Mbr(cardea_partition::MbrPartition {
+            os_type: 0x06,
+            bootable: true,
+            logical: false
+        })
+    );
+    // Type 0x06 is FAT16, not the ESP type.
+    assert!(!p.is_esp());
+    assert_eq!(t.partitions[2].number, 3);
+}
+
+#[test]
+fn mbr_esp_and_logicals() {
+    let bs = 4096usize;
+    let mut disk = vec![0u8; bs * 1000];
+    mbr_entry(&mut disk[..bs], 0, 0, 0xEF, 1, 99);
+    // Slot 2 left empty; slot 3 is the extended partition 200..1000.
+    mbr_entry(&mut disk[..bs], 2, 0, 0x0F, 200, 800);
+    // EBR chain at 200 -> 400 -> 600 (empty logical) -> 700.
+    let ebr = |disk: &mut Vec<u8>, at: usize, t: u8, rel: u32, size: u32, next: u32| {
+        let blk = &mut disk[at * bs..(at + 1) * bs];
+        mbr_entry(blk, 0, 0, t, rel, size);
+        if next != 0 {
+            mbr_entry(blk, 1, 0, 0x05, next, 10);
+        }
+    };
+    ebr(&mut disk, 200, 0x83, 8, 100, 200);
+    ebr(&mut disk, 400, 0x82, 1, 50, 400);
+    ebr(&mut disk, 600, 0x00, 0, 0, 500);
+    ebr(&mut disk, 700, 0x0C, 2, 2000, 0); // too big for the extended partition: skipped
+    let t = scan(&mut MemoryDisk::new(&disk[..], bs as u32)).unwrap();
+    let got: Vec<(u32, u64, u64, bool)> = t
+        .partitions
+        .iter()
+        .map(|p| (p.number, p.start_lba, p.num_blocks, p.is_esp()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(1, 1, 99, true), (5, 208, 100, false), (6, 401, 50, false)]
+    );
+}
+
+#[test]
+fn ebr_cycle_terminates() {
+    let mut disk = vec![0u8; 512 * 1000];
+    mbr_entry(&mut disk[..512], 0, 0, 0x05, 100, 900);
+    // EBR at 100 links to 300, which links back to 100.
+    mbr_entry(&mut disk[100 * 512..101 * 512], 0, 0, 0x83, 1, 10);
+    mbr_entry(&mut disk[100 * 512..101 * 512], 1, 0, 0x05, 200, 10);
+    mbr_entry(&mut disk[300 * 512..301 * 512], 0, 0, 0x83, 1, 10);
+    mbr_entry(&mut disk[300 * 512..301 * 512], 1, 0, 0x05, 0, 10);
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    let nums: Vec<u32> = t.partitions.iter().map(|p| p.number).collect();
+    assert_eq!(nums, vec![5, 6]);
+}
+
+#[test]
+fn not_a_partition_table() {
+    // Blank disk.
+    let disk = vec![0u8; 512 * 64];
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::None);
+
+    // A FAT boot sector: boot code where the entries would be.
+    let mut fat = vec![0u8; 512 * 64];
+    for (i, b) in fat[0x3E..510].iter_mut().enumerate() {
+        *b = (i * 7 + 3) as u8;
+    }
+    fat[510] = 0x55;
+    fat[511] = 0xAA;
+    let t = scan(&mut MemoryDisk::new(&fat[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::None);
+
+    // An entry past the end of the disk invalidates the table.
+    let mut d = vec![0u8; 512 * 64];
+    mbr_entry(&mut d[..512], 0, 0, 0x83, 1, 10);
+    mbr_entry(&mut d[..512], 1, 0, 0x83, 20, 100);
+    let t = scan(&mut MemoryDisk::new(&d[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::None);
+
+    // Overlapping primaries too.
+    let mut d = vec![0u8; 512 * 64];
+    mbr_entry(&mut d[..512], 0, 0, 0x83, 1, 10);
+    mbr_entry(&mut d[..512], 1, 0, 0x83, 5, 10);
+    let t = scan(&mut MemoryDisk::new(&d[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::None);
+}
+
+#[test]
+fn bad_block_size_and_tiny_disks() {
+    let d = vec![0u8; 1000];
+    assert_eq!(
+        scan(&mut MemoryDisk::new(&d[..], 1000)),
+        Err(Error::UnsupportedBlockSize)
+    );
+    let empty: [u8; 0] = [];
+    let t = scan(&mut MemoryDisk::new(&empty[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::None);
+    // A protective MBR on a one-block disk: no room for any GPT header.
+    let mut one = vec![0u8; 512];
+    mbr_entry(&mut one, 0, 0, 0xEE, 1, 1);
+    assert_eq!(
+        scan(&mut MemoryDisk::new(&one[..], 512)),
+        Err(Error::CorruptGpt)
+    );
+}
+
+#[test]
+fn fuzz_never_panics() {
+    let base = build_gpt(512, 200, &sample_entries(34));
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..3000 {
+        let mut d = base.clone();
+        for _ in 0..(next() % 8 + 1) {
+            // Concentrate on the MBR, both headers and the start of the array.
+            let region = [0usize, 512, 1024, 199 * 512][(next() % 4) as usize];
+            let off = region + (next() % 512) as usize;
+            d[off] = next() as u8;
+        }
+        let _ = scan(&mut MemoryDisk::new(&d[..], 512));
+    }
+}
