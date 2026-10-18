@@ -41,12 +41,20 @@ sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }
 talc = "5.1.1"
 
+# Every crate is safe Rust; `cfg(kani)` gates the proofs `cargo kani` runs, and `cfg(fuzzing)`,
+# set by `cargo fuzz`, is there for the fuzz targets.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(fuzzing)"] }
+
 [profile.release]
 opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
 debug = true
+# An overflow that escaped a check halts the boot rather than computing with a wrapped value.
+overflow-checks = true
 
 [profile.dev]
 panic = "abort"

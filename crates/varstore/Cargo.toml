@@ -12,3 +12,6 @@ publish.workspace = true
 [features]
 # Allocating helpers (building load options); the store itself never allocates.
 alloc = []
+
+[lints]
+workspace = true

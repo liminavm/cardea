@@ -783,16 +783,14 @@ impl<'a> VarStore<'a> {
         true
     }
 
-    /// One ordered store write. Volatile stores plus a full barrier keep the compiler and the
-    /// CPU from merging or reordering the steps a crash-safe update depends on.
+    /// One ordered store write. The full barrier after it keeps the compiler and the CPU from
+    /// merging or reordering the steps a crash-safe update depends on: the store is a window
+    /// the VMM backs with a file, and a crash leaves whatever reached it.
     fn poke(&mut self, offset: usize, bytes: &[u8]) {
         if !self.may_write() {
             return;
         }
-        for (dst, &b) in self.buf[offset..offset + bytes.len()].iter_mut().zip(bytes) {
-            // SAFETY: `dst` is a valid, exclusive reference into the store.
-            unsafe { core::ptr::write_volatile(dst, b) };
-        }
+        self.buf[offset..offset + bytes.len()].copy_from_slice(bytes);
         fence(Ordering::SeqCst);
     }
 
@@ -802,10 +800,7 @@ impl<'a> VarStore<'a> {
             return;
         }
         let (lo, hi) = self.buf.split_at_mut(dst);
-        for (d, &s) in hi[..len].iter_mut().zip(&lo[src..src + len]) {
-            // SAFETY: `d` is a valid, exclusive reference into the store.
-            unsafe { core::ptr::write_volatile(d, s) };
-        }
+        hi[..len].copy_from_slice(&lo[src..src + len]);
         fence(Ordering::SeqCst);
     }
 
