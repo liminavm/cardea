@@ -11,3 +11,8 @@ use r_efi::efi::{Handle, Status};
 pub fn read_file(_device: Handle, _path: &[u16]) -> Result<Vec<u8>, Status> {
     Err(Status::NOT_FOUND)
 }
+
+/// Every handle with a simple file system, in discovery order.
+pub fn file_systems() -> Vec<Handle> {
+    crate::efi::handles::handles_with(&r_efi::protocols::simple_file_system::PROTOCOL_GUID)
+}

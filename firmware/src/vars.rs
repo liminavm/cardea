@@ -39,3 +39,13 @@ pub unsafe fn query_info(
 ) -> Status {
     Status::UNSUPPORTED
 }
+
+pub fn read(_name: &str, _guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
+    None
+}
+
+pub fn write(_name: &str, _guid: &Guid, _attrs: u32, _data: &[u8]) -> Status {
+    Status::SUCCESS
+}
+
+pub fn delete(_name: &str, _guid: &Guid) {}

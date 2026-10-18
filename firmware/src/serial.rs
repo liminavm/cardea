@@ -65,6 +65,15 @@ pub fn write_bytes(s: &[u8]) {
     }
 }
 
+/// Bytes as they are: the UEFI console sends its own CR/LF.
+pub fn write_bytes_raw(s: &[u8]) {
+    if let Some(u) = uart() {
+        for &b in s {
+            u.put(b);
+        }
+    }
+}
+
 pub fn read_byte() -> Option<u8> {
     uart().and_then(|u| u.get())
 }

@@ -11,11 +11,16 @@
 extern crate alloc;
 
 mod arch;
+mod bds;
+mod block;
 mod boot;
+mod console;
 mod crc32;
+mod devices;
 mod efi;
 mod exception;
 mod fs;
+mod gfxcon;
 mod machine;
 mod mem;
 mod peload;
@@ -24,6 +29,7 @@ mod serial;
 mod sync;
 mod tcg;
 mod vars;
+mod virtio;
 
 use core::arch::global_asm;
 
@@ -193,6 +199,8 @@ extern "C" fn boot_services_phase() -> ! {
     efi::bs::init();
     runtime::init(m.rtc, m.psci_hvc);
     efi::image::init();
+    console::init();
+    devices::connect(&m);
     if smbios_size().is_some() {
         efi::tables::install_config_table(uefi::SMBIOS3_TABLE_GUID, SMBIOS_ADDR as *mut _);
     }
@@ -209,8 +217,7 @@ extern "C" fn boot_services_phase() -> ! {
             }
         });
     }
-    println!("cardea: boot services up");
-    halt()
+    bds::boot()
 }
 
 pub fn halt() -> ! {
