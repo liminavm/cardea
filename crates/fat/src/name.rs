@@ -362,3 +362,37 @@ mod tests {
         assert!(validate(&u(" . ")).is_none());
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every basis and every tail up to the one `insert_entry` tries last: the tail
+    /// stays inside the eight-character base, the extension is untouched, and the result is
+    /// a short name of valid characters wherever the basis was.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn numeric_tails_stay_inside_the_base() {
+        let basis: [u8; 11] = kani::any();
+        let n: u32 = kani::any();
+        kani::assume((1..=999_999).contains(&n));
+        let out = with_tail(&basis, n);
+        assert_eq!(out[8..], basis[8..]);
+        // The tail's tilde is the last one in the base (the basis may hold its own).
+        let tilde = out[..8].iter().rposition(|&b| b == b'~').unwrap();
+        // Digits after the tilde, then spaces to the end of the base.
+        let mut digits = 0;
+        let mut after = false;
+        for &b in &out[tilde + 1..8] {
+            if after {
+                assert_eq!(b, b' ');
+            } else if b == b' ' {
+                after = true;
+            } else {
+                assert!(b.is_ascii_digit());
+                digits += 1;
+            }
+        }
+        assert!((1..=6).contains(&digits));
+    }
+}

@@ -176,3 +176,40 @@ pub(crate) fn parse(sector: &[u8], device_bytes: u64) -> Result<Layout, Error> {
     }
     Ok(layout)
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every boot sector and device size: parsing never panics, and a layout it accepts
+    /// keeps every structure it names (FATs, the fixed root, every data cluster) inside the
+    /// device, with a FAT long enough for the clusters it addresses.
+    #[kani::proof]
+    fn accepted_layouts_lie_inside_the_device() {
+        let sector: [u8; 512] = kani::any();
+        let device_bytes: u64 = kani::any();
+        let Ok(l) = parse(&sector, device_bytes) else {
+            return;
+        };
+        let cs = l.cluster_size as u64;
+        assert!(cs.is_power_of_two() && cs >= 512 && cs <= 256 * 1024);
+        assert!(l.cluster_count >= 1);
+        assert!(l.fat_offset + l.fat_size * l.num_fats as u64 <= device_bytes);
+        assert!(l.root_offset + l.root_entries as u64 * 32 <= device_bytes);
+        assert!(l.cluster_offset(l.max_cluster()) + cs <= device_bytes);
+        let needed = match l.fat_type {
+            FatType::Fat12 => (l.max_cluster() as u64 + 1) * 3 / 2 + 1,
+            FatType::Fat16 => (l.max_cluster() as u64 + 1) * 2,
+            FatType::Fat32 => (l.max_cluster() as u64 + 1) * 4,
+        };
+        assert!(l.fat_size >= needed);
+        if let Some(a) = l.active_fat {
+            assert!(a < l.num_fats);
+        }
+        if l.fat_type == FatType::Fat32 {
+            assert!(l.is_valid_cluster(l.root_cluster));
+        } else {
+            assert!(l.root_entries != 0);
+        }
+    }
+}

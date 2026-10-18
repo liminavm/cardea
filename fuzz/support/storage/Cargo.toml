@@ -1,0 +1,12 @@
+[package]
+name = "cardea-fuzz-storage"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Shared by the storage fuzz targets: a formatter, an in-memory device, a mini-fsck.
+
+[dependencies]
+cardea-fat = { path = "../../../crates/fat" }
+cardea-partition = { path = "../../../crates/partition" }

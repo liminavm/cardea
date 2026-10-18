@@ -18,13 +18,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cardea-fat"
+version = "0.1.0"
+
+[[package]]
 name = "cardea-fuzz"
 version = "0.0.0"
 dependencies = [
+ "cardea-fat",
+ "cardea-fuzz-storage",
+ "cardea-partition",
  "cardea-pe",
  "libfuzzer-sys",
  "sha2",
 ]
+
+[[package]]
+name = "cardea-fuzz-storage"
+version = "0.0.0"
+dependencies = [
+ "cardea-fat",
+ "cardea-partition",
+]
+
+[[package]]
+name = "cardea-partition"
+version = "0.1.0"
 
 [[package]]
 name = "cardea-pe"

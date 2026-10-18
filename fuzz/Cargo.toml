@@ -12,6 +12,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 cardea-pe = { path = "../crates/pe" }
 sha2 = { version = "0.11.1", default-features = false }
+cardea-fat = { path = "../crates/fat" }
+cardea-partition = { path = "../crates/partition" }
+cardea-fuzz-storage = { path = "support/storage" }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
 # sees it.
@@ -21,6 +24,41 @@ members = ["."]
 [[bin]]
 name = "pe_image"
 path = "fuzz_targets/pe_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "partition_scan"
+path = "fuzz_targets/partition_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpt_header"
+path = "fuzz_targets/gpt_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_mount"
+path = "fuzz_targets/fat_mount.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_ops"
+path = "fuzz_targets/fat_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_names"
+path = "fuzz_targets/fat_names.rs"
 test = false
 doc = false
 bench = false

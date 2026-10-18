@@ -169,3 +169,33 @@ mod tests {
         assert_eq!(RawEntry([0; 32]).created(), Timestamp::default());
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every date, time and tenths byte on disk: decoding never panics, and a timestamp
+    /// FAT can store (a set date, a second below 60, tenths below 200) survives a round
+    /// trip through `encode`.
+    #[kani::proof]
+    fn timestamps_round_trip() {
+        let date: u16 = kani::any();
+        let time: u16 = kani::any();
+        let tenth: u8 = kani::any();
+        let t = decode(date, time, tenth);
+        if date == 0 {
+            assert_eq!(t, Timestamp::default());
+            return;
+        }
+        assert!(t.year >= 1980 && t.year <= 2107);
+        let storable = (1..=12).contains(&t.month)
+            && (1..=31).contains(&t.day)
+            && t.hour <= 23
+            && t.minute <= 59
+            && t.second <= 59
+            && tenth < 200;
+        if storable {
+            assert_eq!(encode(&t), (date, time, tenth));
+        }
+    }
+}
