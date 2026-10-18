@@ -65,7 +65,7 @@ pub fn monotonic_high() -> u64 {
 /// PL031 data register: seconds since the epoch.
 fn rtc_seconds() -> Option<u64> {
     let base = unsafe { RTC };
-    (base != 0).then(|| unsafe { core::ptr::read_volatile(base as *const u32) } as u64)
+    (base != 0).then(|| crate::mmio::read32(base) as u64)
 }
 
 const DAYS_BEFORE_MONTH: [u16; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
@@ -169,7 +169,7 @@ unsafe extern "efiapi" fn set_time(time: *mut efi::Time) -> Status {
     match time_to_epoch(unsafe { &*time }) {
         // PL031 load register.
         Some(s) => {
-            unsafe { core::ptr::write_volatile((base + 8) as *mut u32, s as u32) };
+            crate::mmio::write32(base + 8, s as u32);
             Status::SUCCESS
         }
         None => Status::INVALID_PARAMETER,

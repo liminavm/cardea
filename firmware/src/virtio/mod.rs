@@ -14,7 +14,7 @@ use core::sync::atomic::{Ordering, fence};
 
 use r_efi::efi;
 
-use crate::{arch, mem};
+use crate::{arch, mem, mmio};
 
 const MAGIC: usize = 0x000;
 const VERSION: usize = 0x004;
@@ -64,11 +64,11 @@ pub struct Transport {
 
 impl Transport {
     fn r(&self, off: usize) -> u32 {
-        unsafe { read_volatile((self.base as usize + off) as *const u32) }
+        mmio::read32(self.base + off as u64)
     }
 
     fn w(&self, off: usize, v: u32) {
-        unsafe { write_volatile((self.base as usize + off) as *mut u32, v) }
+        mmio::write32(self.base + off as u64, v)
     }
 
     /// The device behind a virtio-mmio window, or None for an empty slot or a legacy device.
@@ -127,11 +127,11 @@ impl Transport {
     }
 
     pub fn config8(&self, off: usize) -> u8 {
-        unsafe { read_volatile((self.base as usize + CONFIG + off) as *const u8) }
+        mmio::read8(self.base + (CONFIG + off) as u64)
     }
 
     pub fn config32(&self, off: usize) -> u32 {
-        unsafe { read_volatile((self.base as usize + CONFIG + off) as *const u32) }
+        mmio::read32(self.base + (CONFIG + off) as u64)
     }
 
     pub fn config64(&self, off: usize) -> u64 {
@@ -139,7 +139,7 @@ impl Transport {
     }
 
     pub fn write_config8(&self, off: usize, v: u8) {
-        unsafe { write_volatile((self.base as usize + CONFIG + off) as *mut u8, v) }
+        mmio::write8(self.base + (CONFIG + off) as u64, v)
     }
 
     pub fn ack_interrupts(&self) {

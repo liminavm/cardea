@@ -3,8 +3,8 @@
 
 //! The PL011 UART: the firmware's diagnostic log, and a terminal for the UEFI console.
 
+use crate::mmio;
 use core::fmt;
-use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 const DR: usize = 0x000;
@@ -18,19 +18,15 @@ pub struct Pl011 {
 
 impl Pl011 {
     pub fn put(&self, b: u8) {
-        unsafe {
-            while read_volatile((self.base + FR) as *const u32) & FR_TXFF != 0 {}
-            write_volatile((self.base + DR) as *mut u32, b as u32);
-        }
+        while mmio::read32((self.base + FR) as u64) & FR_TXFF != 0 {}
+        mmio::write32((self.base + DR) as u64, b as u32);
     }
 
     pub fn get(&self) -> Option<u8> {
-        unsafe {
-            if read_volatile((self.base + FR) as *const u32) & FR_RXFE != 0 {
-                None
-            } else {
-                Some(read_volatile((self.base + DR) as *const u32) as u8)
-            }
+        if mmio::read32((self.base + FR) as u64) & FR_RXFE != 0 {
+            None
+        } else {
+            Some(mmio::read32((self.base + DR) as u64) as u8)
         }
     }
 }

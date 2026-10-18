@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+//! Device register access, always as one plain load or store of the register's width.
+//!
+//! A volatile access lets the compiler pick the instruction. It may pick a sign-extending load
+//! (`ldrsb`, `ldrsh`) when only the sign bit matters to the code after it, which a hypervisor
+//! emulating the access must honour (libkrun did not); or a load or store with base-register
+//! writeback (`str wzr, [x8, #0x70]!`), which reports no instruction syndrome, so no hypervisor
+//! can emulate it at all. edk2's IoLib uses fixed instructions for the same reasons.
+
+use core::arch::asm;
+
+pub fn read8(addr: u64) -> u8 {
+    let v: u32;
+    unsafe {
+        asm!("ldrb {v:w}, [{a}]", a = in(reg) addr, v = out(reg) v, options(nostack, readonly))
+    };
+    v as u8
+}
+
+pub fn read16(addr: u64) -> u16 {
+    let v: u32;
+    unsafe {
+        asm!("ldrh {v:w}, [{a}]", a = in(reg) addr, v = out(reg) v, options(nostack, readonly))
+    };
+    v as u16
+}
+
+pub fn read32(addr: u64) -> u32 {
+    let v: u32;
+    unsafe {
+        asm!("ldr {v:w}, [{a}]", a = in(reg) addr, v = out(reg) v, options(nostack, readonly))
+    };
+    v
+}
+
+pub fn write8(addr: u64, v: u8) {
+    unsafe { asm!("strb {v:w}, [{a}]", a = in(reg) addr, v = in(reg) v as u32, options(nostack)) };
+}
+
+pub fn write32(addr: u64, v: u32) {
+    unsafe { asm!("str {v:w}, [{a}]", a = in(reg) addr, v = in(reg) v, options(nostack)) };
+}

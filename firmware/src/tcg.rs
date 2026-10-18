@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::ptr::{addr_of_mut, null_mut, read_volatile, write_volatile};
+use core::ptr::{addr_of_mut, null_mut};
 
 use cardea_tpm::events::{self as ev, Guid as TGuid};
 use cardea_tpm::tis::{Delay, Mmio};
@@ -19,7 +19,7 @@ use r_efi::efi::{self, Boolean, Guid, Handle, Status};
 
 use crate::efi::{events, handles, tables};
 use crate::sync::Global;
-use crate::{arch, mem, println, vars};
+use crate::{arch, mem, mmio, println, vars};
 
 pub const PROTOCOL_GUID: Guid = Guid::from_fields(
     0x607f766c,
@@ -48,16 +48,16 @@ struct Regs(u64);
 
 impl Mmio for Regs {
     fn read8(&mut self, off: usize) -> u8 {
-        unsafe { read_volatile((self.0 as usize + off) as *const u8) }
+        mmio::read8(self.0 + off as u64)
     }
     fn write8(&mut self, off: usize, v: u8) {
-        unsafe { write_volatile((self.0 as usize + off) as *mut u8, v) }
+        mmio::write8(self.0 + off as u64, v)
     }
     fn read32(&mut self, off: usize) -> u32 {
-        unsafe { read_volatile((self.0 as usize + off) as *const u32) }
+        mmio::read32(self.0 + off as u64)
     }
     fn write32(&mut self, off: usize, v: u32) {
-        unsafe { write_volatile((self.0 as usize + off) as *mut u32, v) }
+        mmio::write32(self.0 + off as u64, v)
     }
 }
 
@@ -154,6 +154,7 @@ fn name_of(n: &[u16]) -> alloc::string::String {
 pub fn init(base: u64, firmware: &[u8]) {
     let mut tpm = Tpm::new(Tis::new(Regs(base), Clock));
     if !tpm.transport().is_present() {
+        println!("cardea: no TPM answers at {base:#x}");
         return;
     }
     if let Err(e) = tpm.transport().request_locality() {

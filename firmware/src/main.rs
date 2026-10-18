@@ -25,6 +25,7 @@ mod gfxcon;
 mod logo;
 mod machine;
 mod mem;
+mod mmio;
 mod partitions;
 mod peload;
 mod runtime;
