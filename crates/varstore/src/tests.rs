@@ -1253,7 +1253,7 @@ fn load_option_round_trip() {
     let mut out = vec![0u8; 8];
     assert_eq!(
         load_option::encode(1, &u("Fedora"), &path, b"opt", &mut out),
-        Err(opt.len())
+        Err(load_option::EncodeError::BufferTooSmall(opt.len()))
     );
     let lo = LoadOption::parse(&opt).unwrap();
     assert!(lo.is_active());
@@ -1279,6 +1279,24 @@ fn load_option_round_trip() {
         Err(load_option::LoadOptionError::FilePathTooLong)
     );
     assert!(load_option::build(0, &[0x41, 0], &path, b"").is_none());
+    assert_eq!(
+        load_option::encode(0, &[0x41, 0], &path, b"", &mut out),
+        Err(load_option::EncodeError::NulInDescription)
+    );
+    let mut cut = opt.clone();
+    cut[4..6].copy_from_slice(&3u16.to_le_bytes()); // a path list shorter than a node header
+    let lo = LoadOption::parse(&cut).unwrap();
+    assert_eq!(
+        lo.device_path().next(),
+        Some(Err(load_option::DevicePathError::Truncated))
+    );
+    let mut bad = opt.clone();
+    bad[20 + 2..20 + 4].copy_from_slice(&2u16.to_le_bytes()); // node length below its header
+    let lo = LoadOption::parse(&bad).unwrap();
+    assert_eq!(
+        lo.device_path().next(),
+        Some(Err(load_option::DevicePathError::BadNodeLength))
+    );
     for len in 0..opt.len() {
         let _ = LoadOption::parse(&opt[..len]).map(|o| o.device_path().count());
     }

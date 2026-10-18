@@ -107,15 +107,24 @@ pub struct DevicePathNode<'a> {
     pub data: &'a [u8],
 }
 
-/// Iterator over device path nodes, ending before the End Entire node. Yields `Err(())` once
-/// and stops if a node's length is impossible.
+/// Why a device path stopped parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePathError {
+    /// Fewer than a node header's 4 bytes remain.
+    Truncated,
+    /// A node's `Length` is below its header or runs past the path.
+    BadNodeLength,
+}
+
+/// Iterator over device path nodes, ending before the End Entire node. Yields the error once
+/// and stops when a node is impossible.
 #[derive(Clone)]
 pub struct DevicePathNodes<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> Iterator for DevicePathNodes<'a> {
-    type Item = Result<DevicePathNode<'a>, ()>;
+    type Item = Result<DevicePathNode<'a>, DevicePathError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.rest.is_empty() {
@@ -123,13 +132,13 @@ impl<'a> Iterator for DevicePathNodes<'a> {
         }
         if self.rest.len() < 4 {
             self.rest = &[];
-            return Some(Err(()));
+            return Some(Err(DevicePathError::Truncated));
         }
         let (node_type, sub_type) = (self.rest[0], self.rest[1]);
         let len = usize::from(u16::from_le_bytes([self.rest[2], self.rest[3]]));
         if len < 4 || len > self.rest.len() {
             self.rest = &[];
-            return Some(Err(()));
+            return Some(Err(DevicePathError::BadNodeLength));
         }
         if node_type == END_DEVICE_PATH_TYPE && sub_type == END_ENTIRE_DEVICE_PATH_SUBTYPE {
             self.rest = &[];
@@ -150,22 +159,32 @@ pub fn encoded_len(description: &[u16], file_path_list: &[u8], optional_data: &[
     6 + 2 * (description.len() + 1) + file_path_list.len() + optional_data.len()
 }
 
-/// Writes an `EFI_LOAD_OPTION` into `out`, returning its length, or `Err(needed)` when `out` is
-/// too small. `description` is given without its NUL and must not contain one, and
-/// `file_path_list` must fit `FilePathListLength`; violations return `Err(0)`.
+/// Why [`encode`] wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeError {
+    /// The description holds a NUL.
+    NulInDescription,
+    /// `file_path_list` is longer than `FilePathListLength` can say.
+    FilePathTooLong,
+    /// `out` is too small; the value is the length needed.
+    BufferTooSmall(usize),
+}
+
+/// Writes an `EFI_LOAD_OPTION` into `out`, returning its length. `description` is given
+/// without its NUL.
 pub fn encode(
     attributes: u32,
     description: &[u16],
     file_path_list: &[u8],
     optional_data: &[u8],
     out: &mut [u8],
-) -> Result<usize, usize> {
+) -> Result<usize, EncodeError> {
     if description.contains(&0) {
-        return Err(0);
+        return Err(EncodeError::NulInDescription);
     }
-    let path_len = u16::try_from(file_path_list.len()).map_err(|_| 0usize)?;
+    let path_len = u16::try_from(file_path_list.len()).map_err(|_| EncodeError::FilePathTooLong)?;
     let len = encoded_len(description, file_path_list, optional_data);
-    let out = out.get_mut(..len).ok_or(len)?;
+    let out = out.get_mut(..len).ok_or(EncodeError::BufferTooSmall(len))?;
     out[0..4].copy_from_slice(&attributes.to_le_bytes());
     out[4..6].copy_from_slice(&path_len.to_le_bytes());
     let mut at = 6;
