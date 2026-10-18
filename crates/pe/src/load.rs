@@ -6,7 +6,7 @@
 //! the page protections each part of the loaded image wants (the policy edk2's
 //! `MdeModulePkg/Core/Dxe/Misc/MemoryProtection.c` derives from section characteristics).
 
-use crate::{Error, PeImage, Section, read_u16, read_u32, read_u64};
+use crate::{Error, PeImage, Rva, Section, read_u16, read_u32, read_u64};
 
 /// `IMAGE_REL_BASED_ABSOLUTE`: padding, no fixup.
 const REL_BASED_ABSOLUTE: u8 = 0;
@@ -64,9 +64,9 @@ impl PeImage<'_> {
             if s.size_of_raw_data == 0 {
                 continue;
             }
-            let src = s.pointer_to_raw_data as usize;
+            let src = s.pointer_to_raw_data.0 as usize;
             let len = s.copy_size() as usize;
-            let dst = s.virtual_address as usize;
+            let dst = s.virtual_address.0 as usize;
             // Bounds were validated by `parse`: raw data lies in the file and
             // VirtualAddress + loaded size within SizeOfImage.
             dest[dst..dst + len].copy_from_slice(&data[src..src + len]);
@@ -92,7 +92,7 @@ impl PeImage<'_> {
         if dir.size == 0 {
             return Ok(());
         }
-        let start = dir.virtual_address as usize;
+        let start = dir.address.0 as usize;
         let end = start
             .checked_add(dir.size as usize)
             .filter(|&e| e <= image.len())
@@ -151,13 +151,13 @@ impl PeImage<'_> {
         };
         // Pairwise overlap check; section counts are small.
         for (i, a) in protections.clone().enumerate() {
-            if a.rva % PAGE_SIZE != 0 {
+            if a.rva.0 % PAGE_SIZE != 0 {
                 return None;
             }
-            let a_end = u64::from(a.rva) + u64::from(a.size);
+            let a_end = u64::from(a.rva.0) + u64::from(a.size);
             for b in protections.clone().skip(i + 1) {
-                let b_end = u64::from(b.rva) + u64::from(b.size);
-                if u64::from(a.rva) < b_end && u64::from(b.rva) < a_end {
+                let b_end = u64::from(b.rva.0) + u64::from(b.size);
+                if u64::from(a.rva.0) < b_end && u64::from(b.rva.0) < a_end {
                     return None;
                 }
             }
@@ -170,7 +170,7 @@ impl PeImage<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryProtection {
     /// Offset from the image base; a multiple of 4 KiB.
-    pub rva: u32,
+    pub rva: Rva,
     /// Length, rounded up to 4 KiB.
     pub size: u32,
     pub writable: bool,
@@ -210,7 +210,7 @@ impl Iterator for MemoryProtections<'_> {
     fn next(&mut self) -> Option<MemoryProtection> {
         if let Some(headers) = self.headers.take() {
             return Some(MemoryProtection {
-                rva: 0,
+                rva: Rva(0),
                 size: page_round_up(headers),
                 writable: false,
                 executable: false,

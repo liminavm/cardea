@@ -215,8 +215,8 @@ fn parses_headers() {
     let names: Vec<&[u8]> = img.sections().map(|s| s.name).map(|n| leak(n)).collect();
     assert_eq!(names, [&b".data"[..], b".text", b".reloc"]);
     assert_eq!(
-        img.base_relocation_directory().unwrap().virtual_address,
-        0x2000
+        img.base_relocation_directory().unwrap().address,
+        Rva(0x2000)
     );
     assert_eq!(img.security_directory().unwrap().size, 0);
     assert_eq!(img.debug_directory().unwrap().size, 0);
@@ -411,25 +411,25 @@ fn memory_protections_follow_sections() {
         ranges,
         [
             MemoryProtection {
-                rva: 0,
+                rva: Rva(0),
                 size: 0x1000,
                 writable: false,
                 executable: false
             },
             MemoryProtection {
-                rva: 0x3000,
+                rva: Rva(0x3000),
                 size: 0x2000,
                 writable: true,
                 executable: false
             },
             MemoryProtection {
-                rva: 0x1000,
+                rva: Rva(0x1000),
                 size: 0x1000,
                 writable: false,
                 executable: true
             },
             MemoryProtection {
-                rva: 0x2000,
+                rva: Rva(0x2000),
                 size: 0x1000,
                 writable: false,
                 executable: false
@@ -765,13 +765,10 @@ fn fixture_headers_and_load() {
             let mut reference = vec![0u8; mem.len()];
             for s in img.sections() {
                 let n = s.copy_size() as usize;
-                let src = s.pointer_to_raw_data as usize;
-                reference[s.virtual_address as usize..][..n].copy_from_slice(&f[src..src + n]);
+                let src = s.pointer_to_raw_data.0 as usize;
+                reference[s.virtual_address.0 as usize..][..n].copy_from_slice(&f[src..src + n]);
             }
-            let (start, end) = (
-                dir.virtual_address as usize,
-                (dir.virtual_address + dir.size) as usize,
-            );
+            let (start, end) = (dir.address.0 as usize, (dir.address.0 + dir.size) as usize);
             let mut b = start;
             let mut count = 0;
             while b < end {
