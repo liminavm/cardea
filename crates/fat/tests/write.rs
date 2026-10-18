@@ -596,3 +596,26 @@ fn handles_are_bound_to_their_filesystem_and_closures_are_clocks() {
     a.close(ra).unwrap();
     b.close(rb).unwrap();
 }
+
+/// A caller may seek anywhere (`SetPosition` allows past EOF); a write from there must be
+/// refused as `FileTooLarge`, never overflow the end computation.
+#[test]
+fn write_at_a_position_near_u64_max_is_too_large() {
+    let img = mkfs(FatType::Fat16, 32768, 1);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let mut f = open(&mut fs, &root, "x", OpenMode::Create).unwrap();
+    let free = fs.volume_info().unwrap().free_space;
+    for pos in [u64::MAX - 1, u64::MAX - 1000, u32::MAX as u64, 1 << 40] {
+        fs.set_position(&mut f, pos).unwrap();
+        assert_eq!(
+            fs.write(&mut f, b"ab").unwrap_err(),
+            Error::FileTooLarge,
+            "{pos}"
+        );
+    }
+    // Nothing was allocated or resized by the refused writes.
+    assert_eq!(fs.info(&f).unwrap().size, 0);
+    assert_eq!(fs.volume_info().unwrap().free_space, free);
+    fs.close(f).unwrap();
+}

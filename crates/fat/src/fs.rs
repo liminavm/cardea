@@ -874,10 +874,13 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         if data.is_empty() {
             return Ok(0);
         }
-        let end = file.pos + data.len() as u64;
-        if end > u32::MAX as u64 {
-            return Err(Error::FileTooLarge);
-        }
+        // The position is the caller's: `SetPosition` accepts any value, so the end is
+        // computed checked, and a file is at most `u32::MAX` bytes (as edk2: `EFI_VOLUME_FULL`).
+        let end = file
+            .pos
+            .checked_add(data.len() as u64)
+            .filter(|&e| e <= u32::MAX as u64)
+            .ok_or(Error::FileTooLarge)?;
         let size = self.node(i)?.size as u64;
         self.ensure_allocated(i, end)?;
         if file.pos > size {
