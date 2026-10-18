@@ -1,4 +1,147 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
+//! TPM 2.0 support for Cardea's `EFI_TCG2_PROTOCOL` and measured boot.
+//!
+//! - [`tis`]: a polled TIS FIFO driver at locality 0, over an [`tis::Mmio`] the firmware
+//!   implements, which is a [`Transport`].
+//! - [`Tpm`]: the commands a firmware sends (Startup, SelfTest, GetCapability, PCR_Extend,
+//!   PCR_Read, GetRandom, Shutdown) and the raw [`Tpm::submit_command`] passthrough.
+//! - [`hash`]: SHA-1/256/384/512 by `TPM_ALG_ID`, digest lists, multi-bank hashing.
+//! - [`eventlog`]: the crypto-agile event log and the final events table over buffers the
+//!   firmware allocates, with a parser and a replay to PCR values.
+//! - [`events`]: the event types and event data structures edk2 logs, byte for byte.
+//!
+//! # Bring-up
+//!
+//! ```text
+//! let mut tpm = Tpm::new(Tis::new(mmio, delay));
+//! tpm.transport().request_locality()?;
+//! tpm.startup(StartupType::Clear)?;          // TPM_RC_INITIALIZE counts as success
+//! tpm.self_test(false)?;
+//! let banks = tpm.pcr_banks()?;              // janus: SHA-256 only
+//! let mut log = EventLog::new(log_buf, Some(final_buf), banks.active, SpecIdParams::default())?;
+//! log.measure(0, EV_S_CRTM_VERSION, &v, &v, |pcr, d| tpm.pcr_extend(pcr, d))?;
+//! ```
+//!
+//! Extend only the *active* banks (`PcrBanks::active`): a digest for a bank the TPM does not
+//! implement is `TPM_RC_HASH` (janus implements only SHA-256). `PcrBanks::active_bitmap`
+//! differing from `active.bitmap()` means an active bank this crate cannot hash (SM3).
+//!
+//! # The measurements edk2 makes on a boot without Secure Boot
+//!
+//! What ArmVirtKrun's Tcg2Pei and Tcg2Dxe (with DxeTpm2MeasureBootLib) log, in log order, on a
+//! cold boot of a stock distribution disk. Platform settings behind it: `PcdTpmPlatformClass`
+//! 0 (client), `PcdTcgPfpMeasurementRevision` 0, `PcdTpm2ScrtmPolicy` 1,
+//! `PcdFirmwareVersionString` empty (`FIRMWARE_VER` is not defined), no SMBIOS measurement
+//! driver, no StartupLocality HOB. "digest of X" means X is hashed in every active bank and
+//! extended; unless said otherwise the event data is X itself.
+//!
+//! 0. The header: `TCG_PCR_EVENT`, PCR 0, `EV_NO_ACTION`, zero SHA-1 digest, data
+//!    "Spec ID Event03" (platformClass 0, version 2.0, errata 0, uintnSize 2, the active
+//!    banks, no vendor data). [`EventLog::new`] writes it. Nothing is extended.
+//!
+//! PEI (Tcg2Pei, after `TPM2_Startup(CLEAR)`, a check of the PCR allocation and
+//! `TPM2_SelfTest(NO)`; the events are kept in HOBs and land in the log right after the
+//! header):
+//!
+//! 1. PCR 0, `EV_S_CRTM_VERSION`: the firmware version string, UTF-16 with its NUL (empty:
+//!    the bytes `00 00`). [`events::crtm_version`].
+//! 2. PCR 0, `EV_EFI_PLATFORM_FIRMWARE_BLOB`: `{base, length}` of the boot firmware volume,
+//!    digest of the volume's bytes. [`events::platform_firmware_blob`]. (Firmware volumes
+//!    found inside it are not measured again; with errata 105 this is
+//!    `EV_EFI_PLATFORM_FIRMWARE_BLOB2` with a `"Fv(<guid>)"` description.) Cardea, which has
+//!    no firmware volumes, measures its own image here.
+//!
+//! DXE, when the variable write architectural protocol is installed (Tcg2Dxe
+//! `MeasureSecureBootPolicy`):
+//!
+//! 3. PCR 7, `EV_EFI_VARIABLE_DRIVER_CONFIG`, one event each, in this order: `SecureBoot`
+//!    and `PK` and `KEK` (`EFI_GLOBAL_VARIABLE`), `db` and `dbx`
+//!    (`EFI_IMAGE_SECURITY_DATABASE_GUID`). A variable that does not exist (all of them,
+//!    without Secure Boot) is logged with empty data. Data and digest are the
+//!    `UEFI_VARIABLE_DATA` ([`events::uefi_variable_data`]). Then `dbt`, only if it exists.
+//! 4. PCR 7, `EV_SEPARATOR`, `00 00 00 00` ([`events::separator`]).
+//!
+//! BDS, at the first ReadyToBoot (Tcg2Dxe `OnReadyToBoot`):
+//!
+//! 5. PCR 1, `EV_EFI_VARIABLE_BOOT`: `BootOrder` if it exists, then each `Boot####` it lists
+//!    that exists, in BootOrder's order (names upper-case hex,
+//!    [`events::boot_option_name`]). The data is the `UEFI_VARIABLE_DATA`; the digest is of
+//!    the variable's *contents* only. (edk2 uses `EV_EFI_VARIABLE_BOOT`, not `..._BOOT2`.)
+//! 6. PCR 4, `EV_EFI_ACTION` "Calling EFI Application from Boot Option" (no NUL).
+//! 7. PCRs 0, 1, 2, 3, 4, 5, 6, in that order: `EV_SEPARATOR`, `00 00 00 00`.
+//!
+//! LoadImage of the boot option (DxeTpm2MeasureBootLib, before the image runs):
+//!
+//! 8. PCR 5, `EV_EFI_GPT_EVENT`, once per boot, for the first GPT disk an image is loaded from:
+//!    [`events::gpt_event`], digest of the event data.
+//! 9. PCR 4, `EV_EFI_BOOT_SERVICES_APPLICATION`: [`events::image_load_event`] (file buffer
+//!    address and size, PE `ImageBase`, full device path), digest = the PE Authenticode hash
+//!    ([`EventLog::measure_digests`]). Images from the firmware's own volumes are not
+//!    measured; a driver image loaded from elsewhere would be `EV_EFI_BOOT_SERVICES_DRIVER` /
+//!    `EV_EFI_RUNTIME_SERVICES_DRIVER` in PCR 2.
+//!
+//! Then the loaded applications measure through `EFI_TCG2_PROTOCOL.HashLogExtendEvent`: shim
+//! (PCR 4 the next image as `EV_EFI_BOOT_SERVICES_APPLICATION` when it loads it itself, PCR 14
+//! MOK lists as `EV_IPL`, PCR 7 `EV_EFI_VARIABLE_AUTHORITY`/`SbatLevel` when it verifies),
+//! GRUB (PCR 8 commands and PCR 9 files, `EV_IPL`), systemd-boot and the Linux EFI stub (PCR
+//! 9 initrd and load options, `EV_EVENT_TAG`; PCR 4 a kernel it loads). If a boot option
+//! returns, the next ReadyToBoot logs PCR 4 "Returning from EFI Application from Boot
+//! Option", then "Calling EFI Application from Boot Option" again (no new separators).
+//!
+//! ExitBootServices (Tcg2Dxe `OnExitBootServices`; these reach the OS through the final
+//! events table, since it read the log earlier):
+//!
+//! 10. PCR 5, `EV_EFI_ACTION` "Exit Boot Services Invocation".
+//! 11. PCR 5, `EV_EFI_ACTION` "Exit Boot Services Returned with Success" (or "... with
+//!     Failure" from the failure event).
+//!
+//! On ResetSystem, edk2 sends `TPM2_Shutdown(CLEAR)`.
+
 #![no_std]
+
+extern crate alloc;
+
+pub mod command;
+pub mod eventlog;
+pub mod events;
+pub mod hash;
+pub mod rc;
+pub mod tis;
+
+pub use command::{PcrBanks, StartupType, Tpm};
+pub use eventlog::{EventLog, LogError, MeasureError, SpecIdParams};
+pub use hash::{Banks, Digest, DigestList, HashAlg, MultiHasher};
+pub use rc::ResponseCode;
+pub use tis::{Tis, TisError};
+
+/// Something that carries one TPM command to the TPM and its response back.
+pub trait Transport {
+    type Error;
+
+    /// Sends `cmd`, a whole command frame, and writes the response into `rsp`, returning its
+    /// length. A response with an error code is still `Ok`: only a failure to exchange the
+    /// frames is an error.
+    fn transmit(&mut self, cmd: &[u8], rsp: &mut [u8]) -> Result<usize, Self::Error>;
+}
+
+/// Why a TPM command failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpmError<E> {
+    /// The command did not get to the TPM, or its response did not get back.
+    Transport(E),
+    /// The TPM answered with this response code.
+    Response(ResponseCode),
+    /// The response does not parse, or disagrees with its own header.
+    Malformed,
+    /// An argument no TPM would accept (a PCR above 23, an empty digest list, a PCR read from
+    /// a bank that is not allocated).
+    InvalidArgument,
+}
+
+impl<E: core::fmt::Debug> core::fmt::Display for TpmError<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self, f)
+    }
+}

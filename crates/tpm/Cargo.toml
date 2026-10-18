@@ -10,3 +10,7 @@ publish.workspace = true
 [dependencies]
 sha1.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+# The vTPM engine behind libkrun's TIS device, for end-to-end tests of the driver and the log.
+janus = { git = "https://github.com/liminavm/janus", rev = "3f7721ff32a83f5d9a545f8fc5ad7b6587c4c2bd" }
