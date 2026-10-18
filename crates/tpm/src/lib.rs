@@ -21,7 +21,7 @@
 //! tpm.self_test(false)?;
 //! let banks = tpm.pcr_banks()?;              // janus: SHA-256 only
 //! let mut log = EventLog::new(log_buf, Some(final_buf), banks.active, SpecIdParams::default())?;
-//! log.measure(0, EV_S_CRTM_VERSION, &v, &v, |pcr, d| tpm.pcr_extend(pcr, d))?;
+//! log.measure(PcrIndex::literal(0), EV_S_CRTM_VERSION, &v, &v, |pcr, d| tpm.pcr_extend(pcr, d))?;
 //! ```
 //!
 //! Extend only the *active* banks (`PcrBanks::active`): a digest for a bank the TPM does not
@@ -109,12 +109,14 @@ pub mod command;
 pub mod eventlog;
 pub mod events;
 pub mod hash;
+pub mod pcr;
 pub mod rc;
 pub mod tis;
 
 pub use command::{PcrBanks, StartupType, Tpm};
 pub use eventlog::{EventLog, LogError, MeasureError, SpecIdParams};
 pub use hash::{Banks, Digest, DigestList, HashAlg, MultiHasher};
+pub use pcr::PcrIndex;
 pub use rc::ResponseCode;
 pub use tis::{Tis, TisError};
 
@@ -137,8 +139,8 @@ pub enum TpmError<E> {
     Response(ResponseCode),
     /// The response does not parse, or disagrees with its own header.
     Malformed,
-    /// An argument no TPM would accept (a PCR above 23, an empty digest list, a PCR read from
-    /// a bank that is not allocated).
+    /// An argument no TPM would accept (an empty digest list, a PCR read from a bank that is
+    /// not allocated).
     InvalidArgument,
 }
 

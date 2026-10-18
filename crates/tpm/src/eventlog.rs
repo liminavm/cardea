@@ -19,8 +19,9 @@
 //! ExitBootServices (edk2 allocates it as `EfiACPIMemoryNVS` and installs it as a configuration
 //! table under `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`).
 
-use crate::events::{EV_NO_ACTION, MAX_PCR_INDEX};
+use crate::events::EV_NO_ACTION;
 use crate::hash::{Banks, Digest, DigestList, HashAlg, TPM_ALG_SM3_256};
+use crate::pcr::PcrIndex;
 
 /// `"Spec ID Event03"` with its NUL.
 pub const SPEC_ID_SIGNATURE: [u8; 16] = *b"Spec ID Event03\0";
@@ -60,8 +61,6 @@ pub enum LogError {
     /// The log (or the final events table) has no room for the event. Like edk2, a log that
     /// overflowed once is marked truncated and takes no more events.
     Full,
-    /// The PCR index is above 23.
-    InvalidPcr,
     /// The digest list lacks a digest for an active bank.
     MissingDigest,
     /// The event data is larger than a `u32` can say.
@@ -132,12 +131,12 @@ struct Header {
 }
 
 impl Header {
-    fn new(pcr: u32, event_type: u32, digests: &DigestList, size: u32) -> Header {
+    fn new(pcr: PcrIndex, event_type: u32, digests: &DigestList, size: u32) -> Header {
         let mut h = Header {
             buf: [0; 188],
             len: 0,
         };
-        h.put(&pcr.to_le_bytes());
+        h.put(&pcr.get().to_le_bytes());
         h.put(&event_type.to_le_bytes());
         h.put(&(digests.len() as u32).to_le_bytes());
         for d in digests.iter() {
@@ -279,14 +278,11 @@ impl<'a> EventLog<'a> {
     /// that are not active are left out, as edk2's `CopyDigestListToBuffer` does).
     pub fn log(
         &mut self,
-        pcr: u32,
+        pcr: PcrIndex,
         event_type: u32,
         digests: &DigestList,
         data: &[u8],
     ) -> Result<(), LogError> {
-        if pcr > MAX_PCR_INDEX {
-            return Err(LogError::InvalidPcr);
-        }
         let digests = self.select(digests)?;
         let size = u32::try_from(data.len()).map_err(|_| LogError::TooLarge)?;
         let header = Header::new(pcr, event_type, &digests, size);
@@ -300,7 +296,7 @@ impl<'a> EventLog<'a> {
     }
 
     /// Logs an `EV_NO_ACTION` event: all-zero digests, nothing extended.
-    pub fn log_no_action(&mut self, pcr: u32, data: &[u8]) -> Result<(), LogError> {
+    pub fn log_no_action(&mut self, pcr: PcrIndex, data: &[u8]) -> Result<(), LogError> {
         self.log(pcr, EV_NO_ACTION, &DigestList::zeros(self.banks), data)
     }
 
@@ -310,18 +306,15 @@ impl<'a> EventLog<'a> {
     /// `EV_NO_ACTION` is logged without extending. Returns the digests that were extended.
     pub fn measure_digests<E>(
         &mut self,
-        pcr: u32,
+        pcr: PcrIndex,
         event_type: u32,
         digests: &DigestList,
         data: &[u8],
-        extend: impl FnOnce(u32, &DigestList) -> Result<(), E>,
+        extend: impl FnOnce(PcrIndex, &DigestList) -> Result<(), E>,
     ) -> Result<DigestList, MeasureError<E>> {
         if event_type == EV_NO_ACTION {
             self.log_no_action(pcr, data).map_err(MeasureError::Log)?;
             return Ok(DigestList::zeros(self.banks));
-        }
-        if pcr > MAX_PCR_INDEX {
-            return Err(MeasureError::Log(LogError::InvalidPcr));
         }
         let digests = self.select(digests).map_err(MeasureError::Log)?;
         extend(pcr, &digests).map_err(MeasureError::Extend)?;
@@ -335,11 +328,11 @@ impl<'a> EventLog<'a> {
     /// `data` are the same bytes.
     pub fn measure<E>(
         &mut self,
-        pcr: u32,
+        pcr: PcrIndex,
         event_type: u32,
         to_hash: &[u8],
         data: &[u8],
-        extend: impl FnOnce(u32, &DigestList) -> Result<(), E>,
+        extend: impl FnOnce(PcrIndex, &DigestList) -> Result<(), E>,
     ) -> Result<DigestList, MeasureError<E>> {
         let digests = DigestList::hash(self.banks, to_hash);
         self.measure_digests(pcr, event_type, &digests, data, extend)
@@ -411,6 +404,8 @@ impl SpecId {
 pub struct Event<'a> {
     /// Where the event starts in the buffer that was parsed.
     pub offset: usize,
+    /// As logged: a log is untrusted input, so this may name a PCR that does not exist, which
+    /// [`PcrValues::apply`] ignores.
     pub pcr: u32,
     pub event_type: u32,
     /// The digests for the algorithms this crate knows; others are skipped.
@@ -584,18 +579,22 @@ impl PcrValues {
         PcrValues { banks, values }
     }
 
-    pub fn get(&self, pcr: u32, alg: HashAlg) -> Option<&Digest> {
+    pub fn get(&self, pcr: PcrIndex, alg: HashAlg) -> Option<&Digest> {
         if !self.banks.contains(alg) {
             return None;
         }
-        self.values[alg as usize].get(pcr as usize)
+        self.values[alg as usize].get(pcr.index())
     }
 
     /// Applies one event: extends its PCR with its digests, or, for `EV_NO_ACTION`, applies a
-    /// StartupLocality event to PCR 0 and ignores anything else.
-    pub fn apply(&mut self, event: &Event<'_>) {
+    /// StartupLocality event to PCR 0 and ignores anything else. A StartupLocality event counts
+    /// only as the `first` event after the Spec ID event (PFP §10.4.5.3): anywhere else it is
+    /// a loader's `EV_NO_ACTION` event that happens to carry the signature, and must not reset
+    /// a PCR the log has already extended.
+    pub fn apply(&mut self, event: &Event<'_>, first: bool) {
         if event.event_type == EV_NO_ACTION {
-            if event.pcr == 0
+            if first
+                && event.pcr == 0
                 && event.data.len() == 17
                 && event.data[..16] == STARTUP_LOCALITY_SIGNATURE
             {
@@ -627,8 +626,8 @@ pub fn replay<'a>(
     events: impl IntoIterator<Item = Result<Event<'a>, ParseError>>,
 ) -> Result<PcrValues, ParseError> {
     let mut pcrs = PcrValues::reset(spec.banks());
-    for e in events {
-        pcrs.apply(&e?);
+    for (i, e) in events.into_iter().enumerate() {
+        pcrs.apply(&e?, i == 0);
     }
     Ok(pcrs)
 }
@@ -643,8 +642,12 @@ mod tests {
     const SHA256: Banks = Banks::from_bitmap(0x2);
     const SHA1_SHA256: Banks = Banks::from_bitmap(0x3);
 
-    fn never(_: u32, _: &DigestList) -> Result<(), ()> {
+    fn never(_: PcrIndex, _: &DigestList) -> Result<(), ()> {
         Ok(())
+    }
+
+    const fn p(n: u8) -> PcrIndex {
+        PcrIndex::literal(n)
     }
 
     #[test]
@@ -668,7 +671,7 @@ mod tests {
         let mut log = EventLog::new(&mut buf, None, SHA1_SHA256, SpecIdParams::default()).unwrap();
         let header = log.len();
         let d = log
-            .measure(4, EV_EFI_ACTION, b"abc", b"abc", never)
+            .measure(p(4), EV_EFI_ACTION, b"abc", b"abc", never)
             .unwrap();
         assert_eq!(log.last_event_offset(), header);
         let e = &log.as_bytes()[header..];
@@ -686,10 +689,11 @@ mod tests {
     fn a_log_parses_back_to_what_was_logged() {
         let mut buf = vec![0u8; 4096];
         let mut log = EventLog::new(&mut buf, None, SHA1_SHA256, SpecIdParams::default()).unwrap();
-        log.measure(0, EV_SEPARATOR, &[0; 4], &[0; 4], never)
+        log.measure(p(0), EV_SEPARATOR, &[0; 4], &[0; 4], never)
             .unwrap();
-        log.log_no_action(0, b"note").unwrap();
-        log.measure(23, EV_EFI_ACTION, b"x", b"yz", never).unwrap();
+        log.log_no_action(p(0), b"note").unwrap();
+        log.measure(p(23), EV_EFI_ACTION, b"x", b"yz", never)
+            .unwrap();
         let (spec, events) = parse_log(log.as_bytes()).unwrap();
         assert_eq!(spec.banks(), SHA1_SHA256);
         assert_eq!(spec.algorithms(), &[(4, 20), (0x0B, 32)]);
@@ -708,34 +712,54 @@ mod tests {
     fn replay_extends_from_the_reset_values_and_skips_no_action() {
         let mut buf = vec![0u8; 4096];
         let mut log = EventLog::new(&mut buf, None, SHA1_SHA256, SpecIdParams::default()).unwrap();
-        log.measure(7, EV_SEPARATOR, &[0; 4], &[0; 4], never)
+        log.measure(p(7), EV_SEPARATOR, &[0; 4], &[0; 4], never)
             .unwrap();
-        log.log_no_action(7, b"ignored").unwrap();
-        log.measure(17, EV_EFI_ACTION, b"a", b"a", never).unwrap();
+        log.log_no_action(p(7), b"ignored").unwrap();
+        log.measure(p(17), EV_EFI_ACTION, b"a", b"a", never)
+            .unwrap();
         let (spec, events) = parse_log(log.as_bytes()).unwrap();
         let pcrs = replay(&spec, events).unwrap();
         for alg in [HashAlg::Sha1, HashAlg::Sha256] {
             let n = alg.digest_size();
             let sep = alg.digest(&[0; 4]);
-            assert_eq!(pcrs.get(7, alg), Some(&Digest::zero(alg).extend(&sep)));
+            assert_eq!(pcrs.get(p(7), alg), Some(&Digest::zero(alg).extend(&sep)));
             let ones = Digest::from_bytes(alg, &[0xFF; 64][..n]).unwrap();
-            assert_eq!(pcrs.get(17, alg), Some(&ones.extend(&alg.digest(b"a"))));
-            assert_eq!(pcrs.get(0, alg), Some(&Digest::zero(alg)));
+            assert_eq!(pcrs.get(p(17), alg), Some(&ones.extend(&alg.digest(b"a"))));
+            assert_eq!(pcrs.get(p(0), alg), Some(&Digest::zero(alg)));
         }
-        assert_eq!(pcrs.get(0, HashAlg::Sha384), None);
+        assert_eq!(pcrs.get(p(0), HashAlg::Sha384), None);
     }
 
     #[test]
     fn a_startup_locality_event_sets_pcr_0s_initial_value() {
         let mut buf = vec![0u8; 4096];
         let mut log = EventLog::new(&mut buf, None, SHA256, SpecIdParams::default()).unwrap();
-        log.log_no_action(0, &crate::events::startup_locality(3))
+        log.log_no_action(p(0), &crate::events::startup_locality(3))
             .unwrap();
         let (spec, events) = parse_log(log.as_bytes()).unwrap();
         let pcrs = replay(&spec, events).unwrap();
         let mut want = [0u8; 32];
         want[31] = 3;
-        assert_eq!(pcrs.get(0, HashAlg::Sha256).unwrap().as_bytes(), want);
+        assert_eq!(pcrs.get(p(0), HashAlg::Sha256).unwrap().as_bytes(), want);
+    }
+
+    /// A loader may log any `EV_NO_ACTION` event it likes through HashLogExtendEvent, the
+    /// StartupLocality signature included; only the event right after the header is one.
+    #[test]
+    fn a_startup_locality_event_anywhere_else_is_not_one() {
+        let mut buf = vec![0u8; 4096];
+        let mut log = EventLog::new(&mut buf, None, SHA256, SpecIdParams::default()).unwrap();
+        log.measure(p(0), EV_SEPARATOR, &[0; 4], &[0; 4], never)
+            .unwrap();
+        log.log_no_action(p(0), &crate::events::startup_locality(3))
+            .unwrap();
+        let (spec, events) = parse_log(log.as_bytes()).unwrap();
+        let pcrs = replay(&spec, events).unwrap();
+        let sep = HashAlg::Sha256.digest(&[0; 4]);
+        assert_eq!(
+            pcrs.get(p(0), HashAlg::Sha256),
+            Some(&Digest::zero(HashAlg::Sha256).extend(&sep))
+        );
     }
 
     #[test]
@@ -744,14 +768,14 @@ mod tests {
         let mut fin = vec![0u8; 256];
         let mut log =
             EventLog::new(&mut buf, Some(&mut fin), SHA256, SpecIdParams::default()).unwrap();
-        log.measure(4, EV_EFI_ACTION, b"before", b"before", never)
+        log.measure(p(4), EV_EFI_ACTION, b"before", b"before", never)
             .unwrap();
         assert_eq!(
             log.final_events().unwrap(),
             &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         log.mark_retrieved();
-        log.measure(5, EV_EFI_ACTION, b"after", b"after", never)
+        log.measure(p(5), EV_EFI_ACTION, b"after", b"after", never)
             .unwrap();
         let (spec, events) = parse_log(log.as_bytes()).unwrap();
         let last = events.last().unwrap().unwrap();
@@ -768,7 +792,7 @@ mod tests {
         // main log took the event.
         let big = [0u8; 300];
         assert_eq!(
-            log.measure(5, EV_EFI_ACTION, &big, &big, never),
+            log.measure(p(5), EV_EFI_ACTION, &big, &big, never),
             Err(MeasureError::Log(LogError::Full))
         );
         assert!(!log.truncated());
@@ -779,21 +803,21 @@ mod tests {
         let mut buf = vec![0u8; 140];
         let mut log = EventLog::new(&mut buf, None, SHA256, SpecIdParams::default()).unwrap();
         let mut extended = 0;
-        let mut extend = |_: u32, _: &DigestList| -> Result<(), ()> {
+        let mut extend = |_: PcrIndex, _: &DigestList| -> Result<(), ()> {
             extended += 1;
             Ok(())
         };
         // The 65-byte header and a 54-byte event fit; a second event does not.
-        log.measure(0, EV_SEPARATOR, &[0; 4], &[0; 4], &mut extend)
+        log.measure(p(0), EV_SEPARATOR, &[0; 4], &[0; 4], &mut extend)
             .unwrap();
         let len = log.len();
         assert_eq!(
-            log.measure(0, EV_SEPARATOR, &[0; 4], &[0; 4], &mut extend),
+            log.measure(p(0), EV_SEPARATOR, &[0; 4], &[0; 4], &mut extend),
             Err(MeasureError::Log(LogError::Full))
         );
         assert!(log.truncated());
         // A smaller event would fit, but a truncated log takes nothing more.
-        assert_eq!(log.log_no_action(0, &[]), Err(LogError::Full));
+        assert_eq!(log.log_no_action(p(0), &[]), Err(LogError::Full));
         assert_eq!(log.len(), len);
         assert_eq!(extended, 2);
     }
@@ -804,30 +828,26 @@ mod tests {
         let mut log = EventLog::new(&mut buf, None, SHA256, SpecIdParams::default()).unwrap();
         let len = log.len();
         assert_eq!(
-            log.measure(0, EV_SEPARATOR, &[0; 4], &[0; 4], |_, _| Err("tpm gone")),
+            log.measure(p(0), EV_SEPARATOR, &[0; 4], &[0; 4], |_, _| Err("tpm gone")),
             Err(MeasureError::Extend("tpm gone"))
         );
         assert_eq!(log.len(), len);
     }
 
     #[test]
-    fn digests_must_cover_every_bank_and_pcrs_must_exist() {
+    fn digests_must_cover_every_bank() {
         let mut buf = vec![0u8; 4096];
         let mut log = EventLog::new(&mut buf, None, SHA1_SHA256, SpecIdParams::default()).unwrap();
         let only256 = DigestList::hash(SHA256, b"x");
         assert_eq!(
-            log.log(0, EV_SEPARATOR, &only256, b""),
+            log.log(p(0), EV_SEPARATOR, &only256, b""),
             Err(LogError::MissingDigest)
         );
         // Extra banks are dropped, as edk2 drops digests for inactive banks.
         let all = DigestList::hash(Banks::from_bitmap(0xF), b"x");
-        log.log(0, EV_SEPARATOR, &all, b"").unwrap();
+        log.log(p(0), EV_SEPARATOR, &all, b"").unwrap();
         let (_, mut events) = parse_log(log.as_bytes()).unwrap();
         assert_eq!(events.next().unwrap().unwrap().digests.banks(), SHA1_SHA256);
-        assert_eq!(
-            log.log(24, EV_SEPARATOR, &all, b""),
-            Err(LogError::InvalidPcr)
-        );
         assert!(EventLog::new(&mut [0u8; 64], None, SHA256, SpecIdParams::default()).is_err());
         assert!(
             EventLog::new(
@@ -844,9 +864,9 @@ mod tests {
     fn no_truncation_or_corruption_of_a_log_panics_the_parser() {
         let mut buf = vec![0u8; 4096];
         let mut log = EventLog::new(&mut buf, None, SHA1_SHA256, SpecIdParams::default()).unwrap();
-        log.measure(0, EV_SEPARATOR, &[0; 4], &[0; 4], never)
+        log.measure(p(0), EV_SEPARATOR, &[0; 4], &[0; 4], never)
             .unwrap();
-        log.measure(4, EV_EFI_ACTION, b"abc", b"abc", never)
+        log.measure(p(4), EV_EFI_ACTION, b"abc", b"abc", never)
             .unwrap();
         let good = log.as_bytes().to_vec();
         let walk = |b: &[u8]| {

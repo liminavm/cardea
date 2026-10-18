@@ -12,8 +12,12 @@ use cardea_tpm::events::{self, action, var};
 use cardea_tpm::hash::{Banks, DigestList, HashAlg};
 use cardea_tpm::rc::ResponseCode;
 use cardea_tpm::tis::Tis;
-use cardea_tpm::{StartupType, Tpm, TpmError, Transport};
+use cardea_tpm::{PcrIndex, StartupType, Tpm, TpmError, Transport};
 use common::{Clock, Direct, MockTis};
+
+const fn p(n: u8) -> PcrIndex {
+    PcrIndex::literal(n)
+}
 
 fn started<T: Transport>(tpm: &mut Tpm<T>)
 where
@@ -29,7 +33,7 @@ fn janus_answers_the_firmware_commands() {
     // Before Startup, every other command is refused with TPM_RC_INITIALIZE.
     assert_eq!(
         tpm.pcr_banks(),
-        Err(TpmError::Response(ResponseCode(ResponseCode::INITIALIZE)))
+        Err(TpmError::Response(ResponseCode::INITIALIZE))
     );
     started(&mut tpm);
     // A second Startup is TPM_RC_INITIALIZE, which counts as started.
@@ -52,28 +56,28 @@ fn janus_answers_the_firmware_commands() {
     // Digests for banks janus lacks are refused (TPM_RC_SIZE for more digests than banks,
     // TPM_RC_HASH for one it does not implement): only the active banks may be extended.
     let all = DigestList::hash(Banks::from_bitmap(0xF), b"x");
-    match tpm.pcr_extend(0, &all) {
+    match tpm.pcr_extend(p(0), &all) {
         Err(TpmError::Response(rc)) => assert_eq!(rc.base(), ResponseCode::SIZE),
         r => panic!("{r:?}"),
     }
     let sha1 = DigestList::hash(Banks::from_bitmap(0x1), b"x");
-    match tpm.pcr_extend(0, &sha1) {
+    match tpm.pcr_extend(p(0), &sha1) {
         Err(TpmError::Response(rc)) => assert_eq!(rc.base(), ResponseCode::HASH),
         r => panic!("{r:?}"),
     }
 
     let d = DigestList::hash(banks.active, b"measured");
-    let before = tpm.pcr_read(8, HashAlg::Sha256).unwrap();
-    tpm.pcr_extend(8, &d).unwrap();
-    let after = tpm.pcr_read(8, HashAlg::Sha256).unwrap();
+    let before = tpm.pcr_read(p(8), HashAlg::Sha256).unwrap();
+    tpm.pcr_extend(p(8), &d).unwrap();
+    let after = tpm.pcr_read(p(8), HashAlg::Sha256).unwrap();
     assert_eq!(after, before.extend(d.get(HashAlg::Sha256).unwrap()));
     // PCR 17 starts at all ones.
     assert_eq!(
-        tpm.pcr_read(17, HashAlg::Sha256).unwrap().as_bytes(),
+        tpm.pcr_read(p(17), HashAlg::Sha256).unwrap().as_bytes(),
         &[0xFF; 32]
     );
     // A bank janus does not implement is refused, not read.
-    assert!(tpm.pcr_read(0, HashAlg::Sha1).is_err());
+    assert!(tpm.pcr_read(p(0), HashAlg::Sha1).is_err());
 
     // An unimplemented command passes through SubmitCommand with its error.
     let mut rsp = [0u8; 64];
@@ -82,7 +86,7 @@ fn janus_answers_the_firmware_commands() {
         .unwrap();
     assert_eq!(
         u32::from_be_bytes(rsp[6..10].try_into().unwrap()),
-        ResponseCode::COMMAND_CODE
+        ResponseCode::COMMAND_CODE.raw()
     );
     assert_eq!(n, 10);
 
@@ -95,15 +99,15 @@ fn measured_boot<T: Transport>(tpm: &mut Tpm<T>, log: &mut EventLog<'_>)
 where
     T::Error: core::fmt::Debug,
 {
-    let mut extend = |pcr: u32, d: &DigestList| tpm.pcr_extend(pcr, d);
+    let mut extend = |pcr: PcrIndex, d: &DigestList| tpm.pcr_extend(pcr, d);
 
     let v = events::crtm_version(&[]);
-    log.measure(0, events::EV_S_CRTM_VERSION, &v, &v, &mut extend)
+    log.measure(p(0), events::EV_S_CRTM_VERSION, &v, &v, &mut extend)
         .unwrap();
     let firmware = vec![0xA5u8; 4096];
     let blob = events::platform_firmware_blob(0x4000_0000, firmware.len() as u64);
     log.measure(
-        0,
+        p(0),
         events::EV_EFI_PLATFORM_FIRMWARE_BLOB,
         &firmware,
         &blob,
@@ -120,7 +124,7 @@ where
     ] {
         let data = events::uefi_variable_data(&guid, name, &[]);
         log.measure(
-            7,
+            p(7),
             events::EV_EFI_VARIABLE_DRIVER_CONFIG,
             &data,
             &data,
@@ -129,26 +133,38 @@ where
         .unwrap();
     }
     let sep = events::separator(false);
-    log.measure(7, events::EV_SEPARATOR, &sep, &sep, &mut extend)
+    log.measure(p(7), events::EV_SEPARATOR, &sep, &sep, &mut extend)
         .unwrap();
 
     let order = [1u8, 0];
     let data = events::uefi_variable_data(&events::EFI_GLOBAL_VARIABLE, &var::BOOT_ORDER, &order);
-    log.measure(1, events::EV_EFI_VARIABLE_BOOT, &order, &data, &mut extend)
-        .unwrap();
+    log.measure(
+        p(1),
+        events::EV_EFI_VARIABLE_BOOT,
+        &order,
+        &data,
+        &mut extend,
+    )
+    .unwrap();
     let option = b"\x01\0\0\0\x1c\0F\0e\0d\0o\0r\0a\0\0\0";
     let data = events::uefi_variable_data(
         &events::EFI_GLOBAL_VARIABLE,
         &events::boot_option_name(1),
         option,
     );
-    log.measure(1, events::EV_EFI_VARIABLE_BOOT, option, &data, &mut extend)
-        .unwrap();
+    log.measure(
+        p(1),
+        events::EV_EFI_VARIABLE_BOOT,
+        option,
+        &data,
+        &mut extend,
+    )
+    .unwrap();
     let a = action::CALLING_EFI_APPLICATION.as_bytes();
-    log.measure(4, events::EV_EFI_ACTION, a, a, &mut extend)
+    log.measure(p(4), events::EV_EFI_ACTION, a, a, &mut extend)
         .unwrap();
     for pcr in 0..7 {
-        log.measure(pcr, events::EV_SEPARATOR, &sep, &sep, &mut extend)
+        log.measure(p(pcr), events::EV_SEPARATOR, &sep, &sep, &mut extend)
             .unwrap();
     }
 
@@ -159,13 +175,13 @@ where
     let mut entries = vec![0u8; 128 * 128];
     entries[0] = 0x28; // an ESP-like type GUID in entry 0
     let gpt = events::gpt_event(&header, &entries).unwrap();
-    log.measure(5, events::EV_EFI_GPT_EVENT, &gpt, &gpt, &mut extend)
+    log.measure(p(5), events::EV_EFI_GPT_EVENT, &gpt, &gpt, &mut extend)
         .unwrap();
     // The image's Authenticode digest is computed elsewhere; any digest list will do here.
     let authenticode = DigestList::hash(log.banks(), b"shimaa64.efi");
     let image = events::image_load_event(0x8000_0000, 0x10_0000, 0, &[0x7F, 0xFF, 4, 0]);
     log.measure_digests(
-        4,
+        p(4),
         events::EV_EFI_BOOT_SERVICES_APPLICATION,
         &authenticode,
         &image,
@@ -199,7 +215,7 @@ where
         assert_eq!(last, Some(log.last_event_offset()));
     }
     let pcrs = eventlog::replay(&spec, events.iter().copied().map(Ok)).unwrap();
-    for pcr in 0..24 {
+    for pcr in PcrIndex::all() {
         assert_eq!(
             pcrs.get(pcr, HashAlg::Sha256),
             Some(&tpm.pcr_read(pcr, HashAlg::Sha256).unwrap()),
@@ -232,7 +248,7 @@ fn a_measured_boot_log_replays_to_the_tpm_s_pcrs() {
         action::EXIT_BOOT_SERVICES_SUCCEEDED,
     ] {
         log.measure(
-            5,
+            p(5),
             events::EV_EFI_ACTION,
             a.as_bytes(),
             a.as_bytes(),

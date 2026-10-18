@@ -14,7 +14,9 @@ use core::ptr::{addr_of_mut, null_mut};
 
 use cardea_tpm::events::{self as ev, Guid as TGuid};
 use cardea_tpm::tis::{Delay, Mmio};
-use cardea_tpm::{Banks, DigestList, EventLog, MultiHasher, SpecIdParams, StartupType, Tis, Tpm};
+use cardea_tpm::{
+    Banks, DigestList, EventLog, MultiHasher, PcrIndex, SpecIdParams, StartupType, Tis, Tpm,
+};
 use r_efi::efi::{self, Boolean, Guid, Handle, Status};
 
 use crate::efi::{events, handles, tables};
@@ -87,11 +89,17 @@ static TCG: Global<Option<Tcg>> = Global::new(None);
 impl Tcg {
     /// HashLogExtendEvent with digests already known. A full log is VOLUME_FULL (the PCR was
     /// extended), a TPM failure DEVICE_ERROR, as edk2's Tcg2Dxe reports them.
-    fn extend_log(&mut self, pcr: u32, kind: u32, digests: &DigestList, data: &[u8]) -> bool {
+    fn extend_log(&mut self, pcr: PcrIndex, kind: u32, digests: &DigestList, data: &[u8]) -> bool {
         self.try_extend_log(pcr, kind, digests, data) == Status::SUCCESS
     }
 
-    fn try_extend_log(&mut self, pcr: u32, kind: u32, digests: &DigestList, data: &[u8]) -> Status {
+    fn try_extend_log(
+        &mut self,
+        pcr: PcrIndex,
+        kind: u32,
+        digests: &DigestList,
+        data: &[u8],
+    ) -> Status {
         let tpm = &mut self.tpm;
         let r = self
             .log
@@ -104,6 +112,9 @@ impl Tcg {
                     cardea_tpm::MeasureError::Log(cardea_tpm::LogError::Full) => {
                         Status::VOLUME_FULL
                     }
+                    cardea_tpm::MeasureError::Log(cardea_tpm::LogError::MissingDigest) => {
+                        Status::INVALID_PARAMETER
+                    }
                     cardea_tpm::MeasureError::Log(_) => Status::INVALID_PARAMETER,
                     cardea_tpm::MeasureError::Extend(_) => Status::DEVICE_ERROR,
                 }
@@ -111,16 +122,16 @@ impl Tcg {
         }
     }
 
-    fn measure(&mut self, pcr: u32, kind: u32, data: &[u8]) -> bool {
+    fn measure(&mut self, pcr: PcrIndex, kind: u32, data: &[u8]) -> bool {
         let digests = DigestList::hash(self.log.banks(), data);
         self.extend_log(pcr, kind, &digests, data)
     }
 
-    fn action(&mut self, pcr: u32, text: &str) {
+    fn action(&mut self, pcr: PcrIndex, text: &str) {
         self.measure(pcr, ev::EV_EFI_ACTION, text.as_bytes());
     }
 
-    fn variable(&mut self, pcr: u32, kind: u32, vendor: &TGuid, name: &[u16], data: &[u8]) {
+    fn variable(&mut self, pcr: PcrIndex, kind: u32, vendor: &TGuid, name: &[u16], data: &[u8]) {
         let event = ev::uefi_variable_data(vendor, name, data);
         // EV_EFI_VARIABLE_BOOT hashes the variable's contents; the others the whole event.
         let hashed: &[u8] = if kind == ev::EV_EFI_VARIABLE_BOOT {
@@ -217,10 +228,15 @@ pub fn init(base: u64, firmware: &[u8]) {
     };
     // PEI: the firmware's version and its image.
     let version = ev::crtm_version(&[]);
-    t.measure(0, ev::EV_S_CRTM_VERSION, &version);
+    t.measure(PcrIndex::literal(0), ev::EV_S_CRTM_VERSION, &version);
     let blob = ev::platform_firmware_blob(firmware.as_ptr() as u64, firmware.len() as u64);
     let digests = DigestList::hash(t.log.banks(), firmware);
-    t.extend_log(0, ev::EV_EFI_PLATFORM_FIRMWARE_BLOB, &digests, &blob);
+    t.extend_log(
+        PcrIndex::literal(0),
+        ev::EV_EFI_PLATFORM_FIRMWARE_BLOB,
+        &digests,
+        &blob,
+    );
     // DXE: the Secure Boot policy, then the separator for PCR 7.
     for (vendor, name) in [
         (&ev::EFI_GLOBAL_VARIABLE, &ev::var::SECURE_BOOT[..]),
@@ -230,18 +246,28 @@ pub fn init(base: u64, firmware: &[u8]) {
         (&ev::EFI_IMAGE_SECURITY_DATABASE, &ev::var::DBX[..]),
     ] {
         let data = vars::read(&name_of(name), &efi_guid(vendor)).unwrap_or_default();
-        t.variable(7, ev::EV_EFI_VARIABLE_DRIVER_CONFIG, vendor, name, &data);
+        t.variable(
+            PcrIndex::literal(7),
+            ev::EV_EFI_VARIABLE_DRIVER_CONFIG,
+            vendor,
+            name,
+            &data,
+        );
     }
     if let Some(data) = vars::read("dbt", &efi_guid(&ev::EFI_IMAGE_SECURITY_DATABASE)) {
         t.variable(
-            7,
+            PcrIndex::literal(7),
             ev::EV_EFI_VARIABLE_DRIVER_CONFIG,
             &ev::EFI_IMAGE_SECURITY_DATABASE,
             &ev::var::DBT,
             &data,
         );
     }
-    t.measure(7, ev::EV_SEPARATOR, &ev::separator(false));
+    t.measure(
+        PcrIndex::literal(7),
+        ev::EV_SEPARATOR,
+        &ev::separator(false),
+    );
     TCG.set(Some(t));
 
     let mut h: Handle = null_mut();
@@ -270,14 +296,17 @@ pub fn ready_to_boot() {
     with(|t| {
         t.boots += 1;
         if t.boots > 1 {
-            t.action(4, ev::action::RETURNING_FROM_EFI_APPLICATION);
-            t.action(4, ev::action::CALLING_EFI_APPLICATION);
+            t.action(
+                PcrIndex::literal(4),
+                ev::action::RETURNING_FROM_EFI_APPLICATION,
+            );
+            t.action(PcrIndex::literal(4), ev::action::CALLING_EFI_APPLICATION);
             return;
         }
         let global = efi_guid(&ev::EFI_GLOBAL_VARIABLE);
         if let Some(order) = vars::read("BootOrder", &global) {
             t.variable(
-                1,
+                PcrIndex::literal(1),
                 ev::EV_EFI_VARIABLE_BOOT,
                 &ev::EFI_GLOBAL_VARIABLE,
                 &ev::var::BOOT_ORDER,
@@ -292,7 +321,7 @@ pub fn ready_to_boot() {
                 let name = ev::boot_option_name(n);
                 if let Some(data) = vars::read(&name_of(&name), &global) {
                     t.variable(
-                        1,
+                        PcrIndex::literal(1),
                         ev::EV_EFI_VARIABLE_BOOT,
                         &ev::EFI_GLOBAL_VARIABLE,
                         &name,
@@ -301,9 +330,13 @@ pub fn ready_to_boot() {
                 }
             }
         }
-        t.action(4, ev::action::CALLING_EFI_APPLICATION);
+        t.action(PcrIndex::literal(4), ev::action::CALLING_EFI_APPLICATION);
         for pcr in 0..=6 {
-            t.measure(pcr, ev::EV_SEPARATOR, &ev::separator(false));
+            t.measure(
+                PcrIndex::literal(pcr),
+                ev::EV_SEPARATOR,
+                &ev::separator(false),
+            );
         }
     });
 }
@@ -317,7 +350,7 @@ pub fn measure_gpt(header: &[u8], entries: &[u8]) {
         }
         t.gpt_measured = true;
         if let Ok(data) = ev::gpt_event(header, entries) {
-            t.measure(5, ev::EV_EFI_GPT_EVENT, &data);
+            t.measure(PcrIndex::literal(5), ev::EV_EFI_GPT_EVENT, &data);
         }
     });
 }
@@ -332,9 +365,9 @@ pub fn measure_image(file: &[u8], path: &[u8], subsystem: u16) {
         };
         let digests = h.finalize();
         let (pcr, kind) = match subsystem {
-            10 => (4, ev::EV_EFI_BOOT_SERVICES_APPLICATION),
-            11 => (2, ev::EV_EFI_BOOT_SERVICES_DRIVER),
-            12 => (2, ev::EV_EFI_RUNTIME_SERVICES_DRIVER),
+            10 => (PcrIndex::literal(4), ev::EV_EFI_BOOT_SERVICES_APPLICATION),
+            11 => (PcrIndex::literal(2), ev::EV_EFI_BOOT_SERVICES_DRIVER),
+            12 => (PcrIndex::literal(2), ev::EV_EFI_RUNTIME_SERVICES_DRIVER),
             _ => return,
         };
         let data = ev::image_load_event(file.as_ptr() as u64, file.len() as u64, link_base, path);
@@ -344,8 +377,14 @@ pub fn measure_image(file: &[u8], path: &[u8], subsystem: u16) {
 
 extern "efiapi" fn on_exit_boot_services(_e: efi::Event, _c: *mut c_void) {
     with(|t| {
-        t.action(5, ev::action::EXIT_BOOT_SERVICES_INVOCATION);
-        t.action(5, ev::action::EXIT_BOOT_SERVICES_SUCCEEDED);
+        t.action(
+            PcrIndex::literal(5),
+            ev::action::EXIT_BOOT_SERVICES_INVOCATION,
+        );
+        t.action(
+            PcrIndex::literal(5),
+            ev::action::EXIT_BOOT_SERVICES_SUCCEEDED,
+        );
         t.tpm.transport().relinquish_locality();
     });
 }
@@ -467,9 +506,9 @@ unsafe extern "efiapi" fn hash_log_extend_event(
     }
     let pcr = unsafe { core::ptr::read_unaligned(event.add(10) as *const u32) };
     let kind = unsafe { core::ptr::read_unaligned(event.add(14) as *const u32) };
-    if pcr > ev::MAX_PCR_INDEX {
+    let Some(pcr) = PcrIndex::new(pcr) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let event_data = unsafe { core::slice::from_raw_parts(event.add(18), size - 18) };
     let to_hash = unsafe { core::slice::from_raw_parts(data as *const u8, len as usize) };
     let ok = with(|t| {

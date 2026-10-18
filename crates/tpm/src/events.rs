@@ -8,9 +8,6 @@
 
 use alloc::vec::Vec;
 
-/// The highest PCR index a measurement may name (edk2's `MAX_PCR_INDEX`).
-pub const MAX_PCR_INDEX: u32 = 23;
-
 pub const EV_PREBOOT_CERT: u32 = 0x0000_0000;
 pub const EV_POST_CODE: u32 = 0x0000_0001;
 pub const EV_NO_ACTION: u32 = 0x0000_0003;

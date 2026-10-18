@@ -12,6 +12,7 @@
 use crate::hash::{
     Banks, Digest, DigestList, EFI_TCG2_BOOT_HASH_ALG_SM3_256, HashAlg, TPM_ALG_SM3_256,
 };
+use crate::pcr::PcrIndex;
 use crate::rc::ResponseCode;
 use crate::{TpmError, Transport};
 
@@ -250,8 +251,9 @@ impl<T: Transport> Tpm<T> {
         if size as usize != rsp.len() {
             return Err(TpmError::Malformed);
         }
-        if rc != ResponseCode::SUCCESS {
-            return Err(TpmError::Response(ResponseCode(rc)));
+        let rc = ResponseCode::new(rc);
+        if !rc.is_success() {
+            return Err(TpmError::Response(rc));
         }
         Ok(rsp)
     }
@@ -271,7 +273,7 @@ impl<T: Transport> Tpm<T> {
         let mut w = Writer::new(ST_NO_SESSIONS, cc::STARTUP);
         w.u16(kind.code());
         match self.run(w.finish(), &mut [0; BUF]) {
-            Err(TpmError::Response(rc)) if rc.0 == ResponseCode::INITIALIZE => Ok(()),
+            Err(TpmError::Response(rc)) if rc == ResponseCode::INITIALIZE => Ok(()),
             r => r.map(|_| ()),
         }
     }
@@ -347,12 +349,16 @@ impl<T: Transport> Tpm<T> {
 
     /// `TPM2_PCR_Extend` of `pcr` with `digests`, authorized by the empty password (PC Client
     /// PCRs have no authValue). A bank without a digest in the list is left as it is.
-    pub fn pcr_extend(&mut self, pcr: u32, digests: &DigestList) -> Result<(), TpmError<T::Error>> {
-        if pcr > 23 || digests.is_empty() {
+    pub fn pcr_extend(
+        &mut self,
+        pcr: PcrIndex,
+        digests: &DigestList,
+    ) -> Result<(), TpmError<T::Error>> {
+        if digests.is_empty() {
             return Err(TpmError::InvalidArgument);
         }
         let mut w = Writer::new(ST_SESSIONS, cc::PCR_EXTEND);
-        w.u32(pcr);
+        w.u32(pcr.get());
         // authorizationSize, then TPMS_AUTH_COMMAND: TPM_RS_PW, an empty nonce, no session
         // attributes, an empty password.
         w.u32(9);
@@ -365,13 +371,10 @@ impl<T: Transport> Tpm<T> {
     }
 
     /// `TPM2_PCR_Read` of one PCR in one bank.
-    pub fn pcr_read(&mut self, pcr: u32, alg: HashAlg) -> Result<Digest, TpmError<T::Error>> {
-        if pcr > 23 {
-            return Err(TpmError::InvalidArgument);
-        }
+    pub fn pcr_read(&mut self, pcr: PcrIndex, alg: HashAlg) -> Result<Digest, TpmError<T::Error>> {
         let mut w = Writer::new(ST_NO_SESSIONS, cc::PCR_READ);
         let mut select = [0u8; 3];
-        select[pcr as usize / 8] = 1 << (pcr % 8);
+        select[pcr.index() / 8] = 1 << (pcr.index() % 8);
         w.u32(1);
         w.u16(alg.id());
         w.u8(3);
@@ -379,27 +382,25 @@ impl<T: Transport> Tpm<T> {
         let mut buf = [0; BUF];
         let p = self.run_params(w.finish(), &mut buf)?;
         let mut r = Reader::new(p);
-        let parse = |r: &mut Reader<'_>| -> Option<Option<Digest>> {
-            let _counter = r.u32()?;
-            let selections = r.u32()?;
+        let parse = |r: &mut Reader<'_>| -> Result<Digest, TpmError<T::Error>> {
+            let _counter = r.u32().ok_or(TpmError::Malformed)?;
+            let selections = r.u32().ok_or(TpmError::Malformed)?;
             for _ in 0..selections {
-                let _alg = r.u16()?;
-                let n = r.u8()?;
-                r.take(usize::from(n))?;
+                let _alg = r.u16().ok_or(TpmError::Malformed)?;
+                let n = r.u8().ok_or(TpmError::Malformed)?;
+                r.take(usize::from(n)).ok_or(TpmError::Malformed)?;
             }
-            let count = r.u32()?;
+            let count = r.u32().ok_or(TpmError::Malformed)?;
             if count == 0 {
-                return Some(None);
+                // The TPM returned no value: the bank is not allocated.
+                return Err(TpmError::InvalidArgument);
             }
-            let n = r.u16()?;
-            Some(Digest::from_bytes(alg, r.take(usize::from(n))?))
+            let n = r.u16().ok_or(TpmError::Malformed)?;
+            let bytes = r.take(usize::from(n)).ok_or(TpmError::Malformed)?;
+            // A digest of the wrong size for the bank asked for is the TPM's error, not ours.
+            Digest::from_bytes(alg, bytes).ok_or(TpmError::Malformed)
         };
-        match parse(&mut r) {
-            None => Err(TpmError::Malformed),
-            // The TPM returned no value: the bank is not allocated.
-            Some(None) => Err(TpmError::InvalidArgument),
-            Some(Some(d)) => Ok(d),
-        }
+        parse(&mut r)
     }
 
     /// `TPM2_GetRandom`, repeated until `out` is full: a TPM returns at most its largest
@@ -515,12 +516,12 @@ mod tests {
 
     #[test]
     fn startup_takes_initialize_as_already_started() {
-        let rsp = header(ST_NO_SESSIONS, ResponseCode::INITIALIZE, &[]);
+        let rsp = header(ST_NO_SESSIONS, ResponseCode::INITIALIZE.raw(), &[]);
         let mut t = Tpm::new(Canned::new(&[&rsp, &rsp]));
         t.startup(StartupType::Clear).unwrap();
         assert_eq!(
             t.shutdown(StartupType::Clear),
-            Err(TpmError::Response(ResponseCode(ResponseCode::INITIALIZE)))
+            Err(TpmError::Response(ResponseCode::INITIALIZE))
         );
     }
 
@@ -539,7 +540,7 @@ mod tests {
         let rsp = header(ST_SESSIONS, 0, &[0, 0, 0, 0, 0, 0, 1, 0, 0]);
         let mut t = Tpm::new(Canned::new(&[&rsp]));
         let digests = DigestList::hash(Banks::from_bitmap(0x3), b"abc");
-        t.pcr_extend(7, &digests).unwrap();
+        t.pcr_extend(PcrIndex::literal(7), &digests).unwrap();
         let mut want = vec![0x80, 0x02, 0, 0, 0, 0x57, 0, 0, 0x01, 0x82];
         want.extend_from_slice(&[0, 0, 0, 7]); // pcrHandle
         want.extend_from_slice(&[0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 0, 0, 0]); // auth area
@@ -552,15 +553,43 @@ mod tests {
     }
 
     #[test]
-    fn pcr_extend_refuses_what_no_tpm_would_take() {
+    fn pcr_extend_refuses_an_empty_digest_list() {
         let mut t = Tpm::new(Canned::new(&[]));
-        let d = DigestList::hash(Banks::from_bitmap(0x2), b"");
-        assert_eq!(t.pcr_extend(24, &d), Err(TpmError::InvalidArgument));
         assert_eq!(
-            t.pcr_extend(0, &DigestList::new()),
+            t.pcr_extend(PcrIndex::literal(0), &DigestList::new()),
             Err(TpmError::InvalidArgument)
         );
         assert!(t.transport().sent.is_empty());
+    }
+
+    /// `TPM2_PCR_Read` answers: a digest of the bank's size, no digest (the bank is not
+    /// allocated), or a digest of another size, which only a broken TPM sends.
+    #[test]
+    fn pcr_read_tells_a_missing_bank_from_a_malformed_digest() {
+        let mut none = vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 0x0B, 3, 1, 0, 0]; // update counter, selection
+        none.extend_from_slice(&[0, 0, 0, 0]); // no digests
+        let mut wrong = vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 0x0B, 3, 1, 0, 0];
+        wrong.extend_from_slice(&[0, 0, 0, 1, 0, 31]);
+        wrong.extend_from_slice(&[0xAB; 31]);
+        let mut right = vec![0, 0, 0, 1, 0, 0, 0, 1, 0, 0x0B, 3, 1, 0, 0];
+        right.extend_from_slice(&[0, 0, 0, 1, 0, 32]);
+        right.extend_from_slice(&[0xAB; 32]);
+        let (none, wrong, right) = (
+            header(ST_NO_SESSIONS, 0, &none),
+            header(ST_NO_SESSIONS, 0, &wrong),
+            header(ST_NO_SESSIONS, 0, &right),
+        );
+        let mut t = Tpm::new(Canned::new(&[&none, &wrong, &right]));
+        let pcr = PcrIndex::literal(0);
+        assert_eq!(
+            t.pcr_read(pcr, HashAlg::Sha256),
+            Err(TpmError::InvalidArgument)
+        );
+        assert_eq!(t.pcr_read(pcr, HashAlg::Sha256), Err(TpmError::Malformed));
+        assert_eq!(
+            t.pcr_read(pcr, HashAlg::Sha256).unwrap(),
+            Digest::from_bytes(HashAlg::Sha256, &[0xAB; 32]).unwrap()
+        );
     }
 
     #[test]
@@ -632,7 +661,7 @@ mod tests {
 
     #[test]
     fn submit_command_passes_error_responses_through() {
-        let rsp = header(ST_NO_SESSIONS, ResponseCode::COMMAND_CODE, &[]);
+        let rsp = header(ST_NO_SESSIONS, ResponseCode::COMMAND_CODE.raw(), &[]);
         let mut t = Tpm::new(Canned::new(&[&rsp]));
         let mut out = [0u8; 64];
         let n = t
