@@ -1,0 +1,1105 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+use std::eprintln;
+use std::format;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+use crate::load_option::{self, LoadOption};
+use crate::*;
+
+const NV_BS_RT: u32 =
+    EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS;
+const NV_BS: u32 = EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS;
+const BS_RT: u32 = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS;
+const VENDOR: Guid = guid(0x12345678, 0x9abc, 0xdef0, [1, 2, 3, 4, 5, 6, 7, 8]);
+const BOOT: Phase = Phase::BootServices;
+const RT: Phase = Phase::Runtime;
+
+fn u(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn guid_string(g: &Guid) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+        u16::from_le_bytes([g[4], g[5]]),
+        u16::from_le_bytes([g[6], g[7]]),
+        g[8],
+        g[9],
+        g[10],
+        g[11],
+        g[12],
+        g[13],
+        g[14],
+        g[15]
+    )
+}
+
+fn names(store: &VarStore, phase: Phase) -> Vec<String> {
+    store
+        .variables(phase)
+        .map(|v| format!("{}", v.name))
+        .collect()
+}
+
+fn get_data(store: &VarStore, name: &str, g: &Guid) -> Option<Vec<u8>> {
+    store.get(&u(name), g, BOOT).ok().map(|v| v.data.to_vec())
+}
+
+/// edk2's walk and lookup, written independently of the implementation: the first VAR_ADDED
+/// copy, else the last in-transition one (`FindVariableEx`).
+fn edk2_lookup(store: &[u8], name: &str, g: &Guid) -> Option<Vec<u8>> {
+    let auth = store[..16] == AUTHENTICATED_VARIABLE_STORE_SIGNATURE;
+    let (hdr, ns) = if auth { (60, 36) } else { (32, 8) };
+    let size = u32::from_le_bytes(store[16..20].try_into().unwrap()) as usize;
+    let mut want: Vec<u8> = u(name).iter().flat_map(|c| c.to_le_bytes()).collect();
+    want.extend_from_slice(&[0, 0]);
+    let mut off = 28;
+    let mut in_transition = None;
+    while off + hdr <= size && store[off..off + 2] == [0xaa, 0x55] {
+        let state = store[off + 2];
+        let rd = |o: usize| u32::from_le_bytes(store[o..o + 4].try_into().unwrap());
+        let (attrs, mut nsz, mut dsz) = (
+            rd(off + 4),
+            rd(off + ns) as usize,
+            rd(off + ns + 4) as usize,
+        );
+        if state == 0xff
+            || attrs == u32::MAX
+            || nsz == u32::MAX as usize
+            || dsz == u32::MAX as usize
+        {
+            nsz = 0;
+            dsz = 0;
+        }
+        let name_at = off + hdr;
+        let data_at = name_at + nsz;
+        if (state == 0x3f || state == 0x3e)
+            && store[off + ns + 8..off + ns + 24] == g[..]
+            && store[name_at..data_at] == want[..]
+        {
+            let data = store[data_at..data_at + dsz].to_vec();
+            if state == 0x3f {
+                return Some(data);
+            }
+            in_transition = Some(data);
+        }
+        off = (data_at + dsz + 3) & !3;
+    }
+    in_transition
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic stores
+
+#[test]
+fn format_and_open() {
+    let mut buf = vec![0u8; 4096];
+    let store = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    assert_eq!(store.size(), 4096);
+    assert_eq!(store.used_end(), 28);
+    assert_eq!(&buf[..16], &AUTHENTICATED_VARIABLE_STORE_SIGNATURE);
+    assert_eq!(&buf[16..28], &[0, 0x10, 0, 0, 0x5a, 0xfe, 0, 0, 0, 0, 0, 0]);
+    assert!(buf[28..].iter().all(|&b| b == 0xff));
+    let store = VarStore::open(&mut buf).unwrap();
+    assert_eq!(store.header_format(), HeaderFormat::Authenticated);
+    assert_eq!(store.variables(BOOT).count(), 0);
+
+    let mut erased = vec![0xffu8; 4096];
+    assert_eq!(VarStore::open(&mut erased).err(), Some(OpenError::Erased));
+    let (_, formatted) = VarStore::open_or_format(&mut erased).unwrap();
+    assert!(formatted);
+    let (_, formatted) = VarStore::open_or_format(&mut erased).unwrap();
+    assert!(!formatted);
+
+    let mut junk = vec![0x11u8; 4096];
+    assert_eq!(
+        VarStore::open(&mut junk).err(),
+        Some(OpenError::BadSignature)
+    );
+    let mut bad = buf.clone();
+    bad[21] = 0xff;
+    assert_eq!(VarStore::open(&mut bad).err(), Some(OpenError::NotHealthy));
+    let mut bad = buf.clone();
+    bad[16..20].copy_from_slice(&8192u32.to_le_bytes());
+    assert_eq!(VarStore::open(&mut bad).err(), Some(OpenError::BadSize));
+    let mut tiny = vec![0u8; 20];
+    assert_eq!(
+        VarStore::open(&mut tiny).err(),
+        Some(OpenError::BufferTooSmall)
+    );
+}
+
+#[test]
+fn set_get_replace_append_delete() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("Alpha"), &VENDOR, NV_BS_RT, b"one", BOOT).unwrap();
+    let v = s.get(&u("Alpha"), &VENDOR, BOOT).unwrap();
+    assert_eq!(v.data, b"one");
+    assert_eq!(v.attributes, NV_BS_RT);
+    assert_eq!(v.state, VAR_ADDED);
+    assert_eq!(
+        (v.monotonic_count, v.timestamp, v.pub_key_index),
+        (0, [0; 16], 0)
+    );
+    assert_eq!(v.offset, 28);
+    // Record layout: 60-byte header, name with NUL, data, next record 4-aligned.
+    assert_eq!(s.used_end(), (28 + 60 + 12 + 3 + 3) & !3);
+
+    s.set(&u("Alpha"), &VENDOR, NV_BS_RT, b"two!", BOOT)
+        .unwrap();
+    assert_eq!(get_data(&s, "Alpha", &VENDOR).unwrap(), b"two!");
+    assert_eq!(names(&s, BOOT), ["Alpha"]);
+    // The old record is now VAR_ADDED & IN_DELETED_TRANSITION & DELETED.
+    assert_eq!(s.as_bytes()[28 + 2], 0x3c);
+
+    s.set(
+        &u("Alpha"),
+        &VENDOR,
+        NV_BS_RT | EFI_VARIABLE_APPEND_WRITE,
+        b"+3",
+        BOOT,
+    )
+    .unwrap();
+    let v = s.get(&u("Alpha"), &VENDOR, BOOT).unwrap();
+    assert_eq!(v.data, b"two!+3");
+    assert_eq!(v.attributes, NV_BS_RT, "APPEND_WRITE is never stored");
+
+    // Same data again: nothing written.
+    let end = s.used_end();
+    s.set(&u("Alpha"), &VENDOR, NV_BS_RT, b"two!+3", BOOT)
+        .unwrap();
+    assert_eq!(s.used_end(), end);
+    // Append of nothing: nothing written.
+    s.set(
+        &u("Alpha"),
+        &VENDOR,
+        NV_BS_RT | EFI_VARIABLE_APPEND_WRITE,
+        b"",
+        BOOT,
+    )
+    .unwrap();
+    assert_eq!(s.used_end(), end);
+
+    // Append creates.
+    s.set(
+        &u("Beta"),
+        &VENDOR,
+        BS_RT | EFI_VARIABLE_APPEND_WRITE,
+        b"b",
+        BOOT,
+    )
+    .unwrap();
+    assert_eq!(get_data(&s, "Beta", &VENDOR).unwrap(), b"b");
+    assert_eq!(names(&s, BOOT), ["Alpha", "Beta"]);
+
+    // Delete: empty data, or attributes 0.
+    s.set(&u("Alpha"), &VENDOR, NV_BS_RT, b"", BOOT).unwrap();
+    assert_eq!(
+        s.get(&u("Alpha"), &VENDOR, BOOT).err(),
+        Some(Status::NotFound)
+    );
+    s.set(&u("Beta"), &VENDOR, 0, b"ignored", BOOT).unwrap();
+    assert_eq!(names(&s, BOOT), Vec::<String>::new());
+    assert_eq!(
+        s.set(&u("Beta"), &VENDOR, 0, b"", BOOT),
+        Err(Status::NotFound)
+    );
+    assert_eq!(
+        s.set(&u("Gamma"), &VENDOR, NV_BS, b"", BOOT),
+        Err(Status::NotFound)
+    );
+    // A direct delete clears only the DELETED bit, as edk2 does (0x3d in its stores).
+    let deleted_beta = s
+        .as_bytes()
+        .windows(10)
+        .position(|w| w == [b'B', 0, b'e', 0, b't', 0, b'a', 0, 0, 0])
+        .unwrap()
+        - 60;
+    assert_eq!(s.as_bytes()[deleted_beta + 2], 0x3d);
+}
+
+#[test]
+fn names_compare_whole() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("Boot0001"), &EFI_GLOBAL_VARIABLE, NV_BS_RT, b"x", BOOT)
+        .unwrap();
+    assert!(s.get(&u("Boot000"), &EFI_GLOBAL_VARIABLE, BOOT).is_err());
+    assert!(s.get(&u("Boot00010"), &EFI_GLOBAL_VARIABLE, BOOT).is_err());
+    assert!(s.get(&u("Boot0001"), &VENDOR, BOOT).is_err());
+    assert!(s.get(&u(""), &EFI_GLOBAL_VARIABLE, BOOT).is_err());
+}
+
+#[test]
+fn get_into_reports_size() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("V"), &VENDOR, NV_BS, b"12345", BOOT).unwrap();
+    let mut small = [0u8; 4];
+    assert_eq!(
+        s.get_into(&u("V"), &VENDOR, BOOT, &mut small),
+        Err(Status::BufferTooSmall(5))
+    );
+    let mut out = [0u8; 8];
+    assert_eq!(s.get_into(&u("V"), &VENDOR, BOOT, &mut out), Ok((NV_BS, 5)));
+    assert_eq!(&out[..5], b"12345");
+}
+
+#[test]
+fn next_variable_name_semantics() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("A"), &VENDOR, NV_BS_RT, b"1", BOOT).unwrap();
+    s.set(&u("B"), &VENDOR, NV_BS, b"2", BOOT).unwrap();
+    s.set(&u("C"), &EFI_GLOBAL_VARIABLE, BS_RT, b"3", BOOT)
+        .unwrap();
+    s.set(&u("A"), &VENDOR, NV_BS_RT, b"1'", BOOT).unwrap(); // moves A to the end
+
+    let mut seen = Vec::new();
+    let mut name: Vec<u16> = Vec::new();
+    let mut g = [0u8; 16];
+    loop {
+        match s.next_variable_name(&name, &g, BOOT) {
+            Ok(v) => {
+                let mut out = vec![0u16; 16];
+                let n = v.name.copy_with_nul(&mut out).unwrap();
+                assert_eq!(out[n - 1], 0);
+                name = out[..n - 1].to_vec();
+                g = v.guid;
+                seen.push(String::from_utf16(&name).unwrap());
+            }
+            Err(Status::NotFound) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(seen, ["B", "C", "A"]);
+    assert_eq!(
+        s.next_variable_name(&u("Nope"), &VENDOR, BOOT).err(),
+        Some(Status::InvalidParameter)
+    );
+    assert_eq!(
+        s.next_variable_name(&u("A"), &EFI_GLOBAL_VARIABLE, BOOT)
+            .err(),
+        Some(Status::InvalidParameter)
+    );
+    let v = s.next_variable_name(&[], &[0; 16], BOOT).unwrap();
+    let mut tiny = [0u16; 1];
+    assert_eq!(
+        v.name.copy_with_nul(&mut tiny),
+        Err(Status::BufferTooSmall(4))
+    );
+
+    // At runtime B (no RUNTIME_ACCESS) is invisible, and asking for what follows it is an
+    // error.
+    assert_eq!(names(&s, RT), ["C", "A"]);
+    assert_eq!(
+        s.next_variable_name(&u("B"), &VENDOR, RT).err(),
+        Some(Status::InvalidParameter)
+    );
+    assert_eq!(s.get(&u("B"), &VENDOR, RT).err(), Some(Status::NotFound));
+}
+
+#[test]
+fn attribute_rules() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    let n = u("X");
+    let inv = Err(Status::InvalidParameter);
+    assert_eq!(
+        s.set(&n, &VENDOR, EFI_VARIABLE_RUNTIME_ACCESS, b"1", BOOT),
+        inv
+    );
+    assert_eq!(
+        s.set(&n, &VENDOR, EFI_VARIABLE_NON_VOLATILE, b"1", BOOT),
+        inv
+    );
+    assert_eq!(s.set(&n, &VENDOR, NV_BS | 0x100, b"1", BOOT), inv);
+    assert_eq!(s.set(&n, &VENDOR, NV_BS | 0x80, b"1", BOOT), inv);
+    assert_eq!(
+        s.set(
+            &n,
+            &VENDOR,
+            NV_BS_RT | EFI_VARIABLE_HARDWARE_ERROR_RECORD,
+            b"1",
+            BOOT
+        ),
+        inv
+    );
+    assert_eq!(
+        s.set(
+            &n,
+            &VENDOR,
+            NV_BS_RT | EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS,
+            b"1",
+            BOOT
+        ),
+        Err(Status::Unsupported)
+    );
+    assert_eq!(
+        s.set(
+            &n,
+            &VENDOR,
+            NV_BS_RT | EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS,
+            b"1",
+            BOOT
+        ),
+        Err(Status::Unsupported)
+    );
+    assert_eq!(
+        s.set(
+            &n,
+            &VENDOR,
+            EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS,
+            b"1",
+            BOOT
+        ),
+        Err(Status::Unsupported)
+    );
+    assert_eq!(s.set(&[], &VENDOR, NV_BS, b"1", BOOT), inv);
+    assert_eq!(s.set(&[0x41, 0, 0x42], &VENDOR, NV_BS, b"1", BOOT), inv);
+
+    // Attributes must match an existing variable (APPEND_WRITE aside).
+    s.set(&n, &VENDOR, NV_BS, b"1", BOOT).unwrap();
+    assert_eq!(s.set(&n, &VENDOR, NV_BS_RT, b"2", BOOT), inv);
+    assert_eq!(s.set(&n, &VENDOR, BS_RT, b"2", BOOT), inv);
+    s.set(&n, &VENDOR, NV_BS | EFI_VARIABLE_APPEND_WRITE, b"2", BOOT)
+        .unwrap();
+    assert_eq!(get_data(&s, "X", &VENDOR).unwrap(), b"12");
+
+    // Size limit: header + name + data within PcdMaxVariableSize.
+    let max_data = 0x2000 - 60 - 4;
+    let big = vec![7u8; max_data];
+    s.set(&u("Y"), &VENDOR, NV_BS, &big, BOOT).unwrap_err(); // store too small
+    let mut buf2 = vec![0u8; 0x8000];
+    let mut s2 = VarStore::format(&mut buf2, HeaderFormat::Authenticated).unwrap();
+    s2.set(&u("Y"), &VENDOR, NV_BS, &big, BOOT).unwrap();
+    assert_eq!(
+        s2.set(&u("Z"), &VENDOR, NV_BS, &vec![7u8; max_data + 1], BOOT),
+        inv
+    );
+    assert_eq!(
+        s2.set(
+            &u("Y"),
+            &VENDOR,
+            NV_BS | EFI_VARIABLE_APPEND_WRITE,
+            b"!",
+            BOOT
+        ),
+        inv
+    );
+}
+
+#[test]
+fn authenticated_variables_are_protected() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("db"), &VENDOR, NV_BS_RT, b"certs", BOOT).unwrap();
+    // Pretend edk2 wrote it as a time-based authenticated variable.
+    let at = s.get(&u("db"), &VENDOR, BOOT).unwrap().offset;
+    let attrs = NV_BS_RT | EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS;
+    buf[at + 4..at + 8].copy_from_slice(&attrs.to_le_bytes());
+    let mut s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(s.get(&u("db"), &VENDOR, BOOT).unwrap().attributes, attrs);
+    assert_eq!(
+        s.set(&u("db"), &VENDOR, 0, b"", BOOT),
+        Err(Status::SecurityViolation)
+    );
+    assert_eq!(
+        s.set(&u("db"), &VENDOR, NV_BS_RT, b"", BOOT),
+        Err(Status::SecurityViolation)
+    );
+}
+
+#[test]
+fn runtime_rules() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("BootOnly"), &VENDOR, NV_BS, b"1", BOOT).unwrap();
+    s.set(&u("Volatile"), &VENDOR, BS_RT, b"1", BOOT).unwrap();
+    s.set(&u("Shared"), &VENDOR, NV_BS_RT, b"1", BOOT).unwrap();
+
+    assert_eq!(
+        s.set(&u("BootOnly"), &VENDOR, NV_BS, b"2", RT),
+        Err(Status::WriteProtected)
+    );
+    assert_eq!(
+        s.set(&u("Volatile"), &VENDOR, BS_RT, b"2", RT),
+        Err(Status::InvalidParameter)
+    );
+    assert_eq!(
+        s.set(&u("New"), &VENDOR, BS_RT, b"2", RT),
+        Err(Status::InvalidParameter)
+    );
+    assert_eq!(
+        s.set(&u("New"), &VENDOR, NV_BS, b"2", RT),
+        Err(Status::InvalidParameter)
+    );
+    s.set(&u("Shared"), &VENDOR, NV_BS_RT, b"2", RT).unwrap();
+    s.set(&u("New"), &VENDOR, NV_BS_RT, b"2", RT).unwrap();
+    s.set(&u("New"), &VENDOR, NV_BS_RT, b"", RT).unwrap();
+
+    s.set_read_only(true);
+    assert_eq!(
+        s.set(&u("Shared"), &VENDOR, NV_BS_RT, b"3", RT),
+        Err(Status::WriteProtected)
+    );
+    assert_eq!(s.reclaim(), Err(Status::WriteProtected));
+    assert_eq!(get_data(&s, "Shared", &VENDOR).unwrap(), b"2");
+}
+
+#[test]
+fn query_info() {
+    let mut buf = vec![0u8; 0x1000];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    let info = s.query_info(NV_BS_RT, BOOT).unwrap();
+    assert_eq!(info.maximum_variable_storage_size, 0x1000 - 28);
+    assert_eq!(info.remaining_variable_storage_size, 0x1000 - 28);
+    assert_eq!(info.maximum_variable_size, 0x1000 - 28 - 60);
+
+    s.set(&u("A"), &VENDOR, NV_BS_RT, &[1; 100], BOOT).unwrap();
+    s.set(&u("A"), &VENDOR, NV_BS_RT, &[2; 100], BOOT).unwrap();
+    let info = s.query_info(NV_BS_RT, RT).unwrap();
+    // Only the live copy counts: 60 + 4 + 100 = 164, already 4-aligned.
+    assert_eq!(info.remaining_variable_storage_size, 0x1000 - 28 - 164);
+
+    let mut big = vec![0u8; 0x40000];
+    let s = VarStore::format(&mut big, HeaderFormat::Authenticated).unwrap();
+    assert_eq!(
+        s.query_info(NV_BS_RT, BOOT).unwrap().maximum_variable_size,
+        0x2000 - 60
+    );
+    assert_eq!(
+        s.query_info(BS_RT, BOOT).unwrap().maximum_variable_size,
+        0x2000 - 60
+    );
+
+    assert_eq!(s.query_info(0, BOOT), Err(Status::InvalidParameter));
+    assert_eq!(
+        s.query_info(EFI_VARIABLE_NON_VOLATILE, BOOT),
+        Err(Status::InvalidParameter)
+    );
+    assert_eq!(
+        s.query_info(EFI_VARIABLE_RUNTIME_ACCESS, BOOT),
+        Err(Status::InvalidParameter)
+    );
+    assert_eq!(s.query_info(NV_BS, RT), Err(Status::InvalidParameter));
+    assert_eq!(
+        s.query_info(NV_BS_RT | EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS, BOOT),
+        Err(Status::Unsupported)
+    );
+    // edk2 answers for the volatile store when only APPEND_WRITE is given.
+    assert!(s.query_info(EFI_VARIABLE_APPEND_WRITE, BOOT).is_ok());
+    assert_eq!(s.query_info(0x100, BOOT), Err(Status::Unsupported));
+}
+
+#[test]
+fn reclaim_when_full() {
+    let mut buf = vec![0u8; 0x1000];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("Keep"), &VENDOR, NV_BS_RT, b"keep me", BOOT)
+        .unwrap();
+    // Rewriting one variable over and over fills the store with dead copies; every write must
+    // still succeed by reclaiming.
+    for i in 0..200u32 {
+        let data = vec![i as u8; 50 + (i as usize % 7)];
+        s.set(&u("Churn"), &VENDOR, NV_BS_RT, &data, BOOT).unwrap();
+        assert_eq!(get_data(&s, "Churn", &VENDOR).unwrap(), data);
+        assert_eq!(get_data(&s, "Keep", &VENDOR).unwrap(), b"keep me");
+    }
+    let mut names_now = names(&s, BOOT);
+    names_now.sort();
+    assert_eq!(names_now, ["Churn", "Keep"]);
+    let s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(get_data(&s, "Keep", &VENDOR).unwrap(), b"keep me");
+    assert_eq!(
+        get_data(&s, "Churn", &VENDOR).unwrap(),
+        vec![199u8; 50 + 199 % 7]
+    );
+    assert_eq!(
+        edk2_lookup(&buf, "Churn", &VENDOR).unwrap(),
+        vec![199u8; 50 + 199 % 7]
+    );
+}
+
+#[test]
+fn reuse_old_space_when_only_that_fits() {
+    // Room for exactly one copy of a large variable, not two.
+    let mut buf = vec![0u8; 28 + 1100];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("Small"), &VENDOR, NV_BS, b"s", BOOT).unwrap();
+    s.set(&u("Big"), &VENDOR, NV_BS, &[1; 600], BOOT).unwrap();
+    s.set(&u("Big"), &VENDOR, NV_BS, &[2; 700], BOOT).unwrap();
+    assert_eq!(get_data(&s, "Big", &VENDOR).unwrap(), vec![2; 700]);
+    s.set(
+        &u("Big"),
+        &VENDOR,
+        NV_BS | EFI_VARIABLE_APPEND_WRITE,
+        &[3; 100],
+        BOOT,
+    )
+    .unwrap();
+    let mut want = vec![2; 700];
+    want.extend_from_slice(&[3; 100]);
+    assert_eq!(get_data(&s, "Big", &VENDOR).unwrap(), want);
+    s.set(&u("Big"), &VENDOR, NV_BS, &[4; 10], BOOT).unwrap();
+    assert_eq!(get_data(&s, "Big", &VENDOR).unwrap(), vec![4; 10]);
+    assert_eq!(get_data(&s, "Small", &VENDOR).unwrap(), b"s");
+    assert_eq!(
+        s.set(&u("Huge"), &VENDOR, NV_BS, &[5; 1100], BOOT),
+        Err(Status::OutOfResources)
+    );
+    assert_eq!(get_data(&s, "Big", &VENDOR).unwrap(), vec![4; 10]);
+    let s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(names(&s, BOOT), ["Small", "Big"]);
+}
+
+#[test]
+fn out_of_resources_leaves_store_intact() {
+    let mut buf = vec![0u8; 0x400];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    s.set(&u("A"), &VENDOR, NV_BS, &[1; 500], BOOT).unwrap();
+    assert_eq!(
+        s.set(&u("B"), &VENDOR, NV_BS, &[2; 500], BOOT),
+        Err(Status::OutOfResources)
+    );
+    assert_eq!(get_data(&s, "A", &VENDOR).unwrap(), vec![1; 500]);
+}
+
+#[test]
+fn plain_header_store() {
+    let mut buf = vec![0u8; 0x1000];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Plain).unwrap();
+    s.set(&u("P"), &VENDOR, NV_BS_RT, b"plain", BOOT).unwrap();
+    s.set(&u("P"), &VENDOR, NV_BS_RT, b"plain2", BOOT).unwrap();
+    // Two 32-byte headers, "P\0" and 5 or 6 data bytes, each record 4-aligned.
+    assert_eq!(s.used_end(), 28 + 44 + 44);
+    assert_eq!(&buf[..16], &VARIABLE_STORE_SIGNATURE);
+    let s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(s.header_format(), HeaderFormat::Plain);
+    let v = s.get(&u("P"), &VENDOR, BOOT).unwrap();
+    assert_eq!(v.data, b"plain2");
+    assert_eq!(v.monotonic_count, 0);
+    assert_eq!(edk2_lookup(&buf, "P", &VENDOR).unwrap(), b"plain2");
+}
+
+/// Builds a store image holding the given (state, data) records of variable "V", in order.
+fn store_with_states(records: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x1000];
+    let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+    for (i, (_, data)) in records.iter().enumerate() {
+        // Write each as a distinct name first, then rename by patching, to place raw records.
+        s.set(&u(&format!("V{i}")), &VENDOR, NV_BS_RT, data, BOOT)
+            .unwrap();
+    }
+    let mut off = 28;
+    for (state, data) in records {
+        buf[off + 2] = *state;
+        // "Vi" -> "V" + NUL padding is not size-compatible; overwrite the digit with a second
+        // letter shared by all records instead.
+        buf[off + 60 + 2] = b'x';
+        off = (off + 60 + 6 + data.len() + 3) & !3;
+    }
+    buf
+}
+
+/// Records of one variable as (state, data), and the value a reader must see.
+type Case<'a> = (&'a [(u8, &'a [u8])], Option<&'a [u8]>);
+
+#[test]
+fn recovery_rules_for_each_edk2_intermediate_state() {
+    let old: &[u8] = b"old";
+    let new: &[u8] = b"new!";
+    let cases: &[Case] = &[
+        // Old marked in transition, new not written yet.
+        (&[(0x3e, old)], Some(old)),
+        // New header valid, data incomplete.
+        (&[(0x3e, old), (0x7f, new)], Some(old)),
+        // New added, old not yet deleted.
+        (&[(0x3e, old), (0x3f, new)], Some(new)),
+        // Done.
+        (&[(0x3c, old), (0x3f, new)], Some(new)),
+        // A delete interrupted after the in-transition copy was deleted.
+        (&[(0x3c, old), (0x3d, new)], None),
+    ];
+    for (records, want) in cases {
+        let mut buf = store_with_states(records);
+        assert_eq!(
+            edk2_lookup(&buf, "Vx", &VENDOR).as_deref(),
+            *want,
+            "{records:?}"
+        );
+        let mut s = VarStore::open(&mut buf).unwrap();
+        assert_eq!(get_data(&s, "Vx", &VENDOR).as_deref(), *want, "{records:?}");
+        let listed = names(&s, BOOT);
+        assert_eq!(listed.len(), usize::from(want.is_some()), "{records:?}");
+        // Reclaim keeps exactly the live copy, as VAR_ADDED.
+        s.reclaim().unwrap();
+        assert_eq!(get_data(&s, "Vx", &VENDOR).as_deref(), *want, "{records:?}");
+        if want.is_some() {
+            assert_eq!(s.as_bytes()[28 + 2], VAR_ADDED);
+        }
+        assert_eq!(s.records().count(), usize::from(want.is_some()));
+        // And the store keeps working.
+        s.set(&u("Vx"), &VENDOR, NV_BS_RT, b"after", BOOT).unwrap();
+        assert_eq!(get_data(&s, "Vx", &VENDOR).unwrap(), b"after");
+    }
+}
+
+/// Runs `op` with power lost after every possible number of store writes and checks the
+/// store reopens to either the state before or the state after.
+fn crash_sweep(
+    setup: impl Fn(&mut VarStore),
+    op: impl Fn(&mut VarStore) -> Result<(), Status>,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    min_writes: usize,
+) {
+    let mut base = vec![0u8; 0x1000];
+    {
+        let mut s = VarStore::format(&mut base, HeaderFormat::Authenticated).unwrap();
+        setup(&mut s);
+    }
+    for budget in 0.. {
+        let mut buf = base.clone();
+        let completed;
+        {
+            let mut s = VarStore::open(&mut buf).unwrap();
+            s.write_budget = Some(budget);
+            op(&mut s).unwrap();
+            completed = s.write_budget != Some(0);
+        }
+        // Reboot.
+        let mut s = VarStore::open(&mut buf).unwrap();
+        let got = get_data(&s, "Target", &VENDOR);
+        assert!(
+            got.as_deref() == before || got.as_deref() == after,
+            "budget {budget}: {got:?}"
+        );
+        assert_eq!(
+            edk2_lookup(&buf_of(&s), "Target", &VENDOR),
+            got,
+            "budget {budget}"
+        );
+        assert_eq!(get_data(&s, "Other", &VENDOR).unwrap(), b"bystander");
+        let listed = names(&s, BOOT).iter().filter(|n| *n == "Target").count();
+        assert_eq!(listed, usize::from(got.is_some()), "budget {budget}");
+        // The recovered store accepts further updates.
+        s.set(&u("Target"), &VENDOR, NV_BS_RT, b"later", BOOT)
+            .unwrap();
+        assert_eq!(get_data(&s, "Target", &VENDOR).unwrap(), b"later");
+        if completed {
+            assert_eq!(got.as_deref(), after);
+            // Power was lost at several points before the operation could finish.
+            assert!(budget >= min_writes, "only {budget} writes");
+            break;
+        }
+    }
+}
+
+fn buf_of(s: &VarStore) -> Vec<u8> {
+    s.as_bytes().to_vec()
+}
+
+#[test]
+fn crash_during_create() {
+    crash_sweep(
+        |s| {
+            s.set(&u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT)
+                .unwrap()
+        },
+        |s| s.set(&u("Target"), &VENDOR, NV_BS_RT, b"fresh", BOOT),
+        None,
+        Some(b"fresh"),
+        6,
+    );
+}
+
+#[test]
+fn crash_during_replace() {
+    crash_sweep(
+        |s| {
+            s.set(&u("Target"), &VENDOR, NV_BS_RT, b"old value", BOOT)
+                .unwrap();
+            s.set(&u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT)
+                .unwrap();
+        },
+        |s| s.set(&u("Target"), &VENDOR, NV_BS_RT, b"new", BOOT),
+        Some(b"old value"),
+        Some(b"new"),
+        6,
+    );
+}
+
+#[test]
+fn crash_during_replace_of_recovered_copy() {
+    // The old value only exists as an in-transition copy (an earlier interrupted update).
+    crash_sweep(
+        |s| {
+            s.set(&u("Target"), &VENDOR, NV_BS_RT, b"old value", BOOT)
+                .unwrap();
+            s.set(&u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT)
+                .unwrap();
+            let at = s.get(&u("Target"), &VENDOR, BOOT).unwrap().offset;
+            s.clear_state(at, VAR_IN_DELETED_TRANSITION);
+        },
+        |s| s.set(&u("Target"), &VENDOR, NV_BS_RT, b"new", BOOT),
+        Some(b"old value"),
+        Some(b"new"),
+        6,
+    );
+}
+
+#[test]
+fn crash_during_append() {
+    crash_sweep(
+        |s| {
+            s.set(&u("Target"), &VENDOR, NV_BS_RT, b"abc", BOOT)
+                .unwrap();
+            s.set(&u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT)
+                .unwrap();
+        },
+        |s| {
+            s.set(
+                &u("Target"),
+                &VENDOR,
+                NV_BS_RT | EFI_VARIABLE_APPEND_WRITE,
+                b"def",
+                BOOT,
+            )
+        },
+        Some(b"abc"),
+        Some(b"abcdef"),
+        6,
+    );
+}
+
+#[test]
+fn crash_during_delete() {
+    crash_sweep(
+        |s| {
+            s.set(&u("Target"), &VENDOR, NV_BS_RT, b"doomed", BOOT)
+                .unwrap();
+            s.set(&u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT)
+                .unwrap();
+        },
+        |s| s.set(&u("Target"), &VENDOR, NV_BS_RT, b"", BOOT),
+        Some(b"doomed"),
+        None,
+        1,
+    );
+}
+
+#[test]
+fn crash_after_a_crash() {
+    // A partially written record at the end must not confuse the next append.
+    let mut buf = vec![0u8; 0x1000];
+    {
+        let mut s = VarStore::format(&mut buf, HeaderFormat::Authenticated).unwrap();
+        s.set(&u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT)
+            .unwrap();
+        s.write_budget = Some(4);
+        s.set(&u("Target"), &VENDOR, NV_BS_RT, &[9; 300], BOOT)
+            .unwrap();
+    }
+    let mut s = VarStore::open(&mut buf).unwrap();
+    assert!(get_data(&s, "Target", &VENDOR).is_none());
+    s.set(&u("Short"), &VENDOR, NV_BS_RT, b"s", BOOT).unwrap();
+    s.set(&u("Target"), &VENDOR, NV_BS_RT, b"t", BOOT).unwrap();
+    assert_eq!(names(&s, BOOT), ["Other", "Short", "Target"]);
+    assert_eq!(edk2_lookup(&buf, "Target", &VENDOR).unwrap(), b"t");
+}
+
+fn rng(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn hostile_store_never_panics() {
+    let mut base = vec![0u8; 0x800];
+    {
+        let mut s = VarStore::format(&mut base, HeaderFormat::Authenticated).unwrap();
+        s.set(&u("A"), &VENDOR, NV_BS_RT, b"aaaa", BOOT).unwrap();
+        s.set(&u("Bb"), &VENDOR, NV_BS, b"bbbbbbbb", BOOT).unwrap();
+        s.set(&u("A"), &VENDOR, NV_BS_RT, b"a2", BOOT).unwrap();
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..5000 {
+        let mut buf = base.clone();
+        for _ in 0..1 + rng(&mut state) % 6 {
+            let pos = 16 + rng(&mut state) as usize % 300;
+            buf[pos] = match rng(&mut state) % 4 {
+                0 => 0xff,
+                1 => 0,
+                _ => rng(&mut state) as u8,
+            };
+        }
+        let Ok(mut s) = VarStore::open(&mut buf) else {
+            continue;
+        };
+        let _ = names(&s, BOOT);
+        let _ = s.next_variable_name(&u("A"), &VENDOR, RT);
+        let _ = s.query_info(NV_BS_RT, BOOT);
+        let _ = s.set(&u("A"), &VENDOR, NV_BS_RT, b"zz", BOOT);
+        let _ = s.set(
+            &u("C"),
+            &VENDOR,
+            NV_BS_RT | EFI_VARIABLE_APPEND_WRITE,
+            &[1; 40],
+            BOOT,
+        );
+        let _ = s.set(&u("Bb"), &VENDOR, 0, b"", BOOT);
+        let _ = s.reclaim();
+        let _ = names(&s, RT);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Load options
+
+#[test]
+fn load_option_round_trip() {
+    let path = [
+        0x04, 0x04, 0x0c, 0x00, b'\\', 0, b'x', 0, 0, 0, 0, 0, // file path node (len 12)
+        0x7f, 0xff, 0x04, 0x00, // end
+    ];
+    let opt =
+        load_option::build(load_option::LOAD_OPTION_ACTIVE, &u("Fedora"), &path, b"opt").unwrap();
+    let mut out = vec![0u8; 8];
+    assert_eq!(
+        load_option::encode(1, &u("Fedora"), &path, b"opt", &mut out),
+        Err(opt.len())
+    );
+    let lo = LoadOption::parse(&opt).unwrap();
+    assert!(lo.is_active());
+    assert!(!lo.is_hidden());
+    assert_eq!(lo.category(), load_option::LOAD_OPTION_CATEGORY_BOOT);
+    assert_eq!(format!("{}", lo.description), "Fedora");
+    assert_eq!(lo.file_path_list, &path);
+    assert_eq!(lo.optional_data, b"opt");
+    let nodes: Vec<_> = lo.device_path().map(Result::unwrap).collect();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!((nodes[0].node_type, nodes[0].sub_type), (4, 4));
+
+    assert_eq!(
+        LoadOption::parse(&opt[..5]),
+        Err(load_option::LoadOptionError::Truncated)
+    );
+    assert_eq!(
+        LoadOption::parse(&opt[..10]),
+        Err(load_option::LoadOptionError::UnterminatedDescription)
+    );
+    assert_eq!(
+        LoadOption::parse(&opt[..20 + 8]),
+        Err(load_option::LoadOptionError::FilePathTooLong)
+    );
+    assert!(load_option::build(0, &[0x41, 0], &path, b"").is_none());
+    for len in 0..opt.len() {
+        let _ = LoadOption::parse(&opt[..len]).map(|o| o.device_path().count());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Fedora 44 store fixture, found through $CARDEA_FIXTURES/f44-efi.vars.
+
+fn fixture() -> Option<Vec<u8>> {
+    let Some(dir) = std::env::var_os("CARDEA_FIXTURES") else {
+        eprintln!("CARDEA_FIXTURES not set; skipping the store fixture");
+        return None;
+    };
+    let path: PathBuf = [dir.into(), PathBuf::from("f44-efi.vars")].iter().collect();
+    match std::fs::read(&path) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("{}: {e}; skipping", path.display());
+            None
+        }
+    }
+}
+
+fn boot_order(s: &VarStore) -> Vec<u16> {
+    s.get(&u("BootOrder"), &EFI_GLOBAL_VARIABLE, BOOT)
+        .unwrap()
+        .data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect()
+}
+
+#[test]
+fn fixture_lists_variables() {
+    let Some(mut buf) = fixture() else { return };
+    let s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(s.header_format(), HeaderFormat::Authenticated);
+    assert_eq!(s.size(), 0x40000);
+    eprintln!("{:<32} {:<36} {:>5} {:>5}", "name", "guid", "attr", "size");
+    let mut count = 0;
+    for v in s.variables(BOOT) {
+        eprintln!(
+            "{:<32} {} {:#05x} {:>5}",
+            format!("{}", v.name),
+            guid_string(&v.guid),
+            v.attributes,
+            v.data.len()
+        );
+        // Each live variable is what an independent edk2-rule lookup finds.
+        assert_eq!(
+            edk2_lookup(&buf_of(&s), &format!("{}", v.name), &v.guid).as_deref(),
+            Some(v.data)
+        );
+        count += 1;
+    }
+    eprintln!("{count} live variables; {} records", s.records().count());
+    assert!(count > 10);
+
+    let order = boot_order(&s);
+    eprintln!("BootOrder: {order:04x?}");
+    assert!(!order.is_empty());
+    for n in &order {
+        let name = format!("Boot{n:04X}");
+        let v = s.get(&u(&name), &EFI_GLOBAL_VARIABLE, BOOT).unwrap();
+        let lo = LoadOption::parse(v.data).unwrap();
+        let nodes: Vec<_> = lo.device_path().collect();
+        eprintln!(
+            "{name}: attrs {:#x} \"{}\" {} path bytes, {} nodes (first type {:#x}/{:#x}), {} optional bytes",
+            lo.attributes,
+            lo.description,
+            lo.file_path_list.len(),
+            nodes.len(),
+            nodes[0].unwrap().node_type,
+            nodes[0].unwrap().sub_type,
+            lo.optional_data.len()
+        );
+        assert!(nodes.iter().all(Result::is_ok));
+        assert_eq!(v.attributes, NV_BS_RT);
+    }
+    let fedora = order.iter().any(|n| {
+        let v = s
+            .get(&u(&format!("Boot{n:04X}")), &EFI_GLOBAL_VARIABLE, BOOT)
+            .unwrap();
+        format!("{}", LoadOption::parse(v.data).unwrap().description) == "Fedora"
+    });
+    assert!(fedora, "the Fedora boot entry is in BootOrder");
+
+    // Every record dead or alive is accounted for by edk2's states.
+    for r in s.records() {
+        assert!(
+            [0x3f, 0x3e, 0x3d, 0x3c].contains(&r.state),
+            "state {:#x} at {:#x}",
+            r.state,
+            r.offset
+        );
+    }
+}
+
+#[test]
+fn fixture_survives_updates() {
+    let Some(mut buf) = fixture() else { return };
+    let original = buf.clone();
+    let before: Vec<(String, Guid, Vec<u8>)> = {
+        let s = VarStore::open(&mut buf).unwrap();
+        s.variables(BOOT)
+            .map(|v| (format!("{}", v.name), v.guid, v.data.to_vec()))
+            .collect()
+    };
+    let mut s = VarStore::open(&mut buf).unwrap();
+
+    // Replace BootOrder, append to it, add and delete a Boot entry.
+    let order = boot_order(&s);
+    let mut reversed: Vec<u8> = order.iter().rev().flat_map(|n| n.to_le_bytes()).collect();
+    s.set(
+        &u("BootOrder"),
+        &EFI_GLOBAL_VARIABLE,
+        NV_BS_RT,
+        &reversed,
+        BOOT,
+    )
+    .unwrap();
+    s.set(
+        &u("BootOrder"),
+        &EFI_GLOBAL_VARIABLE,
+        NV_BS_RT | EFI_VARIABLE_APPEND_WRITE,
+        &0x0042u16.to_le_bytes(),
+        BOOT,
+    )
+    .unwrap();
+    reversed.extend_from_slice(&0x0042u16.to_le_bytes());
+    let path = [0x7f, 0xff, 0x04, 0x00];
+    let opt = load_option::build(1, &u("Cardea test"), &path, &[]).unwrap();
+    s.set(&u("Boot0042"), &EFI_GLOBAL_VARIABLE, NV_BS_RT, &opt, BOOT)
+        .unwrap();
+    s.set(&u("Timeout"), &EFI_GLOBAL_VARIABLE, NV_BS_RT, b"", BOOT)
+        .unwrap();
+
+    // Fill the store with churn to force several reclaims.
+    let mut reclaims = 0;
+    let mut last_end = s.used_end();
+    for i in 0..2000u32 {
+        let data = vec![(i % 251) as u8; 1000 + (i as usize * 37) % 3000];
+        s.set(
+            &u(&format!("Churn{}", i % 5)),
+            &VENDOR,
+            NV_BS_RT,
+            &data,
+            BOOT,
+        )
+        .unwrap();
+        let end = s.used_end();
+        if end < last_end {
+            reclaims += 1;
+        }
+        last_end = end;
+    }
+    eprintln!("{reclaims} reclaims");
+    assert!(reclaims >= 3);
+    for i in 0..5 {
+        s.set(&u(&format!("Churn{i}")), &VENDOR, NV_BS_RT, b"", BOOT)
+            .unwrap();
+    }
+
+    // Reopen: everything that was there is still there, except what we changed.
+    let mut s = VarStore::open(&mut buf).unwrap();
+    for (name, g, data) in &before {
+        let got = s.get(&u(name), g, BOOT).map(|v| v.data.to_vec());
+        match name.as_str() {
+            "BootOrder" => assert_eq!(got.unwrap(), reversed),
+            "Timeout" => assert_eq!(got, Err(Status::NotFound)),
+            _ => assert_eq!(&got.unwrap(), data, "{name}"),
+        }
+        if name != "Timeout" {
+            assert!(edk2_lookup(&buf_of(&s), name, g).is_some(), "{name}");
+        }
+    }
+    let lo_data = s
+        .get(&u("Boot0042"), &EFI_GLOBAL_VARIABLE, BOOT)
+        .unwrap()
+        .data
+        .to_vec();
+    assert_eq!(
+        format!("{}", LoadOption::parse(&lo_data).unwrap().description),
+        "Cardea test"
+    );
+    assert_eq!(s.variables(BOOT).count(), before.len());
+
+    // An explicit reclaim compacts to just the live records.
+    s.reclaim().unwrap();
+    assert_eq!(s.records().count(), before.len());
+    let info = s.query_info(NV_BS_RT, BOOT).unwrap();
+    assert_eq!(
+        info.remaining_variable_storage_size as usize,
+        0x40000 - 28 - (s.used_end() - 28)
+    );
+    eprintln!("after reclaim: {:#x} bytes used, {info:?}", s.used_end());
+    assert!(buf[..] != original[..]);
+}
