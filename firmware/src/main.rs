@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod acpi;
 mod arch;
 mod bds;
 mod block;
@@ -201,6 +202,7 @@ extern "C" fn boot_services_phase() -> ! {
     efi::image::init();
     console::init();
     devices::connect(&m);
+    acpi::install(&m, None);
     if smbios_size().is_some() {
         efi::tables::install_config_table(uefi::SMBIOS3_TABLE_GUID, SMBIOS_ADDR as *mut _);
     }

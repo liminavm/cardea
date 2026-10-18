@@ -309,6 +309,6 @@ pub fn wait(events: &[Event]) -> Result<usize, Status> {
                 s => return Err(s),
             }
         }
-        core::hint::spin_loop();
+        arch::idle(1000);
     }
 }

@@ -73,6 +73,22 @@ pub fn wfe() {
     unsafe { asm!("wfe", options(nomem, nostack)) };
 }
 
+/// Sleep for up to `us` microseconds, or until an event. The VMM parks a vCPU in WFI until its
+/// virtual timer's deadline (libkrun's WFx trap honours CNTV only while it is enabled and
+/// unmasked); interrupts stay masked in PSTATE, so the timer wakes the CPU without being taken,
+/// and is disabled again before returning.
+pub fn idle(us: u64) {
+    let f = counter_frequency().max(1);
+    let now = read_sysreg!("cntvct_el0");
+    let deadline = now + (us as u128 * f as u128 / 1_000_000) as u64;
+    write_sysreg!("cntv_cval_el0", deadline);
+    write_sysreg!("cntv_ctl_el0", 1);
+    isb();
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+    write_sysreg!("cntv_ctl_el0", 0);
+    isb();
+}
+
 /// Make freshly written code visible to instruction fetch (after loading an image).
 pub fn sync_icache(start: u64, len: u64) {
     let ctr = read_sysreg!("ctr_el0");

@@ -491,9 +491,18 @@ unsafe extern "efiapi" fn get_next_monotonic_count(count: *mut u64) -> Status {
 
 unsafe extern "efiapi" fn stall(us: usize) -> Status {
     let end = crate::arch::micros() + us as u64;
-    while crate::arch::micros() < end {
+    loop {
         events::poll();
-        core::hint::spin_loop();
+        let now = crate::arch::micros();
+        if now >= end {
+            break;
+        }
+        // Sleep through long stalls; spin the last stretch for precision.
+        if end - now > 2000 {
+            crate::arch::idle((end - now - 1000).min(10_000));
+        } else {
+            core::hint::spin_loop();
+        }
     }
     Status::SUCCESS
 }
