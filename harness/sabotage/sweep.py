@@ -65,8 +65,8 @@ SABOTAGES = [
     (
         'a damaged variable store header is reformatted',
         'crates/varstore/src/lib.rs',
-        '            Err(OpenError::Erased | OpenError::Blank) => {',
-        '            Err(_) => {',
+        '            Err(OpenError::Erased | OpenError::Blank) => Ok((',
+        '            Err(_) => Ok((',
         'cardea-varstore:open_or_format_reformats_only_a_blank_or_erased_store',
     ),
     (
@@ -75,6 +75,34 @@ SABOTAGES = [
         '    fn blit(&mut self, rect: Rect, src: &[Pixel], src_stride: usize) {\n        let Some(clip) = rect.intersect(&self.bounds()) else {\n            return;\n        };',
         '    fn blit(&mut self, rect: Rect, src: &[Pixel], src_stride: usize) {\n        let clip = rect.intersect(&self.bounds()).unwrap_or_default();',
         'cardea-gfx:rectangles_entirely_off_the_surface_are_ignored',
+    ),
+    (
+        'a variable written through a signature check is rewritten without one',
+        'crates/varstore/src/lib.rs',
+        '        if stored.time_authenticated {\n            return Err(Status::WriteProtected);\n        }',
+        '',
+        'cardea-varstore:authenticated_variables_are_protected',
+    ),
+    (
+        'a variable is rewritten with different attributes',
+        'crates/varstore/src/lib.rs',
+        '        if request.attributes.is_some_and(|a| a != stored) {',
+        '        if request.attributes.is_some_and(|a| a.non_volatile != stored.non_volatile) {',
+        'cardea-varstore:attribute_rules',
+    ),
+    (
+        'a volatile store accepts writes at runtime',
+        'crates/varstore/src/lib.rs',
+        '(phase == Phase::Runtime && self.volatility == Volatility::Volatile)',
+        'false',
+        'cardea-varstore:a_volatile_store_is_read_only_at_runtime',
+    ),
+    (
+        'a record with an impossible attribute word is a variable',
+        'crates/varstore/src/lib.rs',
+        '        self.attributes.is_some() && matches!(self.state, VAR_ADDED | VAR_ADDED_IN_TRANSITION)',
+        '        matches!(self.state, VAR_ADDED | VAR_ADDED_IN_TRANSITION)',
+        'cardea-varstore:records_with_impossible_attributes_are_not_variables',
     ),
 ]
 
