@@ -823,11 +823,13 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
 
     fn delete_node(&mut self, file: &File) -> Result<()> {
         let i = file.node;
-        if i == ROOT || !file.writable {
-            return Err(Error::AccessDenied);
-        }
-        if self.read_only {
+        // As edk2 (FatPkg `Delete.c`): a read-only handle is refused as write-protected
+        // before the root is refused as access denied.
+        if !file.writable || self.read_only {
             return Err(Error::WriteProtected);
+        }
+        if i == ROOT {
+            return Err(Error::AccessDenied);
         }
         let (parent, entry, first_slot, first_cluster, is_dir) = {
             let n = self.live(i)?;

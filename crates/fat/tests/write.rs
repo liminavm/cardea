@@ -619,3 +619,24 @@ fn write_at_a_position_near_u64_max_is_too_large() {
     assert_eq!(fs.volume_info().unwrap().free_space, free);
     fs.close(f).unwrap();
 }
+
+/// `Delete` refuses in edk2's order (FatPkg `Delete.c`): a read-only handle is
+/// `EFI_WRITE_PROTECTED` first, then the root is `EFI_ACCESS_DENIED`.
+#[test]
+fn delete_refuses_in_edk2_order() {
+    let img = mkfs(FatType::Fat16, 32768, 1);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let w = open(&mut fs, &root, "f", OpenMode::Create).unwrap();
+    fs.close(w).unwrap();
+    let r = open(&mut fs, &root, "f", OpenMode::Read).unwrap();
+    assert_eq!(fs.delete(r).unwrap_err(), Error::WriteProtected);
+    // A writable handle on the root: the root itself is refused.
+    assert_eq!(fs.delete(root).unwrap_err(), Error::AccessDenied);
+    // On a read-only volume every handle is read-only, so the root is WriteProtected too.
+    let mut dev = MemDevice::new(mkfs(FatType::Fat16, 32768, 1), 512);
+    dev.read_only = true;
+    let mut ro = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let root = ro.root();
+    assert_eq!(ro.delete(root).unwrap_err(), Error::WriteProtected);
+}
