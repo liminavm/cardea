@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/acpi",
+    "crates/bounds",
     "crates/fat",
     "crates/gfx",
     "crates/memmap",
@@ -9,11 +11,14 @@ members = [
     "crates/time",
     "crates/tpm",
     "crates/varstore",
+    "crates/virtqueue",
     "firmware",
 ]
 # The firmware only builds for aarch64-unknown-none (`scripts/build.sh`); everything else is a
 # no_std library whose tests run on the host.
 default-members = [
+    "crates/acpi",
+    "crates/bounds",
     "crates/fat",
     "crates/gfx",
     "crates/memmap",
@@ -22,6 +27,7 @@ default-members = [
     "crates/time",
     "crates/tpm",
     "crates/varstore",
+    "crates/virtqueue",
 ]
 
 [workspace.package]
@@ -33,6 +39,8 @@ repository = "https://github.com/liminavm/cardea"
 publish = false
 
 [workspace.dependencies]
+cardea-acpi = { path = "crates/acpi" }
+cardea-bounds = { path = "crates/bounds" }
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }
 cardea-memmap = { path = "crates/memmap" }
@@ -41,6 +49,7 @@ cardea-pe = { path = "crates/pe" }
 cardea-time = { path = "crates/time" }
 cardea-tpm = { path = "crates/tpm" }
 cardea-varstore = { path = "crates/varstore" }
+cardea-virtqueue = { path = "crates/virtqueue" }
 fdt = "0.1.5"
 r-efi = "7.1.0"
 sha1 = { version = "0.11.0", default-features = false }

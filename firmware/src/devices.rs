@@ -20,8 +20,12 @@ pub fn connect(m: &machine::Machine) {
             virtio::ID_BLOCK => match virtio::blk::VirtioBlk::new(t) {
                 Some(b) => {
                     crate::debug!("cardea: virtio-blk at {:#x}: {} sectors", r.base, b.sectors);
-                    let d = block::add_virtio(b);
-                    crate::partitions::connect(d);
+                    match block::add_virtio(b) {
+                        Some(d) => crate::partitions::connect(d),
+                        None => {
+                            println!("cardea: virtio-blk at {:#x} has no usable capacity", r.base)
+                        }
+                    }
                 }
                 None => println!("cardea: virtio-blk at {:#x} did not initialise", r.base),
             },

@@ -8,6 +8,10 @@
 use fdt::Fdt;
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
+/// The largest device tree read: QEMU's and libkrun's are well under 1 MiB, and the header's
+/// `totalsize` is the VMM's word, read before the MMU is up, so it is bounded before it names
+/// a slice.
+const MAX_FDT_SIZE: usize = 4 << 20;
 pub const MAX_VIRTIO: usize = 32;
 
 #[derive(Clone, Copy, Default)]
@@ -54,8 +58,12 @@ impl Machine {
         if !looks_like_fdt(addr) {
             return None;
         }
+        // SAFETY: `looks_like_fdt` read the magic at `addr`; the size word follows it.
         let size = unsafe { be32(addr + 4) } as usize;
-        // SAFETY: the VMM wrote `size` bytes of device tree at `addr`.
+        if size > MAX_FDT_SIZE {
+            return None;
+        }
+        // SAFETY: the VMM wrote `size` bytes of device tree at `addr`, bounded above.
         let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
         let fdt = Fdt::new(bytes).ok()?;
         let mut m = Machine {
@@ -67,9 +75,11 @@ impl Machine {
         };
         for node in fdt.all_nodes() {
             if node.name.starts_with("memory") && m.ram_end == 0 {
-                if let Some(r) = first_reg(node) {
+                if let Some(r) = first_reg(node)
+                    && let Some(end) = r.base.checked_add(r.size)
+                {
                     m.ram_start = r.base;
-                    m.ram_end = r.base + r.size;
+                    m.ram_end = end;
                 }
                 continue;
             }

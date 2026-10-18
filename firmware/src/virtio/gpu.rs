@@ -18,6 +18,8 @@ use core::ptr::null_mut;
 use r_efi::efi::{self, Handle, Status};
 use r_efi::protocols::{device_path as dp, graphics_output as gop};
 
+use cardea_bounds::blt::{self, Op};
+
 use super::{Buf, Queue, Transport};
 use crate::efi::devpath::DevicePath;
 use crate::efi::handles;
@@ -40,6 +42,9 @@ const RESOURCE_ID: u32 = 1;
 
 /// The resolution used when the host does not say what it wants.
 const DEFAULT_MODE: (u32, u32) = (1280, 800);
+/// The largest display edge accepted from the host; the shadow framebuffer is allocated from
+/// it, and its byte count must fit the backing's 32-bit length.
+const MAX_EDGE: u32 = 16384;
 const STANDARD_MODES: [(u32, u32); 3] = [(1024, 768), (1280, 800), (1920, 1080)];
 
 #[repr(C)]
@@ -137,7 +142,6 @@ struct Flush {
 }
 
 pub struct Gpu {
-    transport: Transport,
     queue: Queue,
     modes: Vec<(u32, u32)>,
     pub width: u32,
@@ -156,13 +160,12 @@ struct Gop {
 }
 
 static GPU: Global<Option<Gpu>> = Global::new(None);
-static mut GOP: *mut Gop = null_mut();
 
 impl Gpu {
     fn command<T>(&mut self, cmd: &T) -> bool {
         let mut resp = Header::default();
         self.queue
-            .request(&[Buf::out(cmd), Buf::inp(&mut resp)])
+            .request(&[Buf::device_reads(cmd), Buf::device_writes(&mut resp)])
             .is_ok()
             && resp.kind == RESP_OK_NODATA
     }
@@ -174,14 +177,15 @@ impl Gpu {
             modes: [DisplayOne::default(); 16],
         };
         self.queue
-            .request(&[Buf::out(&cmd), Buf::inp(&mut info)])
+            .request(&[Buf::device_reads(&cmd), Buf::device_writes(&mut info)])
             .ok()?;
         if info.hdr.kind != RESP_OK_DISPLAY_INFO {
             return None;
         }
         let m = info.modes[0];
-        (m.enabled != 0 && m.rect.width >= 640 && m.rect.height >= 480)
-            .then_some((m.rect.width, m.rect.height))
+        let (w, h) = (m.rect.width, m.rect.height);
+        (m.enabled != 0 && (640..=MAX_EDGE).contains(&w) && (480..=MAX_EDGE).contains(&h))
+            .then_some((w, h))
     }
 
     fn release(&mut self) {
@@ -211,13 +215,20 @@ impl Gpu {
 
     fn set_mode(&mut self, width: u32, height: u32) -> bool {
         self.release();
+        if width > MAX_EDGE || height > MAX_EDGE {
+            return false;
+        }
         let bytes = width as u64 * height as u64 * 4;
+        let Ok(length) = u32::try_from(bytes) else {
+            return false;
+        };
         let pages = mem::pages_for(bytes);
         let Ok(fb) =
             mem::allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, pages, 0)
         else {
             return false;
         };
+        // SAFETY: `pages` fresh pages at `fb`, ours until `free_pages`.
         unsafe { core::ptr::write_bytes(fb as *mut u8, 0, bytes as usize) };
         let ok = self.command(&Create2d {
             hdr: Header::cmd(CMD_RESOURCE_CREATE_2D),
@@ -230,7 +241,7 @@ impl Gpu {
             resource_id: RESOURCE_ID,
             nr_entries: 1,
             addr: fb,
-            length: bytes as u32,
+            length,
             padding: 0,
         }) && self.command(&SetScanout {
             hdr: Header::cmd(CMD_SET_SCANOUT),
@@ -347,19 +358,34 @@ unsafe extern "efiapi" fn query_mode(
 }
 
 unsafe extern "efiapi" fn set_mode(this: *mut gop::Protocol, mode: u32) -> Status {
-    let ok = GPU.with(|g| {
-        let g = g.as_mut()?;
-        let (w, h) = *g.modes.get(mode as usize)?;
-        g.set_mode(w, h).then_some(())?;
+    if this.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    let r = GPU.with(|g| {
+        let g = g.as_mut().ok_or(Status::UNSUPPORTED)?;
+        let (w, h) = *g.modes.get(mode as usize).ok_or(Status::UNSUPPORTED)?;
+        if !g.set_mode(w, h) {
+            return Err(Status::DEVICE_ERROR);
+        }
+        // SAFETY: non-null; the caller's word that it is the protocol this driver installed,
+        // which is the first field of a `Gop`.
         let gop = unsafe { &mut *(this as *mut Gop) };
         update_mode_info(gop, mode, g);
-        Some(())
+        Ok(())
     });
-    if ok.is_none() {
-        return Status::UNSUPPORTED;
+    if let Err(e) = r {
+        return e;
     }
     crate::gfxcon::resized();
     Status::SUCCESS
+}
+
+/// Framebuffer pixels in the display's own order, while it is live.
+fn pixels(g: &mut Gpu) -> &mut [u32] {
+    let len = g.width as usize * g.height as usize;
+    // SAFETY: `fb` is `len` pixels of pages the Gpu owns while `live`; `set_mode` bounded the
+    // mode so the product fits.
+    unsafe { core::slice::from_raw_parts_mut(g.fb, len) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,72 +401,70 @@ unsafe extern "efiapi" fn blt(
     h: usize,
     delta: usize,
 ) -> Status {
-    if w == 0 || h == 0 {
+    let op = match op {
+        gop::BLT_VIDEO_FILL => Op::VideoFill,
+        gop::BLT_VIDEO_TO_BLT_BUFFER => Op::VideoToBuffer,
+        gop::BLT_BUFFER_TO_VIDEO => Op::BufferToVideo,
+        gop::BLT_VIDEO_TO_VIDEO => Op::VideoToVideo,
+        _ => return Status::INVALID_PARAMETER,
+    };
+    if op != Op::VideoToVideo && buf.is_null() {
         return Status::INVALID_PARAMETER;
     }
+    let buf = buf as *mut u8;
     let r = GPU.with(|g| {
         let g = g.as_mut().filter(|g| g.live)?;
-        let (fw, fh) = (g.width as usize, g.height as usize);
-        let fb = g.fb;
-        let stride = if delta == 0 { w } else { delta / 4 };
-        let px = |x: usize, y: usize| unsafe { fb.add(y * fw + x) };
+        let fw = g.width as usize;
+        // Every index below comes from the plan: inside the display, and no offset wraps.
+        let p = blt::plan(op, sx, sy, dx, dy, w, h, delta, fw, g.height as usize).ok()?;
+        let v = p.video;
+        let fb = pixels(g);
         match op {
-            gop::BLT_VIDEO_FILL => {
-                if buf.is_null() || dx + w > fw || dy + h > fh {
-                    return None;
-                }
+            Op::VideoFill => {
+                // SAFETY: non-null; the caller's word that it points at a pixel.
                 let c = unsafe { (buf as *const u32).read_unaligned() };
-                for y in dy..dy + h {
-                    for x in dx..dx + w {
-                        unsafe { *px(x, y) = c };
-                    }
+                for y in 0..h {
+                    let row = blt::video_index(fw, v.x, v.y + y);
+                    fb[row..row + w].fill(c);
                 }
-                g.flush(dx as u32, dy as u32, w as u32, h as u32);
             }
-            gop::BLT_VIDEO_TO_BLT_BUFFER => {
-                if buf.is_null() || sx + w > fw || sy + h > fh {
-                    return None;
-                }
+            Op::VideoToBuffer => {
                 for y in 0..h {
                     for x in 0..w {
-                        unsafe {
-                            (buf as *mut u32)
-                                .add((dy + y) * stride + dx + x)
-                                .write_unaligned(*px(sx + x, sy + y))
-                        };
+                        let c = fb[blt::video_index(fw, v.x + x, v.y + y)];
+                        // SAFETY: the caller's word that its buffer spans the window.
+                        unsafe { (buf.add(p.buffer_offset(y, x)) as *mut u32).write_unaligned(c) };
                     }
                 }
             }
-            gop::BLT_BUFFER_TO_VIDEO => {
-                if buf.is_null() || dx + w > fw || dy + h > fh {
-                    return None;
-                }
+            Op::BufferToVideo => {
                 for y in 0..h {
                     for x in 0..w {
-                        unsafe {
-                            *px(dx + x, dy + y) = (buf as *const u32)
-                                .add((sy + y) * stride + sx + x)
-                                .read_unaligned()
+                        // SAFETY: the caller's word that its buffer spans the window.
+                        let c = unsafe {
+                            (buf.add(p.buffer_offset(y, x)) as *const u32).read_unaligned()
                         };
+                        fb[blt::video_index(fw, v.x + x, v.y + y)] = c;
                     }
                 }
-                g.flush(dx as u32, dy as u32, w as u32, h as u32);
             }
-            gop::BLT_VIDEO_TO_VIDEO => {
-                if sx + w > fw || sy + h > fh || dx + w > fw || dy + h > fh {
-                    return None;
-                }
-                let rows: Vec<usize> = if dy > sy {
+            Op::VideoToVideo => {
+                let s = p.source;
+                // Bottom-up when the copy moves down, so no source row is overwritten first.
+                let rows: Vec<usize> = if v.y > s.y {
                     (0..h).rev().collect()
                 } else {
                     (0..h).collect()
                 };
                 for y in rows {
-                    unsafe { core::ptr::copy(px(sx, sy + y), px(dx, dy + y), w) };
+                    let from = blt::video_index(fw, s.x, s.y + y);
+                    let to = blt::video_index(fw, v.x, v.y + y);
+                    fb.copy_within(from..from + w, to);
                 }
-                g.flush(dx as u32, dy as u32, w as u32, h as u32);
             }
-            _ => return None,
+        }
+        if op != Op::VideoToBuffer {
+            g.flush(v.x as u32, v.y as u32, w as u32, h as u32);
         }
         Some(())
     });
@@ -454,12 +478,12 @@ pub fn add(t: Transport) {
     if GPU.with(|g| g.is_some()) || t.negotiate(0).is_none() {
         return;
     }
-    let Some(queue) = t.queue(0, 8) else {
+    let Some(queue) = t.queue(0, 2, 8) else {
+        t.reset();
         return;
     };
     t.driver_ok();
     let mut g = Gpu {
-        transport: t,
         queue,
         modes: Vec::new(),
         width: 0,
@@ -502,7 +526,6 @@ pub fn add(t: Transport) {
         update_mode_info(gop, 0, &g);
         gop.mode.info = &mut gop.info;
         gop.proto.mode = &mut gop.mode;
-        GOP = gp;
     }
     GPU.set(Some(g));
     let mut h: Handle = null_mut();
@@ -520,9 +543,8 @@ pub fn add(t: Transport) {
 /// Reset the device so the OS driver finds it fresh.
 pub fn shutdown() {
     GPU.with(|g| {
-        if let Some(g) = g {
-            g.transport.reset();
-            g.live = false;
+        if let Some(g) = g.take() {
+            g.queue.shutdown();
         }
     });
 }

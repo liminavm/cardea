@@ -22,7 +22,7 @@ struct Rng {
     path: DevicePath,
 }
 
-static QUEUE: Global<Option<(Transport, Queue)>> = Global::new(None);
+static QUEUE: Global<Option<Queue>> = Global::new(None);
 
 unsafe extern "efiapi" fn get_info(
     _this: *mut rng::Protocol,
@@ -33,6 +33,7 @@ unsafe extern "efiapi" fn get_info(
         return Status::INVALID_PARAMETER;
     }
     let need = core::mem::size_of::<rng::Algorithm>();
+    // SAFETY: non-null; the caller's word for the rest.
     let have = unsafe { *size };
     unsafe { *size = need };
     if have < need {
@@ -41,6 +42,7 @@ unsafe extern "efiapi" fn get_info(
     if list.is_null() {
         return Status::INVALID_PARAMETER;
     }
+    // SAFETY: non-null and at least `need` bytes, by the check above.
     unsafe { list.write_unaligned(rng::ALGORITHM_RAW) };
     Status::SUCCESS
 }
@@ -48,15 +50,16 @@ unsafe extern "efiapi" fn get_info(
 /// Fill `out` from the device.
 pub fn fill(out: &mut [u8]) -> bool {
     QUEUE.with(|q| {
-        let Some((_, q)) = q else {
+        let Some(q) = q else {
             return false;
         };
         let len = out.len();
         let mut done = 0;
         while done < len {
             let chunk = &mut out[done..(done + 4096).min(len)];
-            match q.request(&[Buf::inp(chunk)]) {
-                Ok(n) if n > 0 => done += (n as usize).min(chunk.len()),
+            let chunk_len = chunk.len();
+            match q.request(&[Buf::device_writes(chunk)]) {
+                Ok(n) if n > 0 => done += (n as usize).min(chunk_len),
                 _ => return false,
             }
         }
@@ -73,9 +76,11 @@ unsafe extern "efiapi" fn get_rng(
     if buf.is_null() || len == 0 {
         return Status::INVALID_PARAMETER;
     }
+    // SAFETY: non-null; the caller's word that it points at an algorithm GUID.
     if !algo.is_null() && unsafe { algo.read_unaligned() } != rng::ALGORITHM_RAW {
         return Status::UNSUPPORTED;
     }
+    // SAFETY: non-null; the caller's word for `len` bytes.
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
     if fill(out) {
         Status::SUCCESS
@@ -88,16 +93,18 @@ pub fn add(t: Transport) {
     if QUEUE.with(|q| q.is_some()) || t.negotiate(0).is_none() {
         return;
     }
-    let Some(queue) = t.queue(0, 4) else {
+    let Some(queue) = t.queue(0, 1, 4) else {
+        t.reset();
         return;
     };
     t.driver_ok();
-    QUEUE.set(Some((t, queue)));
+    QUEUE.set(Some(queue));
     let r = Box::into_raw(Box::new(Rng {
         proto: rng::Protocol { get_info, get_rng },
         path: DevicePath::virtio_mmio(t.base),
     }));
     let mut h: Handle = null_mut();
+    // SAFETY: `r` is a leaked Box the handle database keeps for the rest of the boot.
     unsafe {
         let _ = handles::install_many(
             &mut h,
@@ -111,8 +118,8 @@ pub fn add(t: Transport) {
 
 pub fn shutdown() {
     QUEUE.with(|q| {
-        if let Some((t, _)) = q {
-            t.reset();
+        if let Some(q) = q.take() {
+            q.shutdown();
         }
     });
 }

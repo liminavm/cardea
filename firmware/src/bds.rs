@@ -63,18 +63,19 @@ fn expand(path: &[u8]) -> Vec<Vec<u8>> {
         return Vec::new();
     };
     if first.ty == devpath::TYPE_MEDIA && first.sub == devpath::MEDIA_HARDDRIVE {
-        // Short form: find the partition with that signature.
-        let Some((number, sig, sig_type)) = devpath::hard_drive_signature(&first) else {
+        // Short form: find the partition whose node matches, as edk2's
+        // BmMatchPartitionDevicePathNode does: number, MBR type, signature type and signature.
+        let Some(want) = hard_drive_identity(&first) else {
             return Vec::new();
         };
         let rest = &path[first.bytes.len()..];
         return block::DEVICES.with(|v| {
             v.iter()
                 .filter_map(|&d| {
+                    // SAFETY: every pointer in DEVICES is a leaked Box that lives for the boot.
                     let d = unsafe { &*d };
                     let last = devpath::nodes(&d.path.0).last()?;
-                    let (n, s, t) = devpath::hard_drive_signature(&last)?;
-                    (s == sig && t == sig_type && (n == number || sig_type == 2))
+                    (hard_drive_identity(&last)? == want)
                         .then(|| DevicePath(d.path.0.clone()).append(rest).0)
                 })
                 .collect()
@@ -93,6 +94,14 @@ fn expand(path: &[u8]) -> Vec<Vec<u8>> {
             .collect();
     }
     alloc::vec![path.to_vec()]
+}
+
+/// What identifies a partition in a hard-drive node: (number, MBR type, signature type,
+/// signature).
+fn hard_drive_identity(n: &devpath::Node) -> Option<(u32, u8, u8, [u8; 16])> {
+    let (number, sig, sig_type) = devpath::hard_drive_signature(n)?;
+    let mbr_type = *n.data().get(36)?;
+    Some((number, mbr_type, sig_type, sig))
 }
 
 /// A path that names a device but no file means "boot that device": its file systems' default

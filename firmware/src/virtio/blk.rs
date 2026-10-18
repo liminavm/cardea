@@ -19,6 +19,14 @@ const S_OK: u8 = 0;
 /// trips, small enough for any device's segment limits.
 const MAX_REQUEST: usize = 1 << 20;
 
+/// The largest logical block accepted from a device. Every bounce buffer the block layer and
+/// the partition scanner allocate is one block, so this bounds those allocations; and a block
+/// must fit in one request.
+const MAX_BLOCK_SIZE: u32 = 64 * 1024;
+
+/// A read or write is a header, one data segment and a status byte.
+const DESCRIPTORS_PER_REQUEST: u16 = 3;
+
 #[repr(C)]
 struct Header {
     kind: u32,
@@ -28,7 +36,8 @@ struct Header {
 
 pub struct VirtioBlk {
     transport: Transport,
-    queue: Queue,
+    /// None once the device was reset for the OS.
+    queue: Option<Queue>,
     pub block_size: u32,
     /// Capacity in 512-byte sectors.
     pub sectors: u64,
@@ -39,27 +48,40 @@ pub struct VirtioBlk {
 #[derive(Debug)]
 pub struct IoError;
 
+/// A logical block size the driver accepts, as edk2's VirtioBlkDxe does: whole 512-byte
+/// sectors, and a capacity of whole blocks; bounded besides.
+fn usable_block_size(block_size: u32, sectors: u64) -> Option<u32> {
+    if block_size == 0 || !block_size.is_multiple_of(512) || block_size > MAX_BLOCK_SIZE {
+        return None;
+    }
+    if !sectors.is_multiple_of((block_size / 512) as u64) {
+        return None;
+    }
+    Some(block_size)
+}
+
 impl VirtioBlk {
     pub fn new(transport: Transport) -> Option<VirtioBlk> {
         let features = transport.negotiate(F_RO | F_BLK_SIZE | F_FLUSH)?;
-        let queue = transport.queue(0, 16)?;
+        let queue = transport.queue(0, DESCRIPTORS_PER_REQUEST, 16)?;
         transport.driver_ok();
+        let sectors = transport.config64(0);
         let block_size = if features & F_BLK_SIZE != 0 {
             transport.config32(20)
         } else {
             512
         };
+        let Some(block_size) = usable_block_size(block_size, sectors) else {
+            transport.reset();
+            return None;
+        };
         Some(VirtioBlk {
             transport,
-            sectors: transport.config64(0),
-            block_size: if block_size.is_power_of_two() && block_size >= 512 {
-                block_size
-            } else {
-                512
-            },
+            sectors,
+            block_size,
             read_only: features & F_RO != 0,
             flush: features & F_FLUSH != 0,
-            queue,
+            queue: Some(queue),
         })
     }
 
@@ -68,22 +90,23 @@ impl VirtioBlk {
     }
 
     fn rw(&mut self, kind: u32, sector: u64, addr: u64, len: usize) -> Result<(), IoError> {
+        let queue = self.queue.as_mut().ok_or(IoError)?;
         let mut done = 0usize;
         while done < len {
             let chunk = (len - done).min(MAX_REQUEST);
             let header = Header {
                 kind,
                 reserved: 0,
-                sector: sector + (done / 512) as u64,
+                sector: sector.checked_add((done / 512) as u64).ok_or(IoError)?,
             };
             let mut status = 0xffu8;
-            let data = Buf {
-                addr: addr + done as u64,
-                len: chunk as u32,
-                device_writes: kind == T_IN,
-            };
-            self.queue
-                .request(&[Buf::out(&header), data, Buf::inp(&mut status)])
+            let data = Buf::raw(addr + done as u64, chunk as u32, kind == T_IN);
+            queue
+                .request(&[
+                    Buf::device_reads(&header),
+                    data,
+                    Buf::device_writes(&mut status),
+                ])
                 .map_err(|_| IoError)?;
             if status != S_OK {
                 return Err(IoError);
@@ -109,19 +132,28 @@ impl VirtioBlk {
         if !self.flush {
             return Ok(());
         }
+        let queue = self.queue.as_mut().ok_or(IoError)?;
         let header = Header {
             kind: T_FLUSH,
             reserved: 0,
             sector: 0,
         };
         let mut status = 0xffu8;
-        self.queue
-            .request(&[Buf::out(&header), Buf::inp(&mut status)])
+        queue
+            .request(&[Buf::device_reads(&header), Buf::device_writes(&mut status)])
             .map_err(|_| IoError)?;
         if status == S_OK { Ok(()) } else { Err(IoError) }
     }
 
-    pub fn shutdown(&self) {
-        self.transport.reset();
+    /// Reset the device for the OS; every later request is an error.
+    pub fn shutdown(&mut self) {
+        match self.queue.take() {
+            Some(q) => {
+                q.shutdown();
+            }
+            None => {
+                self.transport.reset();
+            }
+        }
     }
 }

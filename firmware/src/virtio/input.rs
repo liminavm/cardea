@@ -25,8 +25,10 @@ struct Event {
     value: u32,
 }
 
+/// One keyboard: its queue and the event buffers the device fills. The buffers live with the
+/// queue and the keyboard is never dropped before its device is reset, which is what the
+/// device needs of them.
 struct Keyboard {
-    transport: Transport,
     queue: Queue,
     events: Vec<Event>,
 }
@@ -59,21 +61,19 @@ pub fn add(t: Transport) {
         t.reset();
         return;
     }
-    let Some(mut queue) = t.queue(0, 64) else {
+    let Some(mut queue) = t.queue(0, 1, 64) else {
         t.reset();
         return;
     };
     t.driver_ok();
-    let mut events = alloc::vec![Event::default(); queue.size as usize];
-    let bufs: Vec<Buf> = events.iter_mut().map(Buf::inp).collect();
-    queue.post_receive(&bufs);
-    KEYBOARDS.with(|k| {
-        k.push(Keyboard {
-            transport: t,
-            queue,
-            events,
-        })
-    });
+    let mut events = alloc::vec![Event::default(); queue.size() as usize];
+    let bufs: Vec<Buf<'_>> = events.iter_mut().map(Buf::device_writes).collect();
+    if queue.post_receive(&bufs).is_err() {
+        queue.shutdown();
+        return;
+    }
+    drop(bufs);
+    KEYBOARDS.with(|k| k.push(Keyboard { queue, events }));
 }
 
 fn modifier(code: u16) -> u32 {
@@ -156,18 +156,23 @@ fn key(code: u16, value: u32) {
     }
 }
 
-/// Drain the keyboards' event queues into the console.
+/// Drain the keyboards' event queues into the console. A completion shorter than an event
+/// carries none (the buffer still holds the previous one); a device that answers badly has
+/// been reset by the queue and is skipped from then on.
 pub fn poll() {
     let mut pressed: Vec<(u16, u32)> = Vec::new();
     KEYBOARDS.with(|ks| {
         for k in ks.iter_mut() {
-            while let Some((i, _)) = k.queue.poll_used() {
-                if let Some(e) = k.events.get(i as usize).copied()
+            while let Ok(Some((i, len))) = k.queue.poll_used() {
+                if len as usize >= core::mem::size_of::<Event>()
+                    && let Some(e) = k.events.get(i as usize).copied()
                     && e.kind == EV_KEY
                 {
                     pressed.push((e.code, e.value));
                 }
-                k.queue.recycle(i);
+                if k.queue.recycle(i).is_err() {
+                    break;
+                }
             }
         }
     });
@@ -178,8 +183,8 @@ pub fn poll() {
 
 pub fn shutdown() {
     KEYBOARDS.with(|ks| {
-        for k in ks.iter() {
-            k.transport.reset();
+        for k in ks.drain(..) {
+            k.queue.shutdown();
         }
     });
 }

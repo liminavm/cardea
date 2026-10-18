@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
-//! The virtio-mmio transport (virtio 1.2 §4.2, the non-legacy "version 2" register layout) and
-//! split virtqueues (§2.7), driven by polling.
+//! The virtio-mmio transport (virtio 1.2 §4.2, the non-legacy "version 2" register layout), and
+//! the memory and clock a split virtqueue needs; the queue itself is `cardea-virtqueue`, tested
+//! on the host against a hostile device.
+//!
+//! This module is one of the firmware's `unsafe` homes: the ring is memory the device reads and
+//! writes by DMA, reached only through the volatile accessors of [`Ring`], and the device's
+//! registers only through `mmio`.
 
 pub mod blk;
 pub mod gpu;
@@ -12,9 +17,11 @@ pub mod rng;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
+pub use cardea_virtqueue::{Buf, Error};
+use cardea_virtqueue::{Device, Layout};
 use r_efi::efi;
 
-use crate::{arch, mem, mmio};
+use crate::{arch, mem, mmio, println};
 
 const MAGIC: usize = 0x000;
 const VERSION: usize = 0x004;
@@ -51,11 +58,12 @@ pub const ID_RNG: u32 = 4;
 pub const ID_GPU: u32 = 16;
 pub const ID_INPUT: u32 = 18;
 
-const DESC_F_NEXT: u16 = 1;
-const DESC_F_WRITE: u16 = 2;
-
 /// How long a request may take before the device is declared broken.
 const TIMEOUT_US: u64 = 30_000_000;
+
+/// How long a device may take to acknowledge a reset. A reset that never completes is
+/// reported and abandoned rather than waited on forever: it runs on the ExitBootServices path.
+const RESET_TIMEOUT_US: u64 = 1_000_000;
 
 #[derive(Clone, Copy)]
 pub struct Transport {
@@ -81,17 +89,29 @@ impl Transport {
         (id != 0).then_some((t, id))
     }
 
-    pub fn reset(&self) {
+    /// Reset the device and wait, with patience, for it to acknowledge. Returns whether it did.
+    pub fn reset(&self) -> bool {
         self.w(STATUS, 0);
+        let start = arch::micros();
         while self.r(STATUS) != 0 {
+            if arch::micros().wrapping_sub(start) > RESET_TIMEOUT_US {
+                println!(
+                    "cardea: virtio device at {:#x} did not acknowledge a reset",
+                    self.base
+                );
+                return false;
+            }
             core::hint::spin_loop();
         }
+        true
     }
 
     /// Reset and negotiate: the device's features intersected with `wanted` (VERSION_1 is always
     /// required). Returns the accepted set.
     pub fn negotiate(&self, wanted: u64) -> Option<u64> {
-        self.reset();
+        if !self.reset() {
+            return None;
+        }
         self.w(STATUS, STATUS_ACKNOWLEDGE);
         self.w(STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
         self.w(DEVICE_FEATURES_SEL, 0);
@@ -149,183 +169,156 @@ impl Transport {
         }
     }
 
-    /// Set up queue `index` with up to `max` entries.
-    pub fn queue(&self, index: u32, max: u16) -> Option<Queue> {
+    /// Set up queue `index` with between `min` and `max` entries: `min` is what one request of
+    /// the driver needs, so a device offering fewer is refused here rather than asserted on
+    /// later.
+    pub fn queue(&self, index: u32, min: u16, max: u16) -> Option<Queue> {
         self.w(QUEUE_SEL, index);
         if self.r(QUEUE_READY) != 0 {
             return None;
         }
-        let n = (self.r(QUEUE_NUM_MAX) as u16).min(max);
-        if n == 0 {
-            return None;
-        }
-        let n = 1u16 << (15 - n.leading_zeros());
-        let desc_bytes = 16 * n as u64;
-        let avail_bytes = 6 + 2 * n as u64;
-        let used_off = (desc_bytes + avail_bytes).next_multiple_of(4);
-        let used_bytes = 6 + 8 * n as u64;
-        let total = used_off + used_bytes;
-        let mem = mem::allocate_pages(
-            efi::ALLOCATE_ANY_PAGES,
-            efi::BOOT_SERVICES_DATA,
-            mem::pages_for(total),
-            0,
-        )
-        .ok()?;
-        unsafe { core::ptr::write_bytes(mem as *mut u8, 0, total as usize) };
-        let q = Queue {
+        let layout = Layout::pick(self.r(QUEUE_NUM_MAX), min, max)?;
+        let pages = mem::pages_for(layout.total as u64);
+        let base =
+            mem::allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, pages, 0).ok()?;
+        // SAFETY: `pages` fresh pages at `base`, ours until `free_pages`; the ring is zeroed
+        // before the device learns its address.
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, (pages * mem::PAGE) as usize) };
+        let ring = Ring {
             transport: *self,
-            index,
-            size: n,
-            desc: mem,
-            avail: mem + desc_bytes,
-            used: mem + used_off,
-            next_avail: 0,
-            last_used: 0,
+            base,
+            pages,
         };
-        self.w(QUEUE_NUM, n as u32);
-        self.w(QUEUE_DESC, q.desc as u32);
-        self.w(QUEUE_DESC + 4, (q.desc >> 32) as u32);
-        self.w(QUEUE_DRIVER, q.avail as u32);
-        self.w(QUEUE_DRIVER + 4, (q.avail >> 32) as u32);
-        self.w(QUEUE_DEVICE, q.used as u32);
-        self.w(QUEUE_DEVICE + 4, (q.used >> 32) as u32);
+        self.w(QUEUE_NUM, layout.size as u32);
+        self.w(QUEUE_DESC, base as u32);
+        self.w(QUEUE_DESC + 4, (base >> 32) as u32);
+        let avail = base + layout.avail as u64;
+        self.w(QUEUE_DRIVER, avail as u32);
+        self.w(QUEUE_DRIVER + 4, (avail >> 32) as u32);
+        let used = base + layout.used as u64;
+        self.w(QUEUE_DEVICE, used as u32);
+        self.w(QUEUE_DEVICE + 4, (used >> 32) as u32);
         self.w(QUEUE_READY, 1);
-        Some(q)
+        Some(Queue {
+            ring,
+            queue: cardea_virtqueue::Queue::new(index, layout),
+        })
     }
 }
 
-/// One buffer of a request: guest-physical address (identity-mapped), length, and whether the
-/// device writes it.
-#[derive(Clone, Copy)]
-pub struct Buf {
-    pub addr: u64,
-    pub len: u32,
-    pub device_writes: bool,
-}
-
-impl Buf {
-    pub fn out<T: ?Sized>(v: &T) -> Buf {
-        Buf {
-            addr: v as *const T as *const u8 as u64,
-            len: core::mem::size_of_val(v) as u32,
-            device_writes: false,
-        }
-    }
-
-    pub fn inp<T: ?Sized>(v: &mut T) -> Buf {
-        Buf {
-            addr: v as *mut T as *mut u8 as u64,
-            len: core::mem::size_of_val(v) as u32,
-            device_writes: true,
-        }
-    }
-}
-
-pub struct Queue {
+/// A ring's pages and the device they belong to, as `cardea-virtqueue` reaches them. Every
+/// access to the ring is a volatile load or store of one word: the device reads and writes the
+/// same memory.
+struct Ring {
     transport: Transport,
-    index: u32,
-    pub size: u16,
-    desc: u64,
-    avail: u64,
-    used: u64,
-    next_avail: u16,
-    last_used: u16,
+    base: u64,
+    pages: u64,
 }
 
-#[derive(Debug)]
-pub struct Timeout;
+impl Ring {
+    fn at(&self, off: usize) -> u64 {
+        self.base + off as u64
+    }
+}
+
+impl Device for Ring {
+    fn read_u16(&self, off: usize) -> u16 {
+        // SAFETY: `off` is inside the ring `Layout` sized; the pages are mapped and ours.
+        unsafe { read_volatile(self.at(off) as *const u16) }
+    }
+    fn read_u32(&self, off: usize) -> u32 {
+        // SAFETY: as `read_u16`.
+        unsafe { read_volatile(self.at(off) as *const u32) }
+    }
+    fn write_u16(&mut self, off: usize, v: u16) {
+        // SAFETY: as `read_u16`.
+        unsafe { write_volatile(self.at(off) as *mut u16, v) }
+    }
+    fn write_u32(&mut self, off: usize, v: u32) {
+        // SAFETY: as `read_u16`.
+        unsafe { write_volatile(self.at(off) as *mut u32, v) }
+    }
+    fn write_u64(&mut self, off: usize, v: u64) {
+        // SAFETY: as `read_u16`; descriptors are 16-aligned so the address is 8-aligned.
+        unsafe { write_volatile(self.at(off) as *mut u64, v) }
+    }
+    fn write_barrier(&self) {
+        fence(Ordering::SeqCst);
+    }
+    fn read_barrier(&self) {
+        fence(Ordering::Acquire);
+    }
+    fn notify(&mut self, index: u32) {
+        self.transport.w(QUEUE_NOTIFY, index);
+    }
+    fn reset(&mut self) -> bool {
+        self.transport.reset()
+    }
+    fn micros(&self) -> u64 {
+        arch::micros()
+    }
+}
+
+/// One of a device's virtqueues: the ring in its pages and the driver's view of it.
+pub struct Queue {
+    ring: Ring,
+    queue: cardea_virtqueue::Queue,
+}
 
 impl Queue {
-    fn write_desc(&self, i: u16, b: &Buf, next: Option<u16>) {
-        let d = (self.desc + 16 * i as u64) as *mut u8;
-        let flags = (if next.is_some() { DESC_F_NEXT } else { 0 })
-            | (if b.device_writes { DESC_F_WRITE } else { 0 });
-        unsafe {
-            write_volatile(d as *mut u64, b.addr);
-            write_volatile(d.add(8) as *mut u32, b.len);
-            write_volatile(d.add(12) as *mut u16, flags);
-            write_volatile(d.add(14) as *mut u16, next.unwrap_or(0));
-        }
+    pub fn size(&self) -> u16 {
+        self.queue.size()
     }
 
-    fn used_idx(&self) -> u16 {
-        unsafe { read_volatile((self.used + 2) as *const u16) }
+    /// Submit one request and wait for the device to complete it. Returns the number of bytes
+    /// the device wrote. Requests are serialised: the firmware never has two in flight on a
+    /// queue. The buffers stay lent until this returns, and it returns only once the device
+    /// completed the request or was reset, so no DMA lands in them afterwards.
+    pub fn request(&mut self, bufs: &[Buf<'_>]) -> Result<u32, Error> {
+        let r = self.queue.request(&mut self.ring, bufs, TIMEOUT_US);
+        self.ring.transport.ack_interrupts();
+        if let Err(e) = r {
+            println!(
+                "cardea: virtio device at {:#x} failed: {e:?}; it is off",
+                self.ring.transport.base
+            );
+        }
+        r
     }
 
-    /// Post a descriptor chain starting at descriptor `head` (the chain occupies `head` ..
-    /// `head + bufs.len()`).
-    fn post_at(&mut self, head: u16, bufs: &[Buf]) {
-        for (k, b) in bufs.iter().enumerate() {
-            let i = head + k as u16;
-            let next = (k + 1 < bufs.len()).then_some(i + 1);
-            self.write_desc(i, b, next);
-        }
-        let slot = self.next_avail % self.size;
-        unsafe {
-            write_volatile((self.avail + 4 + 2 * slot as u64) as *mut u16, head);
-        }
-        fence(Ordering::SeqCst);
-        self.next_avail = self.next_avail.wrapping_add(1);
-        unsafe { write_volatile((self.avail + 2) as *mut u16, self.next_avail) };
-        fence(Ordering::SeqCst);
-        self.transport.w(QUEUE_NOTIFY, self.index);
-    }
-
-    /// Submit one request and wait for the device to complete it. Returns the number of bytes the
-    /// device wrote. Requests are serialised: the firmware never has two in flight on a queue.
-    pub fn request(&mut self, bufs: &[Buf]) -> Result<u32, Timeout> {
-        assert!(bufs.len() <= self.size as usize);
-        self.post_at(0, bufs);
-        let start = arch::micros();
-        loop {
-            fence(Ordering::SeqCst);
-            if self.used_idx() != self.last_used {
-                break;
-            }
-            if arch::micros() - start > TIMEOUT_US {
-                return Err(Timeout);
-            }
-            core::hint::spin_loop();
-        }
-        let slot = self.last_used % self.size;
-        let len = unsafe { read_volatile((self.used + 4 + 8 * slot as u64 + 4) as *const u32) };
-        self.last_used = self.last_used.wrapping_add(1);
-        self.transport.ack_interrupts();
-        Ok(len)
-    }
-
-    /// Give the device `count` device-writable buffers to fill at its own pace (input events):
-    /// descriptor `i` is buffer `i`.
-    pub fn post_receive(&mut self, bufs: &[Buf]) {
-        for (i, b) in bufs.iter().enumerate() {
-            self.post_at(i as u16, core::slice::from_ref(b));
-        }
+    /// Give the device buffers to fill at its own pace (input events): descriptor `i` is
+    /// buffer `i`. The buffers must live as long as the device holds them: until it is reset.
+    pub fn post_receive(&mut self, bufs: &[Buf<'_>]) -> Result<(), Error> {
+        self.queue.post_receive(&mut self.ring, bufs)
     }
 
     /// A buffer the device has completed since the last call: (descriptor index, length).
-    pub fn poll_used(&mut self) -> Option<(u16, u32)> {
-        fence(Ordering::SeqCst);
-        if self.used_idx() == self.last_used {
-            return None;
+    pub fn poll_used(&mut self) -> Result<Option<(u16, u32)>, Error> {
+        let r = self.queue.poll_used(&mut self.ring);
+        if r.is_ok() {
+            self.ring.transport.ack_interrupts();
         }
-        let slot = self.last_used % self.size;
-        let e = self.used + 4 + 8 * slot as u64;
-        let id = unsafe { read_volatile(e as *const u32) } as u16;
-        let len = unsafe { read_volatile((e + 4) as *const u32) };
-        self.last_used = self.last_used.wrapping_add(1);
-        self.transport.ack_interrupts();
-        Some((id, len))
+        r
     }
 
     /// Hand descriptor `i` (already describing its buffer) back to the device.
-    pub fn recycle(&mut self, i: u16) {
-        let slot = self.next_avail % self.size;
-        unsafe { write_volatile((self.avail + 4 + 2 * slot as u64) as *mut u16, i) };
-        fence(Ordering::SeqCst);
-        self.next_avail = self.next_avail.wrapping_add(1);
-        unsafe { write_volatile((self.avail + 2) as *mut u16, self.next_avail) };
-        fence(Ordering::SeqCst);
-        self.transport.w(QUEUE_NOTIFY, self.index);
+    pub fn recycle(&mut self, i: u16) -> Result<(), Error> {
+        self.queue.recycle(&mut self.ring, i)
+    }
+
+    /// Reset the device so the OS finds it fresh. The ring's pages stay allocated: the OS
+    /// takes every boot-services page back at ExitBootServices anyway, and nothing may free
+    /// memory a device that ignored its reset could still write.
+    pub fn shutdown(self) -> bool {
+        let Queue { mut ring, queue } = self;
+        queue.shutdown(&mut ring)
+    }
+
+    /// Give the ring's pages back after a device that acknowledged its reset.
+    pub fn release(self) {
+        let Queue { mut ring, queue } = self;
+        if queue.shutdown(&mut ring) {
+            let _ = mem::free_pages(ring.base, ring.pages);
+        }
     }
 }

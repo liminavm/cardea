@@ -44,6 +44,8 @@ dependencies = [
 name = "cardea"
 version = "0.1.0"
 dependencies = [
+ "cardea-acpi",
+ "cardea-bounds",
  "cardea-fat",
  "cardea-gfx",
  "cardea-memmap",
@@ -52,11 +54,20 @@ dependencies = [
  "cardea-time",
  "cardea-tpm",
  "cardea-varstore",
+ "cardea-virtqueue",
  "fdt",
  "r-efi",
  "sha2",
  "talc",
 ]
+
+[[package]]
+name = "cardea-acpi"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-bounds"
+version = "0.1.0"
 
 [[package]]
 name = "cardea-fat"
@@ -99,6 +110,10 @@ dependencies = [
 
 [[package]]
 name = "cardea-varstore"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-virtqueue"
 version = "0.1.0"
 
 [[package]]

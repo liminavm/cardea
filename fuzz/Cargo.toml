@@ -21,6 +21,9 @@ cardea-fat = { path = "../crates/fat" }
 cardea-partition = { path = "../crates/partition" }
 cardea-fuzz-storage = { path = "support/storage" }
 cardea-tpm = { path = "../crates/tpm", features = ["mock"] }
+cardea-acpi = { path = "../crates/acpi" }
+cardea-bounds = { path = "../crates/bounds" }
+cardea-virtqueue = { path = "../crates/virtqueue" }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
 # sees it.
@@ -156,6 +159,27 @@ bench = false
 [[bin]]
 name = "tpm_tis"
 path = "fuzz_targets/tpm_tis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "virtqueue_device"
+path = "fuzz_targets/virtqueue_device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bounds"
+path = "fuzz_targets/bounds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acpi_window"
+path = "fuzz_targets/acpi_window.rs"
 test = false
 doc = false
 bench = false
