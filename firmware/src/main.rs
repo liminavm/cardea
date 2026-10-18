@@ -22,6 +22,7 @@ mod efi;
 mod exception;
 mod fs;
 mod gfxcon;
+mod logo;
 mod machine;
 mod mem;
 mod partitions;
@@ -212,7 +213,8 @@ extern "C" fn boot_services_phase() -> ! {
         tcg::init(tpm, image);
     }
     devices::connect(&m);
-    acpi::install(&m, None);
+    let logo = logo::show();
+    acpi::install(&m, logo);
     if smbios_size().is_some() {
         efi::tables::install_config_table(uefi::SMBIOS3_TABLE_GUID, SMBIOS_ADDR as *mut _);
     }

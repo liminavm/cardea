@@ -29,6 +29,10 @@ rustup component add llvm-tools
 scripts/build.sh            # out/cardea.fd
 ```
 
+`CARDEA_LOGO=<file.bmp>` embeds a boot logo (24- or 32-bit, or 8-bit palettised,
+uncompressed), shown centred on the display and handed to an ACPI OS in the BGRT; without it the
+firmware shows none. `CARDEA_DEBUG=1` makes the firmware log its progress on the serial line.
+
 ## The machine contract
 
 Cardea reads the machine from the device tree the VMM passes in `x0` (or finds at the base of RAM,
