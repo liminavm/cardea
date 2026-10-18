@@ -9,8 +9,8 @@
 use alloc::vec::Vec;
 
 use crate::{
-    BlockRead, Error, MBR_TYPE_PCAT, MbrPartition, Partition, PartitionKind, PartitionTable,
-    SIGNATURE_TYPE_MBR, TableKind, le32, read_block,
+    BlockRead, Error, MbrPartition, Partition, PartitionKind, PartitionTable, TableKind, le32,
+    read_block,
 };
 
 const ENTRY_OFFSET: usize = 446;
@@ -86,8 +86,6 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
         partitions: Vec::new(),
     };
     let disk_signature = le32(block0, 440);
-    let mut signature = [0u8; 16];
-    signature[..4].copy_from_slice(&disk_signature.to_le_bytes());
     let num_blocks = disk.num_blocks();
     let entries: [Entry; 4] = core::array::from_fn(|i| entry(block0, i));
 
@@ -113,18 +111,20 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
         return Ok(none);
     }
 
-    let make = |number: u32, start: u64, size: u64, e: &Entry, logical: bool| Partition {
-        number,
-        start_lba: start,
-        num_blocks: size,
-        mbr_type: MBR_TYPE_PCAT,
-        signature_type: SIGNATURE_TYPE_MBR,
-        signature,
-        kind: PartitionKind::Mbr(MbrPartition {
-            os_type: e.os_type,
-            bootable: e.boot == 0x80,
-            logical,
-        }),
+    // Every entry published has `size != 0` (`used`) and ends within the disk, so `new`
+    // always succeeds.
+    let make = |number: u32, start: u64, size: u64, e: &Entry, logical: bool| {
+        Partition::new(
+            number,
+            start,
+            size,
+            PartitionKind::Mbr(MbrPartition {
+                os_type: e.os_type,
+                bootable: e.boot == 0x80,
+                logical,
+                disk_signature,
+            }),
+        )
     };
 
     let mut partitions = Vec::new();
@@ -132,7 +132,7 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
         // A protective entry that did not make this a GPT (as edk2: the guard of a GPT
         // with no partitions) spans the GPT structures and is not a partition.
         if e.used() && !is_extended(e.os_type) && e.os_type != PROTECTIVE {
-            partitions.push(make(i as u32 + 1, e.start as u64, e.size as u64, e, false));
+            partitions.extend(make(i as u32 + 1, e.start as u64, e.size as u64, e, false));
         }
     }
 
@@ -158,7 +158,7 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
                 let start = ebr_lba + logical.start as u64;
                 let end = start + logical.size as u64;
                 if logical.start != 0 && end <= ext_end {
-                    partitions.push(make(
+                    partitions.extend(make(
                         next_number,
                         start,
                         logical.size as u64,

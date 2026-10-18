@@ -2,8 +2,8 @@
 // Copyright © 2026 Gustavo Noronha Silva
 
 use cardea_partition::{
-    BlockRead, ESP_TYPE_GUID, Error, Guid, IoError, MBR_TYPE_GPT, MBR_TYPE_PCAT, MemoryDisk,
-    PartitionKind, SIGNATURE_TYPE_GUID, SIGNATURE_TYPE_MBR, TableKind, crc32, scan,
+    BlockRead, ESP_TYPE_GUID, Error, Guid, IoError, MBR_TYPE_GPT, MBR_TYPE_PCAT, MediaNode,
+    MemoryDisk, PartitionKind, SIGNATURE_TYPE_GUID, SIGNATURE_TYPE_MBR, TableKind, crc32, scan,
 };
 
 /// A large disk of which only a few byte ranges are populated; the rest reads as zeros.
@@ -74,7 +74,7 @@ fn check_debian(disk: &mut SparseDisk, expect_backup: bool) {
     let spans: Vec<(u32, u64, u64)> = t
         .partitions
         .iter()
-        .map(|p| (p.number, p.start_lba, p.num_blocks))
+        .map(|p| (p.number(), p.start_lba(), p.num_blocks()))
         .collect();
     assert_eq!(
         spans,
@@ -89,16 +89,21 @@ fn check_debian(disk: &mut SparseDisk, expect_backup: bool) {
         .partitions
         .iter()
         .filter(|p| p.is_esp())
-        .map(|p| p.number)
+        .map(|p| p.number())
         .collect();
     assert_eq!(esp, vec![2]);
     for p in &t.partitions {
-        assert_eq!(p.mbr_type, MBR_TYPE_GPT);
-        assert_eq!(p.signature_type, SIGNATURE_TYPE_GUID);
-        let PartitionKind::Gpt(g) = &p.kind else {
+        let PartitionKind::Gpt(g) = p.kind() else {
             panic!()
         };
-        assert_eq!(g.unique_guid.0, p.signature);
+        assert_eq!(
+            p.media_node(),
+            MediaNode::HardDrive {
+                mbr_type: MBR_TYPE_GPT,
+                signature_type: SIGNATURE_TYPE_GUID,
+                signature: g.unique_guid.0,
+            }
+        );
     }
 }
 
@@ -239,15 +244,21 @@ fn gpt_512_and_4096() {
         assert_eq!(t.partitions.len(), 2);
         let esp = &t.partitions[0];
         assert!(esp.is_esp());
-        assert_eq!((esp.number, esp.start_lba, esp.num_blocks), (1, first, 100));
-        assert_eq!(esp.signature, [1; 16]);
-        let PartitionKind::Gpt(g) = &esp.kind else {
+        assert_eq!(
+            (esp.number(), esp.start_lba(), esp.num_blocks()),
+            (1, first, 100)
+        );
+        assert!(matches!(
+            esp.media_node(),
+            MediaNode::HardDrive { signature, .. } if signature == [1; 16]
+        ));
+        let PartitionKind::Gpt(g) = esp.kind() else {
             panic!()
         };
         assert_eq!(String::from_utf16(g.name()).unwrap(), "EFI System");
         assert_eq!(g.attributes, 1 << 63);
         // The unused slot keeps its number: entry index + 1.
-        assert_eq!(t.partitions[1].number, 3);
+        assert_eq!(t.partitions[1].number(), 3);
         assert!(!t.partitions[1].is_esp());
 
         // Corrupt the primary array: backup at the end of the disk is used.
@@ -298,7 +309,7 @@ fn gpt_skips_bad_entries() {
     });
     let disk = build_gpt(512, 400, &entries);
     let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
-    let nums: Vec<u32> = t.partitions.iter().map(|p| p.number).collect();
+    let nums: Vec<u32> = t.partitions.iter().map(|p| p.number()).collect();
     assert_eq!(nums, vec![1, 3]);
 }
 
@@ -371,22 +382,36 @@ fn fedora_style_mbr() {
     );
     assert_eq!(t.partitions.len(), 3);
     let p = &t.partitions[0];
-    assert_eq!((p.number, p.start_lba, p.num_blocks), (1, 34816, 1024000));
-    assert_eq!(p.mbr_type, MBR_TYPE_PCAT);
-    assert_eq!(p.signature_type, SIGNATURE_TYPE_MBR);
-    assert_eq!(&p.signature[..4], &[0xEF, 0xBE, 0xAD, 0xDE]);
-    assert_eq!(&p.signature[4..], &[0; 12]);
     assert_eq!(
-        p.kind,
-        PartitionKind::Mbr(cardea_partition::MbrPartition {
+        (p.number(), p.start_lba(), p.num_blocks()),
+        (1, 34816, 1024000)
+    );
+    let MediaNode::HardDrive {
+        mbr_type,
+        signature_type,
+        signature,
+    } = p.media_node()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (mbr_type, signature_type),
+        (MBR_TYPE_PCAT, SIGNATURE_TYPE_MBR)
+    );
+    assert_eq!(&signature[..4], &[0xEF, 0xBE, 0xAD, 0xDE]);
+    assert_eq!(&signature[4..], &[0; 12]);
+    assert_eq!(
+        p.kind(),
+        &PartitionKind::Mbr(cardea_partition::MbrPartition {
             os_type: 0x06,
             bootable: true,
-            logical: false
+            logical: false,
+            disk_signature: 0xDEAD_BEEF,
         })
     );
     // Type 0x06 is FAT16, not the ESP type.
     assert!(!p.is_esp());
-    assert_eq!(t.partitions[2].number, 3);
+    assert_eq!(t.partitions[2].number(), 3);
 }
 
 #[test]
@@ -412,7 +437,7 @@ fn mbr_esp_and_logicals() {
     let got: Vec<(u32, u64, u64, bool)> = t
         .partitions
         .iter()
-        .map(|p| (p.number, p.start_lba, p.num_blocks, p.is_esp()))
+        .map(|p| (p.number(), p.start_lba(), p.num_blocks(), p.is_esp()))
         .collect();
     assert_eq!(
         got,
@@ -430,7 +455,7 @@ fn ebr_cycle_terminates() {
     mbr_entry(&mut disk[300 * 512..301 * 512], 0, 0, 0x83, 1, 10);
     mbr_entry(&mut disk[300 * 512..301 * 512], 1, 0, 0x05, 0, 10);
     let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
-    let nums: Vec<u32> = t.partitions.iter().map(|p| p.number).collect();
+    let nums: Vec<u32> = t.partitions.iter().map(|p| p.number()).collect();
     assert_eq!(nums, vec![5, 6]);
 }
 
@@ -548,7 +573,7 @@ fn ebr_read_error_keeps_the_primaries() {
     let got: Vec<(u32, u64, bool)> = t
         .partitions
         .iter()
-        .map(|p| (p.number, p.start_lba, p.is_esp()))
+        .map(|p| (p.number(), p.start_lba(), p.is_esp()))
         .collect();
     assert_eq!(got, vec![(1, 1, true), (5, 101, false)]);
     // The first EBR unreadable: the primaries alone.
@@ -557,7 +582,7 @@ fn ebr_read_error_keeps_the_primaries() {
         .unwrap()
         .partitions
         .iter()
-        .map(|p| p.number)
+        .map(|p| p.number())
         .collect();
     assert_eq!(nums, vec![1]);
 }
@@ -594,12 +619,131 @@ fn mbr_validity_follows_edk2() {
         .partitions
         .iter()
         .map(|p| {
-            let PartitionKind::Mbr(m) = &p.kind else {
+            let PartitionKind::Mbr(m) = p.kind() else {
                 panic!()
             };
-            (p.number, p.start_lba, m.logical)
+            (p.number(), p.start_lba(), m.logical)
         })
         .collect();
     // Type 0x85 is published as it is, not expanded.
     assert_eq!(got, vec![(1, 1, false), (2, 20, false)]);
+}
+
+// ---- El Torito ----
+
+/// An ISO 9660 descriptor set with an El Torito boot record on a 512-byte-block disk: the
+/// primary volume descriptor claiming `vol_space` CD blocks, the boot record pointing at a
+/// catalog at CD block 20, and a terminator. `entries` are (media type, sector count, load
+/// RBA) for the initial entry and the further bootable entries.
+fn build_iso(nblocks: usize, vol_space: u32, entries: &[(u8, u16, u32)]) -> Vec<u8> {
+    let mut d = vec![0u8; 512 * nblocks];
+    let desc = |d: &mut Vec<u8>, i: usize, ty: u8| {
+        let o = 32768 + i * 2048;
+        d[o] = ty;
+        d[o + 1..o + 6].copy_from_slice(b"CD001");
+        o
+    };
+    let pvd = desc(&mut d, 0, 1);
+    d[pvd + 80..pvd + 84].copy_from_slice(&vol_space.to_le_bytes());
+    let br = desc(&mut d, 1, 0);
+    d[br + 7..br + 30].copy_from_slice(b"EL TORITO SPECIFICATION");
+    d[br + 71..br + 75].copy_from_slice(&20u32.to_le_bytes());
+    desc(&mut d, 2, 0xff);
+    let cat = 20 * 2048;
+    d[cat] = 1;
+    d[cat + 30] = 0x55;
+    d[cat + 31] = 0xaa;
+    let sum = (0..16).filter(|&i| i != 14).fold(0u16, |a, i| {
+        a.wrapping_add(u16::from_le_bytes([d[cat + i * 2], d[cat + i * 2 + 1]]))
+    });
+    d[cat + 28..cat + 30].copy_from_slice(&(0u16.wrapping_sub(sum)).to_le_bytes());
+    for (i, &(media, sectors, rba)) in entries.iter().enumerate() {
+        let e = cat + 32 * (i + 1);
+        d[e] = 0x88;
+        d[e + 1] = media;
+        d[e + 6..e + 8].copy_from_slice(&sectors.to_le_bytes());
+        d[e + 8..e + 12].copy_from_slice(&rba.to_le_bytes());
+    }
+    d
+}
+
+#[test]
+fn el_torito_images_are_found() {
+    // No-emulation image of 8 sectors at CD block 40, and a 1.44M floppy-emulation one at
+    // 100, whose size the emulation type dictates.
+    let disk = build_iso(20_000, 5000, &[(0, 8, 40), (2, 1, 100)]);
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::ElTorito);
+    let got: Vec<(u32, u64, u64, MediaNode)> = t
+        .partitions
+        .iter()
+        .map(|p| (p.number(), p.start_lba(), p.num_blocks(), p.media_node()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (1, 160, 32, MediaNode::CdRom { boot_entry: 0 }),
+            (
+                2,
+                400,
+                0x50 * 0x02 * 0x12 * 4,
+                MediaNode::CdRom { boot_entry: 1 }
+            ),
+        ]
+    );
+    assert!(!t.partitions[0].is_esp());
+}
+
+/// edk2's order: a valid GPT first, then El Torito, then the MBR (an isohybrid image has
+/// both an MBR and a catalog, and boots as a CD).
+#[test]
+fn el_torito_comes_after_gpt_and_before_mbr() {
+    let mut iso = build_iso(2000, 500, &[(0, 8, 40)]);
+    mbr_entry(&mut iso[..512], 0, 0x80, 0xEF, 1, 100);
+    let t = scan(&mut MemoryDisk::new(&iso[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::ElTorito);
+    assert_eq!(t.partitions.len(), 1);
+
+    let mut gpt = build_gpt(512, 2000, &sample_entries(34));
+    let iso = build_iso(2000, 500, &[(0, 8, 40)]);
+    gpt[32768..].copy_from_slice(&iso[32768..]);
+    let t = scan(&mut MemoryDisk::new(&gpt[..], 512)).unwrap();
+    assert!(matches!(t.kind, TableKind::Gpt { .. }));
+    // A protective MBR whose GPT is corrupt on both ends: El Torito if there is one, the
+    // error otherwise.
+    gpt[512] ^= 1;
+    gpt[1999 * 512] ^= 1;
+    let t = scan(&mut MemoryDisk::new(&gpt[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::ElTorito);
+    gpt[32768..32768 + 3 * 2048].fill(0);
+    assert_eq!(
+        scan(&mut MemoryDisk::new(&gpt[..], 512)),
+        Err(Error::CorruptGpt)
+    );
+}
+
+/// Hostile catalog entries: an image starting past the end of the disk on a volume that
+/// claims more than the disk holds (which subtracted the start from the last block), one
+/// whose size overflows, and one that runs past the disk; each is skipped, never computed.
+#[test]
+fn el_torito_entries_outside_the_disk_are_skipped() {
+    let disk = build_iso(
+        2000,
+        u32::MAX,
+        &[
+            (0, 0, 600),
+            (0, 0, 10_000),
+            (0, u16::MAX, u32::MAX),
+            (0, 0, 400),
+        ],
+    );
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    assert_eq!(t.kind, TableKind::ElTorito);
+    let got: Vec<(u32, u64, u64)> = t
+        .partitions
+        .iter()
+        .map(|p| (p.number(), p.start_lba(), p.num_blocks()))
+        .collect();
+    // Only the last: it runs from CD block 400 (device block 1600) to the end of the disk.
+    assert_eq!(got, vec![(4, 1600, 400)]);
 }

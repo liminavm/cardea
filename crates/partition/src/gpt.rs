@@ -8,8 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{
-    BlockRead, Error, GptPartition, Guid, MBR_TYPE_GPT, Partition, PartitionKind, PartitionTable,
-    SIGNATURE_TYPE_GUID, TableKind, crc32, le16, le32, le64, read_block,
+    BlockRead, Error, GptPartition, Guid, Partition, PartitionKind, PartitionTable, TableKind,
+    crc32, le16, le32, le64, read_block,
 };
 
 const SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -127,20 +127,20 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(disk: &mut D) -> Result<PartitionTable
         for (i, c) in raw_name.iter_mut().enumerate() {
             *c = le16(raw, 56 + i * 2);
         }
-        candidates.push(Partition {
-            number: index as u32 + 1,
-            start_lba: start,
-            num_blocks: end - start + 1,
-            mbr_type: MBR_TYPE_GPT,
-            signature_type: SIGNATURE_TYPE_GUID,
-            signature: unique,
-            kind: PartitionKind::Gpt(GptPartition {
+        // `start <= end < num_blocks`, so the length is at least 1 and the end fits.
+        if let Some(p) = Partition::new(
+            index as u32 + 1,
+            start,
+            end - start + 1,
+            PartitionKind::Gpt(GptPartition {
                 type_guid,
                 unique_guid: Guid(unique),
                 attributes: le64(raw, 48),
                 raw_name,
             }),
-        });
+        ) {
+            candidates.push(p);
+        }
     }
 
     // As edk2: both members of an overlapping pair are dropped, since neither can be trusted.
@@ -148,7 +148,7 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(disk: &mut D) -> Result<PartitionTable
     for i in 0..candidates.len() {
         for j in i + 1..candidates.len() {
             let (a, b) = (&candidates[i], &candidates[j]);
-            if a.start_lba <= b.end_lba() && b.start_lba <= a.end_lba() {
+            if a.start_lba() <= b.end_lba() && b.start_lba() <= a.end_lba() {
                 overlapping[i] = true;
                 overlapping[j] = true;
             }
