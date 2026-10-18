@@ -478,7 +478,10 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 if active && expect == 0 && name::lfn_checksum(&raw.name()) == csum {
                     let all = &units[..lfn_count as usize * 13];
                     let len = all.iter().position(|&c| c == 0).unwrap_or(all.len());
-                    if len > 0 {
+                    // Twenty full entries spell 260 units; a name longer than the format
+                    // allows is not a long name (the entry keeps its short one), so every
+                    // name a listing reports is one `open` accepts.
+                    if len > 0 && len <= name::MAX_LONG {
                         long = Some(all[..len].to_vec());
                         first_slot = start;
                     }

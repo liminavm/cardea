@@ -485,3 +485,95 @@ fn over_fragmented_chain_is_refused() {
     let mut b = [0u8; 1];
     assert_eq!(fs.read(&mut f, &mut b).unwrap_err(), Error::Corrupt);
 }
+
+/// Write LFN entry `ord` (with the 0x40 last marker where the caller sets it) carrying 13
+/// units, for the short entry whose checksum is `csum`.
+fn put_lfn(img: &mut [u8], off: usize, ord: u8, units: &[u16; 13], csum: u8) {
+    let e = &mut img[off..off + 32];
+    e.fill(0);
+    e[0] = ord;
+    e[11] = 0x0F;
+    e[13] = csum;
+    let slots: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    for (slot, u) in slots.iter().zip(units) {
+        e[*slot..*slot + 2].copy_from_slice(&u.to_le_bytes());
+    }
+}
+
+fn short_checksum(short: &[u8; 11]) -> u8 {
+    short
+        .iter()
+        .fold(0u8, |sum, &b| sum.rotate_right(1).wrapping_add(b))
+}
+
+/// Twenty full long-name entries with no terminator spell a 260-unit name, longer than any
+/// name the format allows (255). Such an entry keeps only its short name: every name a
+/// listing reports must open again.
+#[test]
+fn over_long_names_fall_back_to_the_short_name() {
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    let g = geometry(&img);
+    let short = *b"LONG    TXT";
+    let csum = short_checksum(&short);
+    for i in 0..20u8 {
+        let ord = 20 - i;
+        let units = [b'a' as u16 + ord as u16; 13];
+        put_lfn(
+            &mut img,
+            g.root_off + i as usize * 32,
+            if i == 0 { ord | 0x40 } else { ord },
+            &units,
+            csum,
+        );
+    }
+    put_entry(&mut img, g.root_off + 20 * 32, &short, 0x20, 0, 0);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let mut root = fs.root();
+    let listed = names(&mut fs, &mut root);
+    assert_eq!(listed, vec!["LONG.TXT"]);
+    for name in &listed {
+        let h = open(&mut fs, &root, name, OpenMode::Read).unwrap();
+        fs.close(h).unwrap();
+    }
+}
+
+/// A chain is walked only as far as the entry addresses: a 512-byte file and a
+/// subdirectory, both at the head of a chain running linearly through a 64 MiB FAT, cost
+/// a few FAT pages to open, read and list, not the whole table.
+#[test]
+fn long_chains_cost_what_the_entry_addresses() {
+    let (mut dev, l) = fat32_sparse(1 << 24, 1);
+    // Clusters 3.. link to their successor, up to the last cluster of the volume.
+    let last = (1u32 << 24) - 64;
+    let mut c = 3u32;
+    let mut chunk = Vec::with_capacity(1 << 20);
+    while c < last {
+        chunk.clear();
+        let end = (c + (1 << 18)).min(last);
+        for n in c..end {
+            chunk.extend_from_slice(&(n + 1).to_le_bytes());
+        }
+        dev.put(l.fat_off + c as u64 * 4, &chunk);
+        c = end;
+    }
+    dev.put(l.fat_off + last as u64 * 4, &0x0FFF_FFFFu32.to_le_bytes());
+    put_entry32(&mut dev, l.data_off, b"SMALL   BIN", 0x20, 3, 512);
+    put_entry32(&mut dev, l.data_off + 32, b"SUBDIR     ", 0x10, 3, 0);
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut root = fs.root();
+    let before = fs.device().reads;
+    let mut f = fs.open(&root, &u("SMALL.BIN"), OpenMode::Read, 0).unwrap();
+    let mut b = [0u8; 512];
+    assert_eq!(fs.read(&mut f, &mut b).unwrap(), 512);
+    fs.close(f).unwrap();
+    let mut infos = Vec::new();
+    while let Some(e) = fs.read_dir(&mut root).unwrap() {
+        infos.push(e);
+    }
+    assert_eq!(infos.len(), 2);
+    assert_eq!(infos[1].physical_size, 4096 * 512);
+    let reads = fs.device().reads - before;
+    // A directory's physical size walks at most a directory's worth of clusters (4096
+    // here, 16 KiB of FAT); the whole table is 131072 sectors.
+    assert!(reads < 1024, "{reads} device reads");
+}
