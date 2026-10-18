@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
-use std::path::PathBuf;
-
 use cardea_partition::{
     BlockRead, ESP_TYPE_GUID, Error, Guid, IoError, MBR_TYPE_GPT, MBR_TYPE_PCAT, MemoryDisk,
     PartitionKind, SIGNATURE_TYPE_GUID, SIGNATURE_TYPE_MBR, TableKind, crc32, scan,
@@ -42,35 +40,19 @@ impl BlockRead for SparseDisk {
     }
 }
 
-fn fixtures_dir() -> PathBuf {
-    std::env::var_os("CARDEA_FIXTURES").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(
-            "/private/tmp/claude-501/-Users-kov-Projects-limina/df036c0c-4ab4-45aa-b348-b1e9c5a7849d/scratchpad/agent-storage",
-        )
-    })
-}
-
-/// The first and last MiB of a 40 GiB Debian disk (GPT, 512-byte blocks).
-fn debian_disk() -> Option<SparseDisk> {
-    let dir = fixtures_dir();
-    let head = std::fs::read(dir.join("debian-head.img")).ok();
-    let tail = std::fs::read(dir.join("debian-tail.img")).ok();
-    match (head, tail) {
-        (Some(head), Some(tail)) => {
-            let size: u64 = 40 << 30;
-            Some(SparseDisk {
-                block_size: 512,
-                num_blocks: size / 512,
-                chunks: vec![(0, head), (size - (1 << 20), tail)],
-            })
-        }
-        _ => {
-            eprintln!(
-                "skipping: debian-head.img / debian-tail.img not found in {} (set CARDEA_FIXTURES)",
-                dir.display()
-            );
-            None
-        }
+/// The first 34 and last 33 blocks of a 40 GiB Debian disk (GPT, 512-byte blocks): the
+/// protective MBR, both headers and both entry arrays, nothing else.
+fn debian_disk() -> SparseDisk {
+    const HEAD: &[u8] = include_bytes!("data/debian-gpt-head.bin");
+    const TAIL: &[u8] = include_bytes!("data/debian-gpt-tail.bin");
+    let size: u64 = 40 << 30;
+    SparseDisk {
+        block_size: 512,
+        num_blocks: size / 512,
+        chunks: vec![
+            (0, HEAD.to_vec()),
+            (size - TAIL.len() as u64, TAIL.to_vec()),
+        ],
     }
 }
 
@@ -122,9 +104,7 @@ fn check_debian(disk: &mut SparseDisk, expect_backup: bool) {
 
 #[test]
 fn debian_gpt() {
-    let Some(mut disk) = debian_disk() else {
-        return;
-    };
+    let mut disk = debian_disk();
     // The primary header's stored CRC, recomputed independently.
     let mut h = disk.chunks[0].1[512..512 + 92].to_vec();
     let stored = u32::from_le_bytes(h[16..20].try_into().unwrap());
@@ -135,17 +115,15 @@ fn debian_gpt() {
 
 #[test]
 fn debian_gpt_falls_back_to_backup() {
-    let Some(mut disk) = debian_disk() else {
-        return;
-    };
+    let mut disk = debian_disk();
     disk.chunks[0].1[512 + 40] ^= 1; // first usable LBA: header CRC now fails
     check_debian(&mut disk, true);
 
-    let mut disk = debian_disk().unwrap();
+    let mut disk = debian_disk();
     disk.chunks[0].1[1024 + 100] ^= 1; // a name byte: entry-array CRC now fails
     check_debian(&mut disk, true);
 
-    let mut disk = debian_disk().unwrap();
+    let mut disk = debian_disk();
     disk.chunks[0].1[512..1024].fill(0);
     let tail = disk.chunks[1].1.len();
     disk.chunks[1].1[tail - 512] ^= 1; // and the backup signature
