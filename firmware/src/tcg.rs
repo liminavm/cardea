@@ -4,19 +4,20 @@
 //! Measured boot: the TPM, its event log and EFI_TCG2_PROTOCOL (TCG EFI Protocol Specification,
 //! revision 1.22).
 //!
-//! The firmware makes the measurements edk2's Tcg2Pei/Tcg2Dxe make on a boot without Secure
-//! Boot, in the same order and with the same event data (cardea-tpm documents the sequence), so
-//! a sealed secret's PCR policy does not care which firmware booted.
+//! Everything that decides what is measured, when, and what a service answers is
+//! `cardea_tpm::tcg2::MeasuredBoot`, tested on the host against the sequence edk2's
+//! Tcg2Pei/Tcg2Dxe make. This module is the boundary: the TIS registers, the buffers, the
+//! variable store, the protocol's entry points (pointers in, slices and an `EFI_STATUS` out) and
+//! the events that drive the phases.
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null_mut};
 
-use cardea_tpm::events::{self as ev, Guid as TGuid};
+use cardea_tpm::events::Guid as TGuid;
+use cardea_tpm::tcg2::{self, Tcg2Error, Variables};
 use cardea_tpm::tis::{Delay, Mmio};
-use cardea_tpm::{
-    Banks, DigestList, EventLog, MultiHasher, PcrIndex, SpecIdParams, StartupType, Tis, Tpm,
-};
+use cardea_tpm::{MeasuredBoot, SpecIdParams, Tis, TisError, Tpm};
 use r_efi::efi::{self, Boolean, Guid, Handle, Status};
 
 use crate::efi::{events, handles, tables};
@@ -39,12 +40,20 @@ pub const FINAL_EVENTS_TABLE_GUID: Guid = Guid::from_fields(
     0x89,
     &[0x86, 0x3b, 0xbe, 0xf8, 0x23, 0x25],
 );
+/// edk2's `gEventExitBootServicesFailedGuid`: signalled when ExitBootServices refuses the
+/// caller's map key, so that the failure is measured (PFP §8.2.4) as edk2 measures it.
+pub const EVENT_GROUP_EXIT_BOOT_SERVICES_FAILED: Guid = Guid::from_fields(
+    0x4f6c5507,
+    0x232f,
+    0x4787,
+    0xb9,
+    0x5e,
+    &[0x72, 0xf8, 0x62, 0x49, 0x0c, 0xb1],
+);
 
+/// edk2's `PcdTcgLogAreaMinLen` and `PcdTcg2FinalLogAreaLen`.
 const LOG_SIZE: usize = 64 * 1024;
 const FINAL_LOG_SIZE: usize = 32 * 1024;
-const FORMAT_TCG_2: u32 = 2;
-const EXTEND_ONLY: u64 = 1;
-const PE_COFF_IMAGE: u64 = 0x10;
 
 struct Regs(u64);
 
@@ -71,97 +80,48 @@ impl Delay for Clock {
     }
 }
 
-struct Tcg {
-    tpm: Tpm<Tis<Regs, Clock>>,
-    log: EventLog<'static>,
-    log_base: u64,
-    active_bitmap: u32,
-    supported_bitmap: u32,
-    manufacturer: u32,
-    max_command: u16,
-    max_response: u16,
-    boots: u32,
-    gpt_measured: bool,
+type Boot = MeasuredBoot<'static, Tis<Regs, Clock>>;
+
+/// The measured boot while boot services last. `None` before the TPM is up, when it is not
+/// there, and after ExitBootServices, when the TPM is the OS's: every service then answers
+/// `EFI_DEVICE_ERROR`, as edk2 does once it has marked the TPM absent.
+static TCG: Global<Option<Boot>> = Global::new(None);
+
+fn with<R>(f: impl FnOnce(&mut Boot) -> R) -> Option<R> {
+    TCG.with(|t| t.as_mut().map(f))
 }
 
-static TCG: Global<Option<Tcg>> = Global::new(None);
-
-impl Tcg {
-    /// HashLogExtendEvent with digests already known. A full log is VOLUME_FULL (the PCR was
-    /// extended), a TPM failure DEVICE_ERROR, as edk2's Tcg2Dxe reports them.
-    fn extend_log(&mut self, pcr: PcrIndex, kind: u32, digests: &DigestList, data: &[u8]) -> bool {
-        self.try_extend_log(pcr, kind, digests, data) == Status::SUCCESS
-    }
-
-    fn try_extend_log(
-        &mut self,
-        pcr: PcrIndex,
-        kind: u32,
-        digests: &DigestList,
-        data: &[u8],
-    ) -> Status {
-        let tpm = &mut self.tpm;
-        let r = self
-            .log
-            .measure_digests(pcr, kind, digests, data, |p, d| tpm.pcr_extend(p, d));
-        match r {
-            Ok(_) => Status::SUCCESS,
-            Err(e) => {
-                println!("cardea: TPM measurement into PCR {pcr} failed: {e:?}");
-                match e {
-                    cardea_tpm::MeasureError::Log(cardea_tpm::LogError::Full) => {
-                        Status::VOLUME_FULL
-                    }
-                    cardea_tpm::MeasureError::Log(cardea_tpm::LogError::MissingDigest) => {
-                        Status::INVALID_PARAMETER
-                    }
-                    cardea_tpm::MeasureError::Log(_) => Status::INVALID_PARAMETER,
-                    cardea_tpm::MeasureError::Extend(_) => Status::DEVICE_ERROR,
-                }
-            }
-        }
-    }
-
-    fn measure(&mut self, pcr: PcrIndex, kind: u32, data: &[u8]) -> bool {
-        let digests = DigestList::hash(self.log.banks(), data);
-        self.extend_log(pcr, kind, &digests, data)
-    }
-
-    fn action(&mut self, pcr: PcrIndex, text: &str) {
-        self.measure(pcr, ev::EV_EFI_ACTION, text.as_bytes());
-    }
-
-    fn variable(&mut self, pcr: PcrIndex, kind: u32, vendor: &TGuid, name: &[u16], data: &[u8]) {
-        let event = ev::uefi_variable_data(vendor, name, data);
-        // EV_EFI_VARIABLE_BOOT hashes the variable's contents; the others the whole event.
-        let hashed: &[u8] = if kind == ev::EV_EFI_VARIABLE_BOOT {
-            data
-        } else {
-            &event
-        };
-        let digests = DigestList::hash(self.log.banks(), hashed);
-        self.extend_log(pcr, kind, &digests, &event);
+/// The one place a refusal becomes an `EFI_STATUS`.
+fn status(e: &Tcg2Error<TisError>) -> Status {
+    match e.status() {
+        tcg2::Status::InvalidParameter => Status::INVALID_PARAMETER,
+        tcg2::Status::DeviceError => Status::DEVICE_ERROR,
+        tcg2::Status::VolumeFull => Status::VOLUME_FULL,
+        tcg2::Status::Unsupported => Status::UNSUPPORTED,
+        tcg2::Status::BufferTooSmall => Status::BUFFER_TOO_SMALL,
     }
 }
 
-fn efi_guid(g: &TGuid) -> Guid {
-    let b = g.0;
-    Guid::from_fields(
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        u16::from_le_bytes([b[4], b[5]]),
-        u16::from_le_bytes([b[6], b[7]]),
-        b[8],
-        b[9],
-        &[b[10], b[11], b[12], b[13], b[14], b[15]],
-    )
+/// The variable store, as the measurements read it.
+struct FirmwareVars;
+
+impl Variables for FirmwareVars {
+    fn read(&mut self, vendor: &TGuid, name: &[u16]) -> Option<Vec<u8>> {
+        let b = vendor.0;
+        let guid = Guid::from_fields(
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u16::from_le_bytes([b[4], b[5]]),
+            u16::from_le_bytes([b[6], b[7]]),
+            b[8],
+            b[9],
+            &[b[10], b[11], b[12], b[13], b[14], b[15]],
+        );
+        vars::read(&alloc::string::String::from_utf16_lossy(name), &guid)
+    }
 }
 
-fn name_of(n: &[u16]) -> alloc::string::String {
-    alloc::string::String::from_utf16_lossy(n)
-}
-
-/// Bring the TPM up and make the platform measurements. Leaves the firmware without
-/// EFI_TCG2_PROTOCOL (an unmeasured boot) if anything fails.
+/// Bring the TPM up and make the platform's measurements (PCR 0). Leaves the firmware without
+/// EFI_TCG2_PROTOCOL (an unmeasured boot) if the TPM cannot be brought up.
 pub fn init(base: u64, firmware: &[u8]) {
     let mut tpm = Tpm::new(Tis::new(Regs(base), Clock));
     if !tpm.transport().is_present() {
@@ -172,21 +132,6 @@ pub fn init(base: u64, firmware: &[u8]) {
         println!("cardea: TPM locality: {e:?}");
         return;
     }
-    if let Err(e) = tpm.startup(StartupType::Clear) {
-        println!("cardea: TPM2_Startup: {e:?}");
-        return;
-    }
-    let _ = tpm.self_test(false);
-    let Ok(banks) = tpm.pcr_banks() else {
-        println!("cardea: the TPM did not report its PCR banks");
-        return;
-    };
-    if banks.active.is_empty() {
-        println!("cardea: the TPM has no PCR bank the firmware can extend");
-        return;
-    }
-    let manufacturer = tpm.manufacturer_id().unwrap_or(0);
-    let (max_command, max_response) = tpm.max_command_response_size().unwrap_or((4096, 4096));
     let Ok(log_base) = mem::allocate_pages(
         efi::ALLOCATE_ANY_PAGES,
         efi::BOOT_SERVICES_DATA,
@@ -203,72 +148,32 @@ pub fn init(base: u64, firmware: &[u8]) {
     ) else {
         return;
     };
-    let log_buf = unsafe { core::slice::from_raw_parts_mut(log_base as *mut u8, LOG_SIZE) };
-    let final_buf =
-        unsafe { core::slice::from_raw_parts_mut(final_base as *mut u8, FINAL_LOG_SIZE) };
-    let Ok(log) = EventLog::new(
-        log_buf,
-        Some(final_buf),
-        banks.active,
-        SpecIdParams::default(),
-    ) else {
-        return;
+    // SAFETY: both ranges were just allocated for this purpose, are never freed (the OS reads
+    // the final table from its configuration table after boot services end), and nothing else
+    // holds a reference to them: the slices live as long as the firmware.
+    let (log_buf, final_buf) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(log_base as *mut u8, LOG_SIZE),
+            core::slice::from_raw_parts_mut(final_base as *mut u8, FINAL_LOG_SIZE),
+        )
     };
-    let mut t = Tcg {
-        tpm,
-        log,
-        log_base,
-        active_bitmap: banks.active.bitmap(),
-        supported_bitmap: banks.supported.bitmap(),
-        manufacturer,
-        max_command: max_command.min(u16::MAX as u32) as u16,
-        max_response: max_response.min(u16::MAX as u32) as u16,
-        boots: 0,
-        gpt_measured: false,
+    let mut boot = match MeasuredBoot::start(tpm, log_buf, Some(final_buf), SpecIdParams::default())
+    {
+        Ok(b) => b,
+        Err(e) => {
+            println!("cardea: TPM bring-up failed: {e:?}");
+            return;
+        }
     };
-    // PEI: the firmware's version and its image.
-    let version = ev::crtm_version(&[]);
-    t.measure(PcrIndex::literal(0), ev::EV_S_CRTM_VERSION, &version);
-    let blob = ev::platform_firmware_blob(firmware.as_ptr() as u64, firmware.len() as u64);
-    let digests = DigestList::hash(t.log.banks(), firmware);
-    t.extend_log(
-        PcrIndex::literal(0),
-        ev::EV_EFI_PLATFORM_FIRMWARE_BLOB,
-        &digests,
-        &blob,
-    );
-    // DXE: the Secure Boot policy, then the separator for PCR 7.
-    for (vendor, name) in [
-        (&ev::EFI_GLOBAL_VARIABLE, &ev::var::SECURE_BOOT[..]),
-        (&ev::EFI_GLOBAL_VARIABLE, &ev::var::PK[..]),
-        (&ev::EFI_GLOBAL_VARIABLE, &ev::var::KEK[..]),
-        (&ev::EFI_IMAGE_SECURITY_DATABASE, &ev::var::DB[..]),
-        (&ev::EFI_IMAGE_SECURITY_DATABASE, &ev::var::DBX[..]),
-    ] {
-        let data = vars::read(&name_of(name), &efi_guid(vendor)).unwrap_or_default();
-        t.variable(
-            PcrIndex::literal(7),
-            ev::EV_EFI_VARIABLE_DRIVER_CONFIG,
-            vendor,
-            name,
-            &data,
-        );
+    let unhashable = boot.unhashable_active_banks();
+    if unhashable != 0 {
+        // edk2 would reallocate the banks and reset; this firmware extends the banks it can.
+        println!("cardea: TPM has active PCR banks the firmware cannot extend: {unhashable:#x}");
     }
-    if let Some(data) = vars::read("dbt", &efi_guid(&ev::EFI_IMAGE_SECURITY_DATABASE)) {
-        t.variable(
-            PcrIndex::literal(7),
-            ev::EV_EFI_VARIABLE_DRIVER_CONFIG,
-            &ev::EFI_IMAGE_SECURITY_DATABASE,
-            &ev::var::DBT,
-            &data,
-        );
+    if let Err(e) = boot.measure_platform(&[], firmware, firmware.as_ptr() as u64) {
+        println!("cardea: platform measurement failed: {e}");
     }
-    t.measure(
-        PcrIndex::literal(7),
-        ev::EV_SEPARATOR,
-        &ev::separator(false),
-    );
-    TCG.set(Some(t));
+    TCG.set(Some(boot));
 
     let mut h: Handle = null_mut();
     let _ = handles::install_many(
@@ -283,110 +188,72 @@ pub fn init(base: u64, firmware: &[u8]) {
         null_mut(),
         Some(efi::EVENT_GROUP_EXIT_BOOT_SERVICES),
     );
-    crate::debug!("cardea: TPM up, PCR banks {:#x}", banks.active.bitmap());
+    let _ = events::create(
+        efi::EVT_NOTIFY_SIGNAL,
+        efi::TPL_NOTIFY,
+        Some(on_exit_boot_services_failed),
+        null_mut(),
+        Some(EVENT_GROUP_EXIT_BOOT_SERVICES_FAILED),
+    );
+    crate::debug!(
+        "cardea: TPM up, PCR banks {:#x}",
+        with(|t| t.active_pcr_banks()).unwrap_or(0)
+    );
 }
 
-fn with<R>(f: impl FnOnce(&mut Tcg) -> R) -> Option<R> {
-    TCG.with(|t| t.as_mut().map(f))
+/// The Secure Boot policy (PCR 7), once the variables the OS will read exist.
+pub fn secure_boot_policy() {
+    if let Some(Err(e)) = with(|t| t.secure_boot_policy(&mut FirmwareVars)) {
+        println!("cardea: Secure Boot policy measurement failed: {e}");
+    }
 }
 
-/// Each time a boot option is about to start: at the first, the boot variables, the call and
-/// the separators of PCRs 0-6; later, the return from the previous one and the next call.
+/// Before each boot option is loaded: the boot variables, the call and the separators of
+/// PCRs 0-6 at the first; the return from the previous option and the next call later.
 pub fn ready_to_boot() {
-    with(|t| {
-        t.boots += 1;
-        if t.boots > 1 {
-            t.action(
-                PcrIndex::literal(4),
-                ev::action::RETURNING_FROM_EFI_APPLICATION,
-            );
-            t.action(PcrIndex::literal(4), ev::action::CALLING_EFI_APPLICATION);
-            return;
-        }
-        let global = efi_guid(&ev::EFI_GLOBAL_VARIABLE);
-        if let Some(order) = vars::read("BootOrder", &global) {
-            t.variable(
-                PcrIndex::literal(1),
-                ev::EV_EFI_VARIABLE_BOOT,
-                &ev::EFI_GLOBAL_VARIABLE,
-                &ev::var::BOOT_ORDER,
-                &order,
-            );
-            for n in order
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-            {
-                let name = ev::boot_option_name(n);
-                if let Some(data) = vars::read(&name_of(&name), &global) {
-                    t.variable(
-                        PcrIndex::literal(1),
-                        ev::EV_EFI_VARIABLE_BOOT,
-                        &ev::EFI_GLOBAL_VARIABLE,
-                        &name,
-                        &data,
-                    );
-                }
-            }
-        }
-        t.action(PcrIndex::literal(4), ev::action::CALLING_EFI_APPLICATION);
-        for pcr in 0..=6 {
-            t.measure(
-                PcrIndex::literal(pcr),
-                ev::EV_SEPARATOR,
-                &ev::separator(false),
-            );
-        }
-    });
+    if let Some(Err(e)) = with(|t| t.ready_to_boot(&mut FirmwareVars)) {
+        println!("cardea: ReadyToBoot measurement failed: {e}");
+    }
 }
 
 /// The GPT of the disk the first image comes from (PCR 5), once per boot. `header` is the
-/// partition table header block and `entries` the entry array.
+/// partition table header block and `entries` the entry array. A read before a boot option
+/// runs is not that disk: the measurement waits for the next.
 pub fn measure_gpt(header: &[u8], entries: &[u8]) {
-    with(|t| {
-        if t.gpt_measured {
-            return;
-        }
-        t.gpt_measured = true;
-        if let Ok(data) = ev::gpt_event(header, entries) {
-            t.measure(PcrIndex::literal(5), ev::EV_EFI_GPT_EVENT, &data);
-        }
-    });
+    match with(|t| t.measure_gpt(header, entries)) {
+        Some(Err(Tcg2Error::OutOfOrder(_))) | Some(Ok(())) | None => {}
+        Some(Err(e)) => println!("cardea: GPT measurement failed: {e}"),
+    }
 }
 
-/// An image LoadImage is about to start: `file` as read, its full device path, and its PE
-/// subsystem. The digest is the PE Authenticode hash.
-pub fn measure_image(file: &[u8], path: &[u8], subsystem: u16) {
-    with(|t| {
-        let mut h = MultiHasher::new(t.log.banks());
-        let Some(link_base) = crate::peload::authenticode(file, &mut |d| h.update(d)) else {
-            return;
-        };
-        let digests = h.finalize();
-        let (pcr, kind) = match subsystem {
-            10 => (PcrIndex::literal(4), ev::EV_EFI_BOOT_SERVICES_APPLICATION),
-            11 => (PcrIndex::literal(2), ev::EV_EFI_BOOT_SERVICES_DRIVER),
-            12 => (PcrIndex::literal(2), ev::EV_EFI_RUNTIME_SERVICES_DRIVER),
-            _ => return,
-        };
-        let data = ev::image_load_event(file.as_ptr() as u64, file.len() as u64, link_base, path);
-        t.extend_log(pcr, kind, &digests, &data);
-    });
+/// An image LoadImage is about to load: `file` as read and its full device path. An image that
+/// cannot be measured must not be loaded: the status LoadImage then fails with.
+pub fn measure_image(file: &[u8], path: &[u8]) -> Result<(), Status> {
+    match with(|t| t.measure_image(file, path)) {
+        None | Some(Ok(())) => Ok(()),
+        Some(Err(e)) => {
+            println!("cardea: image not loaded, its measurement failed: {e}");
+            Err(status(&e))
+        }
+    }
 }
 
 extern "efiapi" fn on_exit_boot_services(_e: efi::Event, _c: *mut c_void) {
-    with(|t| {
-        t.action(
-            PcrIndex::literal(5),
-            ev::action::EXIT_BOOT_SERVICES_INVOCATION,
-        );
-        t.action(
-            PcrIndex::literal(5),
-            ev::action::EXIT_BOOT_SERVICES_SUCCEEDED,
-        );
-        t.tpm.transport().relinquish_locality();
-    });
+    // Boot services are over: the state leaves the firmware for good, and every service from
+    // here on finds no TPM.
+    let Some(mut boot) = TCG.with(Option::take) else {
+        return;
+    };
+    if let Err(e) = boot.exit_boot_services(true) {
+        println!("cardea: ExitBootServices measurement failed: {e}");
+    }
+    boot.tpm().transport().relinquish_locality();
+}
+
+extern "efiapi" fn on_exit_boot_services_failed(_e: efi::Event, _c: *mut c_void) {
+    if let Some(Err(e)) = with(|t| t.exit_boot_services(false)) {
+        println!("cardea: ExitBootServices failure measurement failed: {e}");
+    }
 }
 
 // EFI_TCG2_PROTOCOL.
@@ -416,71 +283,60 @@ static mut PROTOCOL: Protocol = Protocol {
     get_result_of_set_active_pcr_banks,
 };
 
-/// EFI_TCG2_BOOT_SERVICE_CAPABILITY (packed): 1.1 is 30 bytes, 1.0 stops before
-/// NumberOfPCRBanks at 22.
-const CAP_SIZE: usize = 30;
-const CAP_SIZE_1_0: usize = 22;
-
-unsafe extern "efiapi" fn get_capability(_this: *mut Protocol, cap: *mut u8) -> Status {
-    if cap.is_null() {
+unsafe extern "efiapi" fn get_capability(this: *mut Protocol, cap: *mut u8) -> Status {
+    if this.is_null() || cap.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    let given = unsafe { *cap } as usize;
-    let Some(c) = with(|t| {
-        let mut c = [0u8; CAP_SIZE];
-        c[0] = CAP_SIZE as u8;
-        c[1..3].copy_from_slice(&[1, 1]);
-        c[3..5].copy_from_slice(&[1, 1]);
-        c[5..9].copy_from_slice(&t.supported_bitmap.to_le_bytes());
-        c[9..13].copy_from_slice(&FORMAT_TCG_2.to_le_bytes());
-        c[13] = 1;
-        c[14..16].copy_from_slice(&t.max_command.to_le_bytes());
-        c[16..18].copy_from_slice(&t.max_response.to_le_bytes());
-        c[18..22].copy_from_slice(&t.manufacturer.to_le_bytes());
-        c[22..26]
-            .copy_from_slice(&(Banks::from_bitmap(t.supported_bitmap).len() as u32).to_le_bytes());
-        c[26..30].copy_from_slice(&t.active_bitmap.to_le_bytes());
-        c
-    }) else {
-        return Status::DEVICE_ERROR;
-    };
-    let n = if given >= CAP_SIZE {
-        CAP_SIZE
-    } else if given >= CAP_SIZE_1_0 {
-        CAP_SIZE_1_0
-    } else {
-        unsafe { *cap = CAP_SIZE as u8 };
-        return Status::BUFFER_TOO_SMALL;
-    };
-    unsafe {
-        core::ptr::copy_nonoverlapping(c.as_ptr(), cap, n);
-        *cap = n as u8;
+    // SAFETY: `cap` is non-null and the caller's word for an EFI_TCG2_BOOT_SERVICE_CAPABILITY,
+    // whose first byte is its size.
+    let given = unsafe { *cap };
+    match with(|t| t.capability().to_bytes(given)) {
+        None => Status::DEVICE_ERROR,
+        Some(Err(needed)) => {
+            // SAFETY: as above.
+            unsafe { *cap = needed };
+            Status::BUFFER_TOO_SMALL
+        }
+        Some(Ok((bytes, n))) => {
+            // SAFETY: the caller said its structure holds `given` bytes, and `n <= given`.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), cap, n) };
+            Status::SUCCESS
+        }
     }
-    Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn get_event_log(
-    _this: *mut Protocol,
+    this: *mut Protocol,
     format: u32,
     location: *mut u64,
     last: *mut u64,
     truncated: *mut Boolean,
 ) -> Status {
-    if format != FORMAT_TCG_2 {
+    if this.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    let Some((base, last_off, trunc)) = with(|t| {
-        t.log.mark_retrieved();
-        (t.log_base, t.log.last_event_offset(), t.log.truncated())
-    }) else {
-        return Status::DEVICE_ERROR;
+    let r = with(|t| {
+        t.event_log(format).map(|i| {
+            (
+                i.log.as_ptr() as u64,
+                i.last_event_offset as u64,
+                i.truncated,
+            )
+        })
+    });
+    let (base, last_off, trunc) = match r {
+        None => return Status::DEVICE_ERROR,
+        Some(Err(e)) => return status(&e),
+        Some(Ok(v)) => v,
     };
+    // SAFETY: each out pointer is written only when the caller gave one; they are the
+    // caller's word.
     unsafe {
         if !location.is_null() {
             *location = base;
         }
         if !last.is_null() {
-            *last = base + last_off as u64;
+            *last = base + last_off;
         }
         if !truncated.is_null() {
             *truncated = trunc.into();
@@ -490,76 +346,68 @@ unsafe extern "efiapi" fn get_event_log(
 }
 
 unsafe extern "efiapi" fn hash_log_extend_event(
-    _this: *mut Protocol,
+    this: *mut Protocol,
     flags: u64,
     data: u64,
     len: u64,
     event: *const u8,
 ) -> Status {
-    if event.is_null() || (data == 0 && len != 0) {
+    if this.is_null() || event.is_null() {
         return Status::INVALID_PARAMETER;
     }
+    // SAFETY: `event` is non-null and the caller's word for an EFI_TCG2_EVENT, which starts
+    // with its size. Its header is read whatever that size says, as edk2 reads it, so the
+    // slice covers at least the header.
     let size = unsafe { core::ptr::read_unaligned(event as *const u32) } as usize;
-    let header_size = unsafe { core::ptr::read_unaligned(event.add(4) as *const u32) } as usize;
-    if header_size != 14 || size < 4 + header_size {
-        return Status::INVALID_PARAMETER;
-    }
-    let pcr = unsafe { core::ptr::read_unaligned(event.add(10) as *const u32) };
-    let kind = unsafe { core::ptr::read_unaligned(event.add(14) as *const u32) };
-    let Some(pcr) = PcrIndex::new(pcr) else {
-        return Status::INVALID_PARAMETER;
+    let event = unsafe { core::slice::from_raw_parts(event, size.max(tcg2::EVENT_HEADER_SIZE)) };
+    // SAFETY: a zero DataToHash is "no data", never a slice; otherwise the address and length
+    // are the caller's word.
+    let data = if data == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(data as *const u8, len as usize) })
     };
-    let event_data = unsafe { core::slice::from_raw_parts(event.add(18), size - 18) };
-    let to_hash = unsafe { core::slice::from_raw_parts(data as *const u8, len as usize) };
-    let ok = with(|t| {
-        let digests = if flags & PE_COFF_IMAGE != 0 {
-            let mut h = MultiHasher::new(t.log.banks());
-            crate::peload::authenticode(to_hash, &mut |d| h.update(d))?;
-            h.finalize()
-        } else {
-            DigestList::hash(t.log.banks(), to_hash)
-        };
-        if flags & EXTEND_ONLY != 0 {
-            return Some(if t.tpm.pcr_extend(pcr, &digests).is_ok() {
-                Status::SUCCESS
-            } else {
-                Status::DEVICE_ERROR
-            });
+    match with(|t| t.hash_log_extend_event(flags, data, event)) {
+        None => Status::DEVICE_ERROR,
+        Some(Err(e)) => {
+            println!("cardea: HashLogExtendEvent failed: {e}");
+            status(&e)
         }
-        Some(t.try_extend_log(pcr, kind, &digests, event_data))
-    })
-    .flatten();
-    ok.unwrap_or(Status::UNSUPPORTED)
+        Some(Ok(())) => Status::SUCCESS,
+    }
 }
 
 unsafe extern "efiapi" fn submit_command(
-    _this: *mut Protocol,
+    this: *mut Protocol,
     in_size: u32,
     input: *const u8,
     out_size: u32,
     output: *mut u8,
 ) -> Status {
-    if input.is_null() || output.is_null() {
+    if this.is_null() || input.is_null() || output.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    if with(|t| in_size > t.max_command as u32).unwrap_or(true) {
-        return Status::INVALID_PARAMETER;
-    }
-    let cmd = unsafe { core::slice::from_raw_parts(input, in_size as usize) };
-    let rsp = unsafe { core::slice::from_raw_parts_mut(output, out_size as usize) };
-    match with(|t| t.tpm.submit_command(cmd, rsp).is_ok()) {
-        Some(true) => Status::SUCCESS,
-        Some(false) => Status::DEVICE_ERROR,
+    // SAFETY: both pointers are non-null and, with their sizes, the caller's word.
+    let (cmd, rsp) = unsafe {
+        (
+            core::slice::from_raw_parts(input, in_size as usize),
+            core::slice::from_raw_parts_mut(output, out_size as usize),
+        )
+    };
+    match with(|t| t.submit_command(cmd, rsp)) {
         None => Status::DEVICE_ERROR,
+        Some(Err(e)) => status(&e),
+        Some(Ok(_)) => Status::SUCCESS,
     }
 }
 
-unsafe extern "efiapi" fn get_active_pcr_banks(_this: *mut Protocol, banks: *mut u32) -> Status {
-    if banks.is_null() {
+unsafe extern "efiapi" fn get_active_pcr_banks(this: *mut Protocol, banks: *mut u32) -> Status {
+    if this.is_null() || banks.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    match with(|t| t.active_bitmap) {
+    match with(|t| t.active_pcr_banks()) {
         Some(b) => {
+            // SAFETY: `banks` is non-null and the caller's word.
             unsafe { *banks = b };
             Status::SUCCESS
         }
@@ -567,19 +415,28 @@ unsafe extern "efiapi" fn get_active_pcr_banks(_this: *mut Protocol, banks: *mut
     }
 }
 
-unsafe extern "efiapi" fn set_active_pcr_banks(_this: *mut Protocol, _banks: u32) -> Status {
-    Status::UNSUPPORTED
+unsafe extern "efiapi" fn set_active_pcr_banks(this: *mut Protocol, banks: u32) -> Status {
+    if this.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    match with(|t| t.set_active_pcr_banks(banks)) {
+        Some(e) => status(&e),
+        None => Status::DEVICE_ERROR,
+    }
 }
 
 unsafe extern "efiapi" fn get_result_of_set_active_pcr_banks(
-    _this: *mut Protocol,
-    _present: *mut u32,
-    _response: *mut u32,
+    this: *mut Protocol,
+    present: *mut u32,
+    response: *mut u32,
 ) -> Status {
+    if this.is_null() || present.is_null() || response.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
     Status::UNSUPPORTED
 }
 
 /// Collected for the debug dump: the log as written.
 pub fn log_bytes() -> Option<Vec<u8>> {
-    with(|t| t.log.as_bytes().to_vec())
+    with(|t| t.log().as_bytes().to_vec())
 }

@@ -193,6 +193,8 @@ pub fn load(
     full: &[u8],
     consumed: usize,
 ) -> Result<Handle, Status> {
+    // An image that cannot be measured is not loaded (edk2's DxeTpm2MeasureBootHandler).
+    crate::tcg::measure_image(bytes, full)?;
     let loaded = peload::load(bytes)?;
     let rest = if full.is_empty() {
         devpath::DevicePath::new()
@@ -235,7 +237,6 @@ pub fn load(
         ));
     }
     handles::install_many(&mut h, &protos)?;
-    crate::tcg::measure_image(bytes, full, loaded.subsystem);
     IMAGES.with(|v| {
         v.push(Image {
             handle: h,

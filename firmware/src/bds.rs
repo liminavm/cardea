@@ -119,6 +119,11 @@ fn names_a_file(path: &[u8]) -> bool {
 
 /// Load and start one image. Returns only if the image could not be loaded or returned.
 fn launch(path: &[u8], options: &[u8], description: &str) -> Status {
+    // ReadyToBoot comes before the image is loaded (edk2's EfiBootManagerBoot): its
+    // measurements precede the image's in PCR 4, and the GPT's in PCR 5.
+    tcg::ready_to_boot();
+    events::signal_group(&efi::EVENT_GROUP_READY_TO_BOOT);
+    events::signal_group(&efi::EVENT_GROUP_AFTER_READY_TO_BOOT);
     let mut handle: Handle = null_mut();
     let s = unsafe {
         image::load_image(
@@ -144,9 +149,6 @@ fn launch(path: &[u8], options: &[u8], description: &str) -> Status {
             (*li).load_options_size = opts.len() as u32;
         }
     }
-    tcg::ready_to_boot();
-    events::signal_group(&efi::EVENT_GROUP_READY_TO_BOOT);
-    events::signal_group(&efi::EVENT_GROUP_AFTER_READY_TO_BOOT);
     println!("cardea: booting {description}");
     let s = unsafe { image::start_image(handle, null_mut(), null_mut()) };
     println!("cardea: {description} returned {:#x}", s.as_usize());
@@ -219,6 +221,8 @@ fn publish_globals() {
 
 pub fn boot() -> ! {
     publish_globals();
+    // Measured once the variables exist, so PCR 7 describes what the OS reads back.
+    tcg::secure_boot_policy();
     loop {
         if let Some(next) = vars::read("BootNext", &efi::GLOBAL_VARIABLE) {
             vars::delete("BootNext", &efi::GLOBAL_VARIABLE);
