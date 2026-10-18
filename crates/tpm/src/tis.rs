@@ -15,7 +15,7 @@
 //! does not guarantee, so it drives QEMU's `tpm-tis-device` and hardware alike. Cancellation
 //! (`commandCancel`) and interrupts are not implemented.
 
-use crate::Transport;
+use crate::{Transport, TransportError, TransportFailure};
 
 /// Register offsets within a locality's 4 KiB window.
 pub mod reg {
@@ -113,6 +113,17 @@ pub enum TisError {
     /// The response does not fit the caller's buffer. The TPM was returned to idle and the
     /// response is lost.
     ResponseTooLarge { size: usize },
+}
+
+impl TransportError for TisError {
+    fn failure(&self) -> TransportFailure {
+        match self {
+            TisError::InvalidCommand => TransportFailure::InvalidCommand,
+            TisError::ResponseTooLarge { .. } => TransportFailure::ResponseTooLarge,
+            TisError::CommandNotAccepted => TransportFailure::CommandNotAccepted,
+            _ => TransportFailure::Device,
+        }
+    }
 }
 
 impl core::fmt::Display for TisError {
