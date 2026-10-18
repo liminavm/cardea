@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 PROFILE="${PROFILE:-release}"
 flags=()
 [ "$PROFILE" = release ] && flags=(--release)
-cargo build -p cardea --target aarch64-unknown-none "${flags[@]}"
+cargo build -p cardea --target aarch64-unknown-none ${flags[@]+"${flags[@]}"}
 elf="target/aarch64-unknown-none/$PROFILE/cardea"
 objcopy="$(find "$(rustc --print sysroot)" -name llvm-objcopy -type f | head -n 1)"
 mkdir -p out
