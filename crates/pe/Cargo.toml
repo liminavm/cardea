@@ -9,3 +9,6 @@ publish.workspace = true
 
 [dependencies]
 sha2.workspace = true
+
+[dev-dependencies]
+sha1.workspace = true

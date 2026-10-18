@@ -72,6 +72,7 @@ version = "0.1.0"
 name = "cardea-pe"
 version = "0.1.0"
 dependencies = [
+ "sha1",
  "sha2",
 ]
 
