@@ -11,6 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 cardea-pe = { path = "../crates/pe" }
+cardea-virtqueue = { path = "../crates/virtqueue" }
 sha2 = { version = "0.11.1", default-features = false }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
@@ -21,6 +22,13 @@ members = ["."]
 [[bin]]
 name = "pe_image"
 path = "fuzz_targets/pe_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "virtqueue_device"
+path = "fuzz_targets/virtqueue_device.rs"
 test = false
 doc = false
 bench = false

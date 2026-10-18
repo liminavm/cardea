@@ -7,6 +7,7 @@ members = [
     "crates/pe",
     "crates/tpm",
     "crates/varstore",
+    "crates/virtqueue",
     "firmware",
 ]
 # The firmware only builds for aarch64-unknown-none (`scripts/build.sh`); everything else is a
@@ -18,6 +19,7 @@ default-members = [
     "crates/pe",
     "crates/tpm",
     "crates/varstore",
+    "crates/virtqueue",
 ]
 
 [workspace.package]
@@ -35,6 +37,7 @@ cardea-partition = { path = "crates/partition" }
 cardea-pe = { path = "crates/pe" }
 cardea-tpm = { path = "crates/tpm" }
 cardea-varstore = { path = "crates/varstore" }
+cardea-virtqueue = { path = "crates/virtqueue" }
 fdt = "0.1.5"
 r-efi = "7.1.0"
 sha1 = { version = "0.11.0", default-features = false }

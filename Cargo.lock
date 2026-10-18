@@ -50,6 +50,7 @@ dependencies = [
  "cardea-pe",
  "cardea-tpm",
  "cardea-varstore",
+ "cardea-virtqueue",
  "fdt",
  "r-efi",
  "sha2",
@@ -87,6 +88,10 @@ dependencies = [
 
 [[package]]
 name = "cardea-varstore"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-virtqueue"
 version = "0.1.0"
 
 [[package]]

@@ -377,7 +377,8 @@ pub fn add_virtio(blk: VirtioBlk) -> *mut BlockDevice {
 pub fn shutdown() {
     DEVICES.with(|v| {
         for &d in v.iter() {
-            if let Backend::Virtio(b) = unsafe { &(*d).backend } {
+            // SAFETY: every pointer in DEVICES is a leaked Box that lives for the boot.
+            if let Backend::Virtio(b) = unsafe { &mut (*d).backend } {
                 b.shutdown();
             }
         }

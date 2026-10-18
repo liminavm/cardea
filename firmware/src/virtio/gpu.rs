@@ -137,7 +137,6 @@ struct Flush {
 }
 
 pub struct Gpu {
-    transport: Transport,
     queue: Queue,
     modes: Vec<(u32, u32)>,
     pub width: u32,
@@ -156,13 +155,12 @@ struct Gop {
 }
 
 static GPU: Global<Option<Gpu>> = Global::new(None);
-static mut GOP: *mut Gop = null_mut();
 
 impl Gpu {
     fn command<T>(&mut self, cmd: &T) -> bool {
         let mut resp = Header::default();
         self.queue
-            .request(&[Buf::out(cmd), Buf::inp(&mut resp)])
+            .request(&[Buf::device_reads(cmd), Buf::device_writes(&mut resp)])
             .is_ok()
             && resp.kind == RESP_OK_NODATA
     }
@@ -174,7 +172,7 @@ impl Gpu {
             modes: [DisplayOne::default(); 16],
         };
         self.queue
-            .request(&[Buf::out(&cmd), Buf::inp(&mut info)])
+            .request(&[Buf::device_reads(&cmd), Buf::device_writes(&mut info)])
             .ok()?;
         if info.hdr.kind != RESP_OK_DISPLAY_INFO {
             return None;
@@ -454,12 +452,12 @@ pub fn add(t: Transport) {
     if GPU.with(|g| g.is_some()) || t.negotiate(0).is_none() {
         return;
     }
-    let Some(queue) = t.queue(0, 8) else {
+    let Some(queue) = t.queue(0, 2, 8) else {
+        t.reset();
         return;
     };
     t.driver_ok();
     let mut g = Gpu {
-        transport: t,
         queue,
         modes: Vec::new(),
         width: 0,
@@ -502,7 +500,6 @@ pub fn add(t: Transport) {
         update_mode_info(gop, 0, &g);
         gop.mode.info = &mut gop.info;
         gop.proto.mode = &mut gop.mode;
-        GOP = gp;
     }
     GPU.set(Some(g));
     let mut h: Handle = null_mut();
@@ -520,9 +517,8 @@ pub fn add(t: Transport) {
 /// Reset the device so the OS driver finds it fresh.
 pub fn shutdown() {
     GPU.with(|g| {
-        if let Some(g) = g {
-            g.transport.reset();
-            g.live = false;
+        if let Some(g) = g.take() {
+            g.queue.shutdown();
         }
     });
 }

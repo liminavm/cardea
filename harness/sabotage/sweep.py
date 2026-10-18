@@ -55,6 +55,41 @@ SABOTAGES = [
         '    let end = off.checked_add(3).ok_or(Error::Truncated)?;\n    let b = data.get(off..end + 1)',
         'kani:cardea-pe:proofs::readers_stay_inside_the_buffer',
     ),
+    (
+        'a used entry may name a descriptor the device does not hold',
+        'crates/virtqueue/src/lib.rs',
+        '    if id >= size || !outstanding {',
+        '    if id >= size {',
+        'cardea-virtqueue:a_device_completing_a_buffer_it_does_not_hold_is_malformed',
+    ),
+    (
+        'a used length may exceed the bytes the device could write',
+        'crates/virtqueue/src/lib.rs',
+        '    if len > writable {',
+        '    if len > writable.saturating_add(1) {',
+        'kani:cardea-virtqueue:proofs::used_entries_are_accepted_only_when_sound',
+    ),
+    (
+        'a request that timed out may leave the queue live',
+        'crates/virtqueue/src/lib.rs',
+        '                return Err(self.kill(dev, Error::Timeout));',
+        '                return Err(Error::Timeout);',
+        'cardea-virtqueue:a_timeout_resets_the_device_and_kills_the_queue',
+    ),
+    (
+        'a device may offer fewer descriptors than one request needs',
+        'crates/virtqueue/src/lib.rs',
+        '        (n >= min).then(|| Layout::for_size(n)).flatten()',
+        '        Layout::for_size(n)',
+        'cardea-virtqueue:pick_rounds_down_and_requires_the_minimum',
+    ),
+    (
+        'the device may complete a descriptor twice',
+        'crates/virtqueue/src/lib.rs',
+        '        self.set_held(id, false);\n        Ok(Some((id, len)))',
+        '        Ok(Some((id, len)))',
+        'cardea-virtqueue:a_device_completing_the_same_buffer_twice_is_malformed',
+    ),
 ]
 
 

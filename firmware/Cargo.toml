@@ -19,6 +19,7 @@ cardea-partition.workspace = true
 cardea-pe.workspace = true
 cardea-tpm.workspace = true
 cardea-varstore.workspace = true
+cardea-virtqueue.workspace = true
 fdt.workspace = true
 r-efi.workspace = true
 sha2.workspace = true
