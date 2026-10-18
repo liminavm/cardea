@@ -77,7 +77,14 @@ pub fn wfe() {
 /// virtual timer's deadline (libkrun's WFx trap honours CNTV only while it is enabled and
 /// unmasked); interrupts stay masked in PSTATE, so the timer wakes the CPU without being taken,
 /// and is disabled again before returning.
+///
+/// At EL2 Hypervisor.framework never fires the EL1 virtual timer, so a WFI there could sleep
+/// for good: the firmware polls instead, in short steps.
 pub fn idle(us: u64) {
+    if at_el2() {
+        delay_us(us.min(100));
+        return;
+    }
     let f = counter_frequency().max(1);
     let now = read_sysreg!("cntvct_el0");
     let deadline = now + (us as u128 * f as u128 / 1_000_000) as u64;
@@ -215,7 +222,9 @@ pub fn enable_mmu(ram_start: u64, ram_end: u64) {
 }
 
 /// Hypervisor or secure monitor call with the SMCCC register convention.
+/// At EL2 an HVC would be taken by the firmware itself, so the call is always an SMC there.
 pub fn smccc(use_hvc: bool, fid: u32, a1: u64, a2: u64, a3: u64) -> u64 {
+    let use_hvc = use_hvc && !at_el2();
     let mut x0 = fid as u64;
     unsafe {
         if use_hvc {
