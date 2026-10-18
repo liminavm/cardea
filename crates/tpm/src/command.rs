@@ -670,3 +670,54 @@ mod tests {
         assert_eq!(&out[..n], &rsp[..]);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// `Reader::take` either returns exactly `n` bytes from the front of what is left, or
+    /// `None` without moving, for every buffer of up to 8 bytes and every `n`.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn the_reader_stays_inside_the_buffer() {
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let mut r = Reader::new(&bytes[..len]);
+        let n: usize = kani::any();
+        match r.take(n) {
+            Some(head) => {
+                assert!(n <= len);
+                assert_eq!(head.len(), n);
+                assert_eq!(r.rest().len(), len - n);
+            }
+            None => {
+                assert!(n > len);
+                assert_eq!(r.rest().len(), len);
+            }
+        }
+        let left = r.rest().len();
+        assert_eq!(r.u16().is_some(), left >= 2);
+        let left = r.rest().len();
+        assert_eq!(r.u32().is_some(), left >= 4);
+    }
+
+    /// A response yields parameters only when it is a whole frame: a known tag, a size field
+    /// equal to its length, and (with sessions) a parameter area inside it.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn parameters_come_only_from_a_whole_frame() {
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let rsp = &bytes[..len];
+        if let Ok(p) = parameters(rsp) {
+            assert!(len >= 10);
+            let tag = u16::from_be_bytes([rsp[0], rsp[1]]);
+            let size = u32::from_be_bytes([rsp[2], rsp[3], rsp[4], rsp[5]]) as usize;
+            assert_eq!(size, len);
+            assert!(tag == ST_NO_SESSIONS || tag == ST_SESSIONS);
+            assert!(p.len() <= len - 10);
+        }
+    }
+}

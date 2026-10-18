@@ -838,3 +838,57 @@ mod tests {
         let _ = HashAlg::Sha256;
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every caller's event of up to 24 bytes: a parse that succeeds names the PCR and
+    /// event type the caller wrote (so the PCR exists), keeps its data inside both the buffer
+    /// and the event's `Size`, and had data to hash unless the event is `EV_NO_ACTION`.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn a_parsed_event_stays_inside_its_size() {
+        let bytes: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 24);
+        let data_present: bool = kani::any();
+        if let Ok(e) = Tcg2Event::parse::<()>(&bytes[..len], data_present) {
+            assert!(len >= EVENT_HEADER_SIZE);
+            assert!(e.pcr.get() <= 23);
+            let raw_pcr = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+            assert_eq!(e.pcr.get(), raw_pcr);
+            assert_eq!(
+                e.event_type,
+                u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]])
+            );
+            let size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            assert!(EVENT_HEADER_SIZE + e.data.len() <= len);
+            assert!(EVENT_HEADER_SIZE + e.data.len() <= size.max(EVENT_HEADER_SIZE));
+            assert!(data_present || e.event_type == ev::EV_NO_ACTION);
+        }
+    }
+
+    /// The capability structure never exceeds what the caller said it holds.
+    #[kani::proof]
+    fn the_capability_fits_the_caller_s_structure() {
+        let c = Capability {
+            supported: Banks::from_bitmap(kani::any()),
+            active: Banks::from_bitmap(kani::any()),
+            manufacturer: kani::any(),
+            max_command: kani::any(),
+            max_response: kani::any(),
+        };
+        let given: u8 = kani::any();
+        match c.to_bytes(given) {
+            Ok((_, n)) => {
+                assert!(n <= usize::from(given));
+                assert!(n == 22 || n == 30);
+            }
+            Err(needed) => {
+                assert!(given < CAPABILITY_SIZE_1_0);
+                assert_eq!(needed, CAPABILITY_SIZE);
+            }
+        }
+    }
+}

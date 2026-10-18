@@ -893,3 +893,91 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The event header and the Spec ID event fit their fixed buffers for every set of banks
+    /// (all 16, enumerated) and every PCR, event type and size.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn headers_fit_their_buffers_for_every_bank_set() {
+        let pcr = PcrIndex::literal(kani::any::<u8>() % 24);
+        let event_type: u32 = kani::any();
+        let size: u32 = kani::any();
+        for bitmap in 0..16u32 {
+            let banks = Banks::from_bitmap(bitmap);
+            let digests = DigestList::zeros(banks);
+            let h = Header::new(pcr, event_type, &digests, size);
+            let expected = 16
+                + digests
+                    .iter()
+                    .map(|d| 2 + d.as_bytes().len())
+                    .sum::<usize>();
+            assert_eq!(h.as_bytes().len(), expected);
+            assert!(h.as_bytes().len() <= 188);
+            let (_, n) = spec_id_event(banks, SpecIdParams::default());
+            assert_eq!(n, 29 + 4 * banks.len());
+            assert!(n <= 64);
+        }
+    }
+
+    /// Whatever the buffer's size, the log and the final events table write inside it: an
+    /// event that does not fit is refused, leaves the buffer as it was, and marks the log
+    /// truncated so that nothing is written after a gap.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn the_log_never_writes_past_its_buffer() {
+        let mut buf = [0u8; 16];
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let mut log = EventLog {
+            buf: &mut buf[..len],
+            len: 0,
+            last: 0,
+            banks: Banks::from_bitmap(0x2),
+            truncated: false,
+            final_events: None,
+            retrieved: false,
+        };
+        let header = [0xA5u8; 8];
+        let data = [0x5Au8; 8];
+        let h: usize = kani::any();
+        let d: usize = kani::any();
+        kani::assume(h <= 8 && d <= 8);
+        match log.write(&header[..h], &data[..d]) {
+            Ok(()) => {
+                assert_eq!(log.len(), h + d);
+                assert!(log.len() <= len);
+                assert_eq!(log.last, 0);
+            }
+            Err(e) => {
+                assert!(matches!(e, LogError::Full));
+                assert!(h + d > len);
+                assert_eq!(log.len(), 0);
+                assert!(log.truncated);
+                assert!(log.write(&[], &[]).is_err());
+            }
+        }
+        let mut table = [0u8; 32];
+        let tlen: usize = kani::any();
+        kani::assume(tlen <= 32);
+        let Ok(mut finals) = FinalEvents::new(&mut table[..tlen]) else {
+            assert!(tlen < FINAL_EVENTS_HEADER_SIZE);
+            return;
+        };
+        match finals.append(&header[..h], &data[..d]) {
+            Ok(()) => {
+                assert_eq!(finals.len, FINAL_EVENTS_HEADER_SIZE + h + d);
+                assert!(finals.len <= tlen);
+                assert_eq!(finals.count, 1);
+            }
+            Err(_) => {
+                assert!(FINAL_EVENTS_HEADER_SIZE + h + d > tlen);
+                assert_eq!(finals.len, FINAL_EVENTS_HEADER_SIZE);
+                assert!(finals.append(&[], &[]).is_err());
+            }
+        }
+    }
+}
