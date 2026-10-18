@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::ptr::{addr_of_mut, null_mut};
+use core::ptr::null_mut;
 
 use r_efi::efi::{self, Boolean, Event, Handle, Status};
 use r_efi::protocols::{
@@ -17,8 +17,8 @@ use r_efi::protocols::{
 };
 
 use crate::efi::{events, handles, tables};
-use crate::serial;
 use crate::sync::Global;
+use crate::{arch, serial};
 
 /// A text output the console mirrors to.
 pub trait TextSink {
@@ -32,25 +32,34 @@ pub trait TextSink {
     fn flush(&mut self);
 }
 
+/// How long a lone ESC waits for the rest of a sequence before it is the Escape key: a
+/// terminal sends a sequence in one burst, a human never types `[` that fast.
+const ESCAPE_GRACE_US: u64 = 50_000;
+
 struct State {
-    mode: sto::Mode,
     modes: Vec<(usize, usize)>,
     sinks: Vec<Box<dyn TextSink>>,
     keys: VecDeque<stix::KeyData>,
     serial_escape: Vec<u8>,
-    /// Characters still owed to the serial line for a multi-byte UTF-8 sequence.
+    /// When the pending escape sequence began.
+    serial_escape_since: u64,
     shift_state: u32,
     toggle_state: u8,
+    /// Registrations handed out by RegisterKeyNotify.
+    notify_registrations: usize,
 }
 
 static STATE: Global<Option<State>> = Global::new(None);
 
+/// The output protocol and its mode, as the OS holds them: one structure, one owner, at an
+/// address the system table keeps.
 #[repr(C)]
 struct Out {
     proto: sto::Protocol,
+    mode: sto::Mode,
 }
 
-static mut OUT: Out = Out {
+static OUT: Global<Out> = Global::new(Out {
     proto: sto::Protocol {
         reset,
         output_string,
@@ -63,38 +72,34 @@ static mut OUT: Out = Out {
         enable_cursor,
         mode: null_mut(),
     },
-};
+    mode: sto::Mode {
+        max_mode: 1,
+        mode: 0,
+        attribute: 0x07,
+        cursor_column: 0,
+        cursor_row: 0,
+        cursor_visible: Boolean::FALSE,
+    },
+});
 
-static mut MODE: sto::Mode = sto::Mode {
-    max_mode: 1,
-    mode: 0,
-    attribute: 0x07,
-    cursor_column: 0,
-    cursor_row: 0,
-    cursor_visible: Boolean::FALSE,
-};
-
-static mut IN: sti::Protocol = sti::Protocol {
+static IN: Global<sti::Protocol> = Global::new(sti::Protocol {
     reset: in_reset,
     read_key_stroke,
     wait_for_key: null_mut(),
-};
+});
 
-static mut IN_EX: stix::Protocol = stix::Protocol {
+static IN_EX: Global<stix::Protocol> = Global::new(stix::Protocol {
     reset: in_reset_ex,
     read_key_stroke_ex,
     wait_for_key_ex: null_mut(),
     set_state,
     register_key_notify,
     unregister_key_notify,
-};
+});
 
-fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with(|s| s.as_mut().map(f))
-}
-
-fn sync_mode(s: &State) {
-    unsafe { *addr_of_mut!(MODE) = s.mode };
+/// Run `f` on the console's state and the mode the OS sees.
+fn with<R>(f: impl FnOnce(&mut State, &mut sto::Mode) -> R) -> Option<R> {
+    STATE.with(|s| s.as_mut().map(|s| OUT.with(|o| f(s, &mut o.mode))))
 }
 
 fn serial_out(bytes: &[u8]) {
@@ -140,12 +145,12 @@ fn serial_attr(attr: u8) {
     serial_out(s.as_bytes());
 }
 
-fn output(s: &mut State, text: &[u16]) {
-    let (cols, rows) = s.modes[s.mode.mode as usize];
-    let attr = s.mode.attribute as u8;
+fn output(s: &mut State, m: &mut sto::Mode, text: &[u16]) {
+    let (cols, rows) = s.modes[m.mode as usize];
+    let attr = m.attribute as u8;
     for &c in text {
-        let mut col = s.mode.cursor_column as usize;
-        let mut row = s.mode.cursor_row as usize;
+        let mut col = m.cursor_column as usize;
+        let mut row = m.cursor_row as usize;
         serial_char(c);
         match c {
             0x0d => col = 0,
@@ -176,21 +181,20 @@ fn output(s: &mut State, text: &[u16]) {
                 col += 1;
             }
         }
-        s.mode.cursor_column = col as i32;
-        s.mode.cursor_row = row as i32;
+        m.cursor_column = col as i32;
+        m.cursor_row = row as i32;
     }
-    let visible = s.mode.cursor_visible.into();
+    let visible = m.cursor_visible.into();
     for k in s.sinks.iter_mut() {
-        k.cursor(
-            s.mode.cursor_column as usize,
-            s.mode.cursor_row as usize,
-            visible,
-        );
+        k.cursor(m.cursor_column as usize, m.cursor_row as usize, visible);
         k.flush();
     }
-    sync_mode(s);
 }
 
+/// A NUL-terminated string a caller passed, up to its terminator.
+///
+/// # Safety
+/// `p` is non-null and the caller's word that a NUL follows.
 unsafe fn ucs2<'a>(p: *const u16) -> &'a [u16] {
     let mut n = 0;
     unsafe {
@@ -209,8 +213,9 @@ unsafe extern "efiapi" fn output_string(_this: *mut sto::Protocol, s: *mut u16) 
     if s.is_null() {
         return Status::INVALID_PARAMETER;
     }
+    // SAFETY: non-null, checked above.
     let text = unsafe { ucs2(s) }.to_vec();
-    with(|st| output(st, &text));
+    with(|st, m| output(st, m, &text));
     Status::SUCCESS
 }
 
@@ -227,8 +232,9 @@ unsafe extern "efiapi" fn query_mode(
     if cols.is_null() || rows.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    match with(|s| s.modes.get(mode).copied()).flatten() {
+    match with(|s, _| s.modes.get(mode).copied()).flatten() {
         Some((c, r)) if c != 0 && r != 0 => {
+            // SAFETY: non-null, checked above.
             unsafe {
                 *cols = c;
                 *rows = r;
@@ -240,11 +246,11 @@ unsafe extern "efiapi" fn query_mode(
 }
 
 unsafe extern "efiapi" fn set_mode(_this: *mut sto::Protocol, mode: usize) -> Status {
-    let ok = with(|s| {
+    let ok = with(|s, m| {
         if s.modes.get(mode).is_none_or(|&(c, r)| c == 0 || r == 0) {
             return false;
         }
-        s.mode.mode = mode as i32;
+        m.mode = mode as i32;
         for k in s.sinks.iter_mut() {
             k.set_mode(mode);
         }
@@ -261,29 +267,27 @@ unsafe extern "efiapi" fn set_attribute(_this: *mut sto::Protocol, attr: usize) 
     if attr > 0x7f {
         return Status::UNSUPPORTED;
     }
-    with(|s| {
-        if s.mode.attribute != attr as i32 {
-            s.mode.attribute = attr as i32;
+    with(|_, m| {
+        if m.attribute != attr as i32 {
+            m.attribute = attr as i32;
             serial_attr(attr as u8);
         }
-        sync_mode(s);
     });
     Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn clear_screen(_this: *mut sto::Protocol) -> Status {
-    with(|s| {
-        let attr = s.mode.attribute as u8;
+    with(|s, m| {
+        let attr = m.attribute as u8;
         serial_attr(attr);
         serial_out(b"\x1b[2J\x1b[1;1H");
         for k in s.sinks.iter_mut() {
             k.clear(attr);
-            k.cursor(0, 0, s.mode.cursor_visible.into());
+            k.cursor(0, 0, m.cursor_visible.into());
             k.flush();
         }
-        s.mode.cursor_column = 0;
-        s.mode.cursor_row = 0;
-        sync_mode(s);
+        m.cursor_column = 0;
+        m.cursor_row = 0;
     });
     Status::SUCCESS
 }
@@ -293,19 +297,18 @@ unsafe extern "efiapi" fn set_cursor_position(
     col: usize,
     row: usize,
 ) -> Status {
-    let ok = with(|s| {
-        let (cols, rows) = s.modes[s.mode.mode as usize];
+    let ok = with(|s, m| {
+        let (cols, rows) = s.modes[m.mode as usize];
         if col >= cols || row >= rows {
             return false;
         }
-        s.mode.cursor_column = col as i32;
-        s.mode.cursor_row = row as i32;
+        m.cursor_column = col as i32;
+        m.cursor_row = row as i32;
         serial_out(alloc::format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
         for k in s.sinks.iter_mut() {
-            k.cursor(col, row, s.mode.cursor_visible.into());
+            k.cursor(col, row, m.cursor_visible.into());
             k.flush();
         }
-        sync_mode(s);
         true
     })
     .unwrap_or(false);
@@ -317,8 +320,8 @@ unsafe extern "efiapi" fn set_cursor_position(
 }
 
 unsafe extern "efiapi" fn enable_cursor(_this: *mut sto::Protocol, visible: Boolean) -> Status {
-    with(|s| {
-        s.mode.cursor_visible = visible;
+    with(|s, m| {
+        m.cursor_visible = visible;
         serial_out(if visible.into() {
             b"\x1b[?25h"
         } else {
@@ -326,13 +329,12 @@ unsafe extern "efiapi" fn enable_cursor(_this: *mut sto::Protocol, visible: Bool
         });
         for k in s.sinks.iter_mut() {
             k.cursor(
-                s.mode.cursor_column as usize,
-                s.mode.cursor_row as usize,
+                m.cursor_column as usize,
+                m.cursor_row as usize,
                 visible.into(),
             );
             k.flush();
         }
-        sync_mode(s);
     });
     Status::SUCCESS
 }
@@ -340,7 +342,7 @@ unsafe extern "efiapi" fn enable_cursor(_this: *mut sto::Protocol, visible: Bool
 /// Print firmware text through the console, as an image would.
 pub fn print(text: &str) {
     let v: Vec<u16> = text.encode_utf16().collect();
-    with(|s| output(s, &v));
+    with(|s, m| output(s, m, &v));
 }
 
 // Input.
@@ -360,7 +362,7 @@ pub const SCAN_ESC: u16 = 0x17;
 
 /// Queue a keystroke from any input device.
 pub fn push_key(scan: u16, unicode: u16, shift: u32, toggle: u8) {
-    with(|s| {
+    with(|s, _| {
         if s.keys.len() < 64 {
             s.keys.push_back(stix::KeyData {
                 key: sti::InputKey {
@@ -380,8 +382,11 @@ pub fn push_key(scan: u16, unicode: u16, shift: u32, toggle: u8) {
 /// VT100/xterm escape sequences for arrows, Home/End, Insert/Delete, PgUp/PgDn and F1-F12.
 fn poll_serial() {
     while let Some(b) = serial::read_byte() {
-        let key = with(|s| {
+        let key = with(|s, _| {
             if !s.serial_escape.is_empty() || b == 0x1b {
+                if s.serial_escape.is_empty() {
+                    s.serial_escape_since = arch::micros();
+                }
                 s.serial_escape.push(b);
                 return decode_escape(&mut s.serial_escape);
             }
@@ -398,9 +403,11 @@ fn poll_serial() {
             push_key(scan, c, 0, 0);
         }
     }
-    // A lone ESC (no sequence followed) is the Escape key.
-    let lone_escape = with(|s| {
-        let lone = s.serial_escape == [0x1b];
+    // A lone ESC that no sequence followed within the grace period is the Escape key; a
+    // sequence split across two reads of the line is not.
+    let lone_escape = with(|s, _| {
+        let lone = s.serial_escape == [0x1b]
+            && arch::micros().wrapping_sub(s.serial_escape_since) > ESCAPE_GRACE_US;
         if lone {
             s.serial_escape.clear();
         }
@@ -458,18 +465,18 @@ fn poll_inputs() {
 
 fn pop_key() -> Option<stix::KeyData> {
     poll_inputs();
-    with(|s| s.keys.pop_front()).flatten()
+    with(|s, _| s.keys.pop_front()).flatten()
 }
 
 unsafe extern "efiapi" fn wait_for_key_notify(event: Event, _ctx: *mut c_void) {
     poll_inputs();
-    if with(|s| !s.keys.is_empty()).unwrap_or(false) {
+    if with(|s, _| !s.keys.is_empty()).unwrap_or(false) {
         events::signal(event);
     }
 }
 
 unsafe extern "efiapi" fn in_reset(_this: *mut sti::Protocol, _ext: Boolean) -> Status {
-    with(|s| s.keys.clear());
+    with(|s, _| s.keys.clear());
     Status::SUCCESS
 }
 
@@ -486,6 +493,7 @@ unsafe extern "efiapi" fn read_key_stroke(
         match pop_key() {
             Some(k) if k.key.scan_code == 0 && k.key.unicode_char == 0 => continue,
             Some(k) => {
+                // SAFETY: non-null, checked above.
                 unsafe { *key = k.key };
                 return Status::SUCCESS;
             }
@@ -495,7 +503,7 @@ unsafe extern "efiapi" fn read_key_stroke(
 }
 
 unsafe extern "efiapi" fn in_reset_ex(_this: *mut stix::Protocol, _ext: Boolean) -> Status {
-    with(|s| s.keys.clear());
+    with(|s, _| s.keys.clear());
     Status::SUCCESS
 }
 
@@ -508,6 +516,7 @@ unsafe extern "efiapi" fn read_key_stroke_ex(
     }
     match pop_key() {
         Some(k) => {
+            // SAFETY: non-null, checked above.
             unsafe { *key = k };
             Status::SUCCESS
         }
@@ -522,8 +531,9 @@ unsafe extern "efiapi" fn set_state(
     if toggle.is_null() {
         return Status::INVALID_PARAMETER;
     }
+    // SAFETY: non-null, checked above.
     let t = unsafe { *toggle };
-    with(|s| s.toggle_state = t & !stix::TOGGLE_STATE_VALID);
+    with(|s, _| s.toggle_state = t & !stix::TOGGLE_STATE_VALID);
     Status::SUCCESS
 }
 
@@ -533,11 +543,18 @@ unsafe extern "efiapi" fn register_key_notify(
     _f: stix::KeyNotifyFunction,
     handle: *mut *mut c_void,
 ) -> Status {
-    // Hot keys are an optional nicety no boot loader depends on; accept and never call.
+    // Hot keys are an optional nicety no boot loader depends on; accept and never call. The
+    // handle is a counter, unique and non-null, that nothing has to free.
     if handle.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    unsafe { *handle = Box::into_raw(Box::new(0u64)) as *mut c_void };
+    let n = with(|s, _| {
+        s.notify_registrations += 1;
+        s.notify_registrations
+    })
+    .unwrap_or(1);
+    // SAFETY: non-null, checked above.
+    unsafe { *handle = n as *mut c_void };
     Status::SUCCESS
 }
 
@@ -549,11 +566,11 @@ unsafe extern "efiapi" fn unregister_key_notify(
 }
 
 pub fn modifier_state() -> (u32, u8) {
-    with(|s| (s.shift_state, s.toggle_state)).unwrap_or((0, 0))
+    with(|s, _| (s.shift_state, s.toggle_state)).unwrap_or((0, 0))
 }
 
 pub fn set_modifier_state(shift: u32, toggle: u8) {
-    with(|s| {
+    with(|s, _| {
         s.shift_state = shift;
         s.toggle_state = toggle;
     });
@@ -562,13 +579,14 @@ pub fn set_modifier_state(shift: u32, toggle: u8) {
 /// Bring the console up with the serial terminal only; displays join with [`add_sink`].
 pub fn init() {
     STATE.set(Some(State {
-        mode: unsafe { *addr_of_mut!(MODE) },
         modes: alloc::vec![(80, 25)],
         sinks: Vec::new(),
         keys: VecDeque::new(),
         serial_escape: Vec::new(),
+        serial_escape_since: 0,
         shift_state: 0,
         toggle_state: 0,
+        notify_registrations: 0,
     }));
     let wait = events::create(
         efi::EVT_NOTIFY_WAIT,
@@ -586,61 +604,64 @@ pub fn init() {
         None,
     )
     .expect("ConIn wait event");
+    IN.with(|i| i.wait_for_key = wait);
+    IN_EX.with(|i| i.wait_for_key_ex = wait_ex);
+    // The addresses the OS keeps: the protocols and the mode, inside their Globals.
+    let out = OUT.as_ptr();
+    // SAFETY: `as_ptr` is the Global's own address, fixed for the boot; `proto` is the first
+    // field of the `repr(C)` `Out`, and `addr_of_mut!` takes the mode's address without a
+    // reference.
+    let mode = unsafe { core::ptr::addr_of_mut!((*out).mode) };
+    OUT.with(|o| o.proto.mode = mode);
+    let out = out as *mut sto::Protocol;
+    let mut out_h: Handle = null_mut();
+    let _ = handles::install_many(&mut out_h, &[(sto::PROTOCOL_GUID, out as *mut c_void)]);
+    let mut in_h: Handle = null_mut();
+    let _ = handles::install_many(
+        &mut in_h,
+        &[
+            (sti::PROTOCOL_GUID, IN.as_ptr() as *mut c_void),
+            (stix::PROTOCOL_GUID, IN_EX.as_ptr() as *mut c_void),
+        ],
+    );
+    // SAFETY: the system table is the OS-handed structure `tables` owns; this is its setup.
     unsafe {
-        IN.wait_for_key = wait;
-        IN_EX.wait_for_key_ex = wait_ex;
-        OUT.proto.mode = addr_of_mut!(MODE);
-        let mut out_h: Handle = null_mut();
-        let _ = handles::install_many(
-            &mut out_h,
-            &[(sto::PROTOCOL_GUID, addr_of_mut!(OUT) as *mut c_void)],
-        );
-        let mut in_h: Handle = null_mut();
-        let _ = handles::install_many(
-            &mut in_h,
-            &[
-                (sti::PROTOCOL_GUID, addr_of_mut!(IN) as *mut c_void),
-                (stix::PROTOCOL_GUID, addr_of_mut!(IN_EX) as *mut c_void),
-            ],
-        );
         let st = &mut *tables::system_table();
         st.console_out_handle = out_h;
-        st.con_out = addr_of_mut!(OUT) as *mut sto::Protocol;
+        st.con_out = out;
         st.standard_error_handle = out_h;
-        st.std_err = addr_of_mut!(OUT) as *mut sto::Protocol;
+        st.std_err = out;
         st.console_in_handle = in_h;
-        st.con_in = addr_of_mut!(IN);
+        st.con_in = IN.as_ptr();
     }
     tables::refresh_system_table_crc();
 }
 
 /// Drop the displays: the serial terminal alone, at 80x25.
 pub fn remove_sinks() {
-    with(|s| {
+    with(|s, m| {
         s.sinks.clear();
         s.modes = alloc::vec![(80, 25)];
-        s.mode.max_mode = 1;
-        s.mode.mode = 0;
-        sync_mode(s);
+        m.max_mode = 1;
+        m.mode = 0;
     });
 }
 
 /// Add a display to the console. Its modes replace the serial-only 80x25 list: mode 0 stays
 /// 80x25 (every output supports it) and the display's larger modes follow.
 pub fn add_sink(sink: Box<dyn TextSink>) {
-    with(|s| {
+    with(|s, m| {
         s.modes = sink.modes();
-        s.mode.max_mode = s.modes.len() as i32;
+        m.max_mode = s.modes.len() as i32;
         s.sinks.push(sink);
         let mode = s.modes.len() - 1;
-        s.mode.mode = mode as i32;
+        m.mode = mode as i32;
         for k in s.sinks.iter_mut() {
             k.set_mode(mode);
-            k.clear(s.mode.attribute as u8);
+            k.clear(m.attribute as u8);
             k.flush();
         }
-        s.mode.cursor_column = 0;
-        s.mode.cursor_row = 0;
-        sync_mode(s);
+        m.cursor_column = 0;
+        m.cursor_row = 0;
     });
 }
