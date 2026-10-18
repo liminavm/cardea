@@ -12,6 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 cardea-pe = { path = "../crates/pe" }
 sha2 = { version = "0.11.1", default-features = false }
+cardea-tpm = { path = "../crates/tpm", features = ["mock"] }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
 # sees it.
@@ -21,6 +22,41 @@ members = ["."]
 [[bin]]
 name = "pe_image"
 path = "fuzz_targets/pe_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tpm_eventlog"
+path = "fuzz_targets/tpm_eventlog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tpm_responses"
+path = "fuzz_targets/tpm_responses.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tpm_tcg2"
+path = "fuzz_targets/tpm_tcg2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tpm_gpt_event"
+path = "fuzz_targets/tpm_gpt_event.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tpm_tis"
+path = "fuzz_targets/tpm_tis.rs"
 test = false
 doc = false
 bench = false

@@ -113,6 +113,8 @@ pub mod command;
 pub mod eventlog;
 pub mod events;
 pub mod hash;
+#[cfg(feature = "mock")]
+pub mod mock;
 pub mod pcr;
 pub mod rc;
 pub mod tcg2;
