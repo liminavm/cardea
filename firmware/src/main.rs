@@ -121,83 +121,138 @@ extern "C" fn cardea_main(x0: u64) -> ! {
     unsafe { cardea_switch_stack(stack + STACK_SIZE, boot_services_phase) }
 }
 
-/// Describe RAM and the firmware-owned ranges in the UEFI memory map.
+/// Describe RAM and the firmware-owned ranges in the UEFI memory map. The ranges come from
+/// the VMM's device tree and tables: parsed, bounded, and a layout the firmware cannot run on
+/// (RAM that does not hold the image) is named on the serial line before the halt, never
+/// computed with.
 fn init_memory(m: &machine::Machine) {
+    let (start, end) = image_range();
+    if m.ram_end <= m.ram_start
+        || !m.ram_start.is_multiple_of(mem::PAGE)
+        || !m.ram_end.is_multiple_of(mem::PAGE)
+        || start < m.ram_start
+        || end > m.ram_end
+    {
+        println!(
+            "cardea: RAM {:#x}-{:#x} does not hold the firmware at {start:#x}-{end:#x}",
+            m.ram_start, m.ram_end
+        );
+        halt()
+    }
     let ram_pages = (m.ram_end - m.ram_start) / mem::PAGE;
     mem::MEMORY.with(|mm| {
         let map = &mut mm.map;
-        map.add(
+        if let Err(e) = map.add(
             m.ram_start,
             ram_pages,
             uefi::CONVENTIONAL_MEMORY,
             mem::RAM_ATTRS,
-        )
-        .expect("RAM in the memory map");
-        let (start, end) = image_range();
+        ) {
+            println!("cardea: RAM does not fit the memory map: {e:?}");
+            halt()
+        }
         // The device tree and SMBIOS window below the image: the tree is handed to the OS as a
         // configuration table (it copies it before ExitBootServices); SMBIOS stays for good.
         let low = (start - m.ram_start) / mem::PAGE;
-        let _ = map.retype(
-            m.ram_start,
-            low,
-            uefi::CONVENTIONAL_MEMORY,
-            uefi::BOOT_SERVICES_DATA,
-            mem::Origin::Platform,
+        note(
+            "the window below the image",
+            map.retype(
+                m.ram_start,
+                low,
+                uefi::CONVENTIONAL_MEMORY,
+                uefi::BOOT_SERVICES_DATA,
+                mem::Origin::Platform,
+            ),
         );
         if let Some(size) = smbios_size() {
             // The whole runtime granule around the tables (the device tree shares it).
             let g = mem::RUNTIME_GRANULE;
             let first = SMBIOS_ADDR & !(g - 1);
             let last = (SMBIOS_ADDR + size).next_multiple_of(g);
-            let _ = map.retype(
-                first,
-                (last - first) / mem::PAGE,
-                uefi::BOOT_SERVICES_DATA,
-                uefi::RUNTIME_SERVICES_DATA,
-                mem::Origin::Platform,
+            note(
+                "the SMBIOS tables",
+                map.retype(
+                    first,
+                    (last - first) / mem::PAGE,
+                    uefi::BOOT_SERVICES_DATA,
+                    uefi::RUNTIME_SERVICES_DATA,
+                    mem::Origin::Platform,
+                ),
             );
         }
         let text = (text_end() - start) / mem::PAGE;
-        let _ = map.retype(
-            start,
-            text,
-            uefi::CONVENTIONAL_MEMORY,
-            uefi::RUNTIME_SERVICES_CODE,
-            mem::Origin::Firmware,
+        note(
+            "the firmware's code",
+            map.retype(
+                start,
+                text,
+                uefi::CONVENTIONAL_MEMORY,
+                uefi::RUNTIME_SERVICES_CODE,
+                mem::Origin::Firmware,
+            ),
         );
-        let _ = map.retype(
-            text_end(),
-            mem::pages_for(end - text_end()),
-            uefi::CONVENTIONAL_MEMORY,
-            uefi::RUNTIME_SERVICES_DATA,
-            mem::Origin::Firmware,
+        note(
+            "the firmware's data",
+            map.retype(
+                text_end(),
+                mem::pages_for(end - text_end()),
+                uefi::CONVENTIONAL_MEMORY,
+                uefi::RUNTIME_SERVICES_DATA,
+                mem::Origin::Firmware,
+            ),
         );
         if let Some(vars) = m.efi_vars {
-            let _ = map.add(
-                vars.base,
-                mem::pages_for(vars.size),
-                uefi::RUNTIME_SERVICES_DATA,
-                uefi::MEMORY_WB | uefi::MEMORY_RUNTIME,
+            // The OS maps runtime memory in its own page size, up to 64 KiB (UEFI 2.10
+            // §2.3.6.1): a store not laid out in whole granules shares a page with memory it
+            // reclaims.
+            let g = mem::RUNTIME_GRANULE;
+            if !vars.base.is_multiple_of(g) || !vars.size.is_multiple_of(g) {
+                println!(
+                    "cardea: the variable store at {:#x}+{:#x} is not in 64 KiB granules",
+                    vars.base, vars.size
+                );
+            }
+            note(
+                "the variable store",
+                map.add(
+                    vars.base,
+                    mem::pages_for(vars.size),
+                    uefi::RUNTIME_SERVICES_DATA,
+                    uefi::MEMORY_WB | uefi::MEMORY_RUNTIME,
+                ),
             );
         }
         if let Some(rtc) = m.rtc {
             let g = mem::RUNTIME_GRANULE;
-            let _ = map.add(
-                rtc & !(g - 1),
-                g / mem::PAGE,
-                uefi::MEMORY_MAPPED_IO,
-                uefi::MEMORY_UC | uefi::MEMORY_RUNTIME,
+            note(
+                "the real-time clock",
+                map.add(
+                    rtc & !(g - 1),
+                    g / mem::PAGE,
+                    uefi::MEMORY_MAPPED_IO,
+                    uefi::MEMORY_UC | uefi::MEMORY_RUNTIME,
+                ),
             );
         }
     });
 }
 
-/// The size of the SMBIOS 3.0 entry point and tables the VMM left, if it left any.
+/// A platform range the map could not take: the boot goes on without it described, and the
+/// serial line says which (the OS then treats it as it treats memory it knows nothing of).
+fn note(what: &str, r: Result<(), mem::Error>) {
+    if let Err(e) = r {
+        println!("cardea: {what} is not in the memory map: {e:?}");
+    }
+}
+
+/// The size of the SMBIOS 3.0 entry point and tables the VMM left, if it left any: the entry
+/// point's bytes are the VMM's, parsed like any other input.
 fn smbios_size() -> Option<u64> {
     let m = MACHINE.with(|m| *m)?;
-    if SMBIOS_ADDR < m.ram_start || SMBIOS_ADDR + 24 > m.ram_end {
+    if SMBIOS_ADDR < m.ram_start || SMBIOS_ADDR.checked_add(24)? > m.ram_end {
         return None;
     }
+    // SAFETY: the 24 bytes are inside RAM, checked just above.
     let ep = unsafe { core::slice::from_raw_parts(SMBIOS_ADDR as *const u8, 24) };
     if &ep[0..5] != b"_SM3_" {
         return None;
@@ -205,7 +260,9 @@ fn smbios_size() -> Option<u64> {
     let len = ep[6] as u64;
     let max = u32::from_le_bytes(ep[12..16].try_into().ok()?) as u64;
     let table = u64::from_le_bytes(ep[16..24].try_into().ok()?);
-    (table >= SMBIOS_ADDR + len).then(|| table + max - SMBIOS_ADDR)
+    let table_end = table.checked_add(max)?;
+    // The tables follow the entry point and stay below the firmware image.
+    (table >= SMBIOS_ADDR + len && table_end <= image_range().0).then(|| table_end - SMBIOS_ADDR)
 }
 
 extern "C" fn boot_services_phase() -> ! {
