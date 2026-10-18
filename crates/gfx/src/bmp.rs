@@ -237,7 +237,7 @@ pub fn draw_bmp<F: Framebuffer + ?Sized>(
     y: u32,
 ) -> Result<Rect, BmpError> {
     let rect = Rect::new(x, y, bmp.width(), bmp.height());
-    if rect.intersect(&fb.bounds()) != rect {
+    if rect.intersect(&fb.bounds()) != Some(rect) {
         return Err(BmpError::DoesNotFit);
     }
     let mut row = Vec::new();

@@ -73,17 +73,16 @@ impl Rect {
         self.y.saturating_add(self.height)
     }
 
-    /// The overlap of two rectangles (empty when they do not overlap).
-    pub fn intersect(&self, other: &Rect) -> Rect {
+    /// The overlap of two rectangles, or `None` when they do not overlap. An empty overlap has
+    /// no position, so it is not a `Rect`: a caller that subtracts the overlap's origin from
+    /// its own (to find where the clipped part starts in a source buffer) cannot be handed an
+    /// origin outside itself.
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
         let r = self.right().min(other.right());
         let b = self.bottom().min(other.bottom());
-        if r <= x || b <= y {
-            Rect::default()
-        } else {
-            Rect::new(x, y, r - x, b - y)
-        }
+        (r > x && b > y).then(|| Rect::new(x, y, r - x, b - y))
     }
 
     /// The smallest rectangle covering both; an empty operand is ignored.
@@ -255,7 +254,9 @@ impl<'a, F: FnMut(Rect)> LinearFramebuffer<'a, F> {
     /// Copies `rect` (clipped) out into `dst` with `dst_stride` pixels per row — the
     /// `EfiBltVideoToBltBuffer` direction, which [`Framebuffer`] does not need.
     pub fn read_rect(&self, rect: Rect, dst: &mut [Pixel], dst_stride: usize) {
-        let clip = rect.intersect(&self.bounds());
+        let Some(clip) = rect.intersect(&self.bounds()) else {
+            return;
+        };
         let (ox, oy) = ((clip.x - rect.x) as usize, (clip.y - rect.y) as usize);
         for row in 0..clip.height as usize {
             let Some(d) = row_slice_mut(dst, dst_stride, oy + row, ox, clip.width as usize) else {
@@ -306,7 +307,9 @@ impl<F: FnMut(Rect)> Framebuffer for LinearFramebuffer<'_, F> {
     }
 
     fn fill_rect(&mut self, rect: Rect, color: Pixel) {
-        let clip = rect.intersect(&self.bounds());
+        let Some(clip) = rect.intersect(&self.bounds()) else {
+            return;
+        };
         for y in clip.y..clip.bottom() {
             let s = self.row_start(clip.x, y);
             self.buf[s..s + clip.width as usize].fill(color);
@@ -314,7 +317,9 @@ impl<F: FnMut(Rect)> Framebuffer for LinearFramebuffer<'_, F> {
     }
 
     fn blit(&mut self, rect: Rect, src: &[Pixel], src_stride: usize) {
-        let clip = rect.intersect(&self.bounds());
+        let Some(clip) = rect.intersect(&self.bounds()) else {
+            return;
+        };
         let (ox, oy) = ((clip.x - rect.x) as usize, (clip.y - rect.y) as usize);
         for row in 0..clip.height as usize {
             let Some(s) = row_slice(src, src_stride, oy + row, ox, clip.width as usize) else {
@@ -327,9 +332,14 @@ impl<F: FnMut(Rect)> Framebuffer for LinearFramebuffer<'_, F> {
 
     fn copy_rect(&mut self, src: Rect, dst_x: u32, dst_y: u32) {
         // Clip the source, then the destination, keeping the two the same size.
-        let src = src.intersect(&self.bounds());
-        let dst = Rect::new(dst_x, dst_y, src.width, src.height).intersect(&self.bounds());
-        if dst.is_empty() || dst.x != dst_x || dst.y != dst_y {
+        let Some(src) = src.intersect(&self.bounds()) else {
+            return;
+        };
+        let Some(dst) = Rect::new(dst_x, dst_y, src.width, src.height).intersect(&self.bounds())
+        else {
+            return;
+        };
+        if dst.x != dst_x || dst.y != dst_y {
             // The destination's top-left is off the surface: nothing to copy that would land.
             return;
         }
@@ -352,10 +362,68 @@ impl<F: FnMut(Rect)> Framebuffer for LinearFramebuffer<'_, F> {
     }
 
     fn flush(&mut self, rect: Rect) {
-        let clip = rect.intersect(&self.bounds());
-        if !clip.is_empty() {
+        if let Some(clip) = rect.intersect(&self.bounds()) {
             (self.on_flush)(clip);
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_rect() -> Rect {
+        Rect::new(kani::any(), kani::any(), kani::any(), kani::any())
+    }
+
+    fn inside(inner: &Rect, outer: &Rect) -> bool {
+        inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.right() <= outer.right()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    /// For every pair of rectangles the overlap lies inside both and is never empty, and the
+    /// union covers both.
+    #[kani::proof]
+    fn intersect_and_union_bound_their_operands() {
+        let (a, b) = (any_rect(), any_rect());
+        if let Some(i) = a.intersect(&b) {
+            assert!(!i.is_empty());
+            assert!(inside(&i, &a) && inside(&i, &b));
+        } else {
+            assert!(
+                a.is_empty()
+                    || b.is_empty()
+                    || a.right() <= b.x
+                    || b.right() <= a.x
+                    || a.bottom() <= b.y
+                    || b.bottom() <= a.y
+            );
+        }
+        let u = a.union(&b);
+        if !a.is_empty() && !b.is_empty() {
+            assert!(inside(&a, &u) && inside(&b, &u));
+        }
+    }
+
+    /// Every primitive returns for every rectangle a caller can name, on a 4x4 surface: no
+    /// overflow, no index outside the buffer, no source overrun.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn primitives_clip_every_rectangle() {
+        let mut buf = [Pixel::BLACK; 16];
+        let mut fb = LinearFramebuffer::new(&mut buf, 4, 4, 4).unwrap();
+        let rect = any_rect();
+        let src = [Pixel(1); 4];
+        let mut dst = [Pixel(2); 4];
+        let stride: usize = kani::any();
+        kani::assume(stride <= 4);
+        fb.fill_rect(rect, Pixel(3));
+        fb.blit(rect, &src, stride);
+        fb.read_rect(rect, &mut dst, stride);
+        fb.copy_rect(rect, kani::any(), kani::any());
+        fb.flush(rect);
     }
 }
 
@@ -369,9 +437,10 @@ mod tests {
     fn rect_ops() {
         let a = Rect::new(0, 0, 10, 10);
         let b = Rect::new(5, 5, 10, 10);
-        assert_eq!(a.intersect(&b), Rect::new(5, 5, 5, 5));
+        assert_eq!(a.intersect(&b), Some(Rect::new(5, 5, 5, 5)));
         assert_eq!(a.union(&b), Rect::new(0, 0, 15, 15));
-        assert!(a.intersect(&Rect::new(10, 0, 5, 5)).is_empty());
+        assert_eq!(a.intersect(&Rect::new(10, 0, 5, 5)), None);
+        assert_eq!(a.intersect(&Rect::new(2, 2, 0, 5)), None);
         assert_eq!(Rect::default().union(&b), b);
         let huge = Rect::new(u32::MAX - 1, 0, u32::MAX, 1);
         assert_eq!(huge.right(), u32::MAX);
@@ -450,6 +519,39 @@ mod tests {
         fb.flush(Rect::new(2, 2, 10, 10));
         fb.flush(Rect::new(5, 5, 1, 1));
         assert_eq!(seen, [Rect::new(2, 2, 2, 2)]);
+    }
+
+    #[test]
+    fn rectangles_entirely_off_the_surface_are_ignored() {
+        // A GOP Blt() caller chooses the rectangle; one that misses the surface altogether
+        // must be a no-op, not an underflow of (clip - rect).
+        let mut buf: Vec<Pixel> = (0..16).map(Pixel).collect();
+        let before = buf.clone();
+        let src = vec![Pixel(7); 4];
+        let mut dst = vec![Pixel(9); 4];
+        let mut fb = LinearFramebuffer::new(&mut buf, 4, 4, 4).unwrap();
+        for rect in [
+            Rect::new(10, 10, 2, 2),
+            Rect::new(4, 0, 1, 1),
+            Rect::new(0, 4, 1, 1),
+            Rect::new(u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            fb.blit(rect, &src, 2);
+            fb.read_rect(rect, &mut dst, 2);
+            fb.fill_rect(rect, Pixel(5));
+            fb.copy_rect(rect, 0, 0);
+            fb.copy_rect(Rect::new(0, 0, 2, 2), rect.x, rect.y);
+            fb.flush(rect);
+        }
+        // An empty rectangle on the surface is equally nothing.
+        let empty = Rect::new(1, 1, 0, 3);
+        fb.blit(empty, &src, 2);
+        fb.read_rect(empty, &mut dst, 2);
+        fb.fill_rect(empty, Pixel(5));
+        fb.copy_rect(empty, 0, 0);
+        fb.flush(empty);
+        assert_eq!(dst, [Pixel(9); 4]);
+        assert_eq!(buf, before);
     }
 
     #[test]

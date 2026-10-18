@@ -69,6 +69,13 @@ SABOTAGES = [
         '            Err(_) => {',
         'cardea-varstore:open_or_format_reformats_only_a_blank_or_erased_store',
     ),
+    (
+        'a blit whose rectangle misses the surface reads its source from a wrapped offset',
+        'crates/gfx/src/framebuffer.rs',
+        '    fn blit(&mut self, rect: Rect, src: &[Pixel], src_stride: usize) {\n        let Some(clip) = rect.intersect(&self.bounds()) else {\n            return;\n        };',
+        '    fn blit(&mut self, rect: Rect, src: &[Pixel], src_stride: usize) {\n        let clip = rect.intersect(&self.bounds()).unwrap_or_default();',
+        'cardea-gfx:rectangles_entirely_off_the_surface_are_ignored',
+    ),
 ]
 
 
