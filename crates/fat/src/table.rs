@@ -92,10 +92,9 @@ impl<D: BlockDevice> Volume<D> {
             v.cache.read(&mut v.dev, off, &mut s)?;
             let rd = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]);
             if rd(0) == FSINFO_LEAD && rd(484) == FSINFO_STRUCT && rd(508) == FSINFO_TRAIL {
-                let free = rd(488);
-                if free <= v.layout.cluster_count {
-                    v.free_count = Some(free);
-                }
+                // The free count is only a hint, and one the volume may have written
+                // wrongly; the table is the truth, so the count comes from a scan (as edk2's
+                // FatPkg computes it). Only the next-free hint is taken.
                 let next = rd(492);
                 if v.layout.is_valid_cluster(next) {
                     v.next_free = next;
@@ -392,7 +391,8 @@ impl<D: BlockDevice> Volume<D> {
         if self.fsinfo_dirty
             && let Some(off) = self.layout.fsinfo_offset
         {
-            let free = self.free_count.unwrap_or(0xFFFF_FFFF);
+            // What is written back is a count taken from the table, never the hint read.
+            let free = self.free_clusters()?;
             self.cache
                 .write(&mut self.dev, off + 488, &free.to_le_bytes())?;
             self.cache

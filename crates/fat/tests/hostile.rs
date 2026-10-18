@@ -357,3 +357,30 @@ fn fuzzed_images_never_panic() {
         eprintln!("{fat:?}: {mounted} of {iters} mutated images mounted");
     }
 }
+
+/// FSInfo's free count is a hint the volume may have written wrongly; the count reported and
+/// written back comes from the table itself.
+#[test]
+fn fsinfo_free_count_is_not_trusted_over_the_fat() {
+    let mut f32 = mkfs(FatType::Fat32, 81920, 1);
+    let probe = mount(MemDevice::new(f32.clone(), 512));
+    let mut probe = probe;
+    let vi = probe.volume_info().unwrap();
+    let cluster_count = (vi.volume_size / 512) as u32;
+    // Claim every cluster free, although the root directory holds one.
+    f32[512 + 488..512 + 492].copy_from_slice(&cluster_count.to_le_bytes());
+    let mut fs = mount(MemDevice::new(f32, 512));
+    let vi = fs.volume_info().unwrap();
+    assert_eq!(vi.free_space, vi.volume_size - 512);
+    let root = fs.root();
+    let mut f = open(&mut fs, &root, "f", OpenMode::Create).unwrap();
+    fs.write(&mut f, &[1u8; 2048]).unwrap();
+    fs.delete(f).unwrap();
+    let vi = fs.volume_info().unwrap();
+    assert_eq!(vi.free_space, vi.volume_size - 512);
+    fs.close(root).unwrap();
+    // The scanned count is what reaches FSInfo.
+    let dev = fs.unmount().unwrap();
+    let stored = u32::from_le_bytes(dev.data[512 + 488..512 + 492].try_into().unwrap());
+    assert_eq!(stored, cluster_count - 1);
+}
