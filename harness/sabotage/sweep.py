@@ -95,14 +95,14 @@ SABOTAGES = [
         'crates/bounds/src/blt.rs',
         '    x <= fw && w <= fw - x && y <= fh && h <= fh - y',
         '    x + w <= fw && y + h <= fh',
-        'kani:cardea-bounds:blt::proofs::planned_pixels_are_inside_the_display_and_offsets_fit',
+        'cardea-bounds:an_origin_past_the_edge_is_refused_without_wrapping',
     ),
     (
         'a Blt buffer offset may wrap',
         'crates/bounds/src/blt.rs',
         '        let last_row = buffer_y.checked_add(h - 1).ok_or(Invalid)?;',
         '        let last_row = buffer_y.wrapping_add(h - 1);',
-        'kani:cardea-bounds:blt::proofs::planned_pixels_are_inside_the_display_and_offsets_fit',
+        'cardea-bounds:buffer_offsets_follow_delta_and_never_wrap',
     ),
     (
         'a block range check may wrap past the disk',
