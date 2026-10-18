@@ -779,9 +779,25 @@ impl<'a> VarStore<'a> {
             .any(|o| o.offset != r.offset && o.is_added() && self.same_variable(&o, r))
     }
 
-    /// Whether the record is the live copy of its variable (see the module docs).
+    /// A `VAR_ADDED` copy of `r`'s variable before `r` in the store.
+    fn has_earlier_added_twin(&self, r: &Record) -> bool {
+        self.records()
+            .take_while(|o| o.offset < r.offset)
+            .any(|o| o.is_added() && self.same_variable(&o, r))
+    }
+
+    /// Whether the record is the live copy of its variable (see the module docs): what
+    /// `FindVariableEx` returns for its name — the first `VAR_ADDED` copy, else the last one
+    /// in deleted transition. Flash never sets a state bit back, so edk2 leaves at most one
+    /// `VAR_ADDED` copy; a hostile store can hold two, and naming both live would make the
+    /// GetNextVariableName walk (which resumes from the copy `find` returns) loop forever.
     fn is_live(&self, r: &Record) -> bool {
-        r.is_candidate() && (r.state == VAR_ADDED || !self.has_added_twin(r))
+        r.is_candidate()
+            && if r.state == VAR_ADDED {
+                !self.has_earlier_added_twin(r)
+            } else {
+                !self.has_added_twin(r)
+            }
     }
 
     fn visible(r: &Record, phase: Phase) -> bool {
@@ -1312,13 +1328,7 @@ impl<'a> VarStore<'a> {
             }
             match r.state {
                 VAR_ADDED => {
-                    let earlier = Records {
-                        store: self,
-                        offset: FIRST_RECORD,
-                    }
-                    .take_while(|o| o.offset < r.offset)
-                    .any(|o| o.is_added() && self.same_variable(&o, &r));
-                    if earlier {
+                    if self.has_earlier_added_twin(&r) {
                         self.clear_state(r.offset, VAR_DELETED);
                     }
                 }

@@ -596,6 +596,79 @@ fn records_with_impossible_attributes_are_not_variables() {
 }
 
 #[test]
+fn two_added_copies_walk_once() {
+    // Flash cannot set a state bit back, so edk2 never leaves two VAR_ADDED copies of one
+    // variable; a hostile store can. `FindVariableEx` names the first one the variable, so the
+    // first is the live copy and GetNextVariableName must pass the other without looping on
+    // it (found by the varstore_ops fuzz target).
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(
+        &mut buf,
+        HeaderFormat::Authenticated,
+        Volatility::NonVolatile,
+    )
+    .unwrap();
+    set(&mut s, &u("A"), &VENDOR, NV_BS_RT, b"old", BOOT).unwrap();
+    let old = s.get(&u("A"), &VENDOR, BOOT).unwrap().offset;
+    set(&mut s, &u("A"), &VENDOR, NV_BS_RT, b"new", BOOT).unwrap();
+    set(&mut s, &u("Z"), &VENDOR, NV_BS_RT, b"z", BOOT).unwrap();
+    buf[old + 2] = VAR_ADDED;
+    let mut s = VarStore::open(&mut buf).unwrap();
+    assert_eq!(get_data(&s, "A", &VENDOR).unwrap(), b"old");
+    assert_eq!(names(&s, BOOT), ["A", "Z"]);
+    let mut seen = Vec::new();
+    let mut name: Vec<u16> = Vec::new();
+    let mut g = [0u8; 16];
+    while let Ok(v) = s.next_variable_name(&name, &g, BOOT) {
+        seen.push(format!("{}", v.name));
+        assert!(seen.len() <= 3, "the walk does not end: {seen:?}");
+        name = v.name.iter().collect();
+        g = v.guid;
+    }
+    assert_eq!(seen, ["A", "Z"]);
+    assert_eq!(
+        s.query_info(NV_BS_RT, BOOT)
+            .unwrap()
+            .remaining_variable_storage_size,
+        4096 - 28 - 2 * 68
+    );
+    // Reclaim settles on that same copy.
+    s.reclaim().unwrap();
+    assert_eq!(get_data(&s, "A", &VENDOR).unwrap(), b"old");
+    assert_eq!(s.records().count(), 2);
+}
+
+#[test]
+fn malformed_names_are_not_variables() {
+    let mut buf = vec![0u8; 4096];
+    let mut s = VarStore::format(
+        &mut buf,
+        HeaderFormat::Authenticated,
+        Volatility::NonVolatile,
+    )
+    .unwrap();
+    set(&mut s, &u("Ab"), &VENDOR, NV_BS_RT, b"a", BOOT).unwrap();
+    set(&mut s, &u("B"), &VENDOR, NV_BS_RT, b"b", BOOT).unwrap();
+    let at = s.get(&u("Ab"), &VENDOR, BOOT).unwrap().offset;
+    // (NameSize, name bytes): odd, no NUL, a NUL in the middle. (The sizes keep the record's
+    // length, so the chain behind it stays intact; a size that breaks the chain hides what
+    // follows in edk2 too.)
+    let cases: [(u32, &[u8]); 3] = [(5, b"A\0b\0\0\0"), (6, b"A\0b\0c\0"), (6, b"A\0\0\0b\0")];
+    for (size, name) in cases {
+        let mut buf = buf.clone();
+        buf[at + 36..at + 40].copy_from_slice(&size.to_le_bytes());
+        buf[at + 60..at + 66].copy_from_slice(name);
+        let s = VarStore::open(&mut buf).unwrap();
+        assert_eq!(s.get(&u("Ab"), &VENDOR, BOOT).err(), Some(Status::NotFound));
+        assert_eq!(s.get(&u("A"), &VENDOR, BOOT).err(), Some(Status::NotFound));
+        assert_eq!(names(&s, BOOT), ["B"], "{size} {name:?}");
+        // The walk still finds B behind it.
+        let v = s.next_variable_name(&[], &[0; 16], BOOT).unwrap();
+        assert_eq!(format!("{}", v.name), "B");
+    }
+}
+
+#[test]
 fn runtime_rules() {
     let mut buf = vec![0u8; 4096];
     let mut s = VarStore::format(
@@ -1305,19 +1378,13 @@ fn load_option_round_trip() {
 // ---------------------------------------------------------------------------------------------
 // The Fedora 44 store fixture, found through $CARDEA_FIXTURES/f44-efi.vars.
 
-fn fixture() -> Option<Vec<u8>> {
-    let Some(dir) = std::env::var_os("CARDEA_FIXTURES") else {
-        eprintln!("CARDEA_FIXTURES not set; skipping the store fixture");
-        return None;
-    };
+/// The fixture, or a loud failure: these tests are `#[ignore]`d, so whoever runs them asked
+/// for the fixture and must not get a vacuous pass.
+fn fixture() -> Vec<u8> {
+    let dir = std::env::var_os("CARDEA_FIXTURES")
+        .expect("CARDEA_FIXTURES must name the directory holding f44-efi.vars");
     let path: PathBuf = [dir.into(), PathBuf::from("f44-efi.vars")].iter().collect();
-    match std::fs::read(&path) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            eprintln!("{}: {e}; skipping", path.display());
-            None
-        }
-    }
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 fn boot_order(s: &VarStore) -> Vec<u16> {
@@ -1331,9 +1398,10 @@ fn boot_order(s: &VarStore) -> Vec<u16> {
         .collect()
 }
 
+#[ignore = "needs CARDEA_FIXTURES=<dir> holding pe/*.efi and f44-efi.vars; run with `cargo test -- --ignored`"]
 #[test]
 fn fixture_lists_variables() {
-    let Some(mut buf) = fixture() else { return };
+    let mut buf = fixture();
     let s = VarStore::open(&mut buf).unwrap();
     assert_eq!(s.header_format(), HeaderFormat::Authenticated);
     assert_eq!(s.size(), 0x40000);
@@ -1397,9 +1465,10 @@ fn fixture_lists_variables() {
     }
 }
 
+#[ignore = "needs CARDEA_FIXTURES=<dir> holding pe/*.efi and f44-efi.vars; run with `cargo test -- --ignored`"]
 #[test]
 fn fixture_survives_updates() {
-    let Some(mut buf) = fixture() else { return };
+    let mut buf = fixture();
     let original = buf.clone();
     let before: Vec<(String, Guid, Vec<u8>)> = {
         let s = VarStore::open(&mut buf).unwrap();
