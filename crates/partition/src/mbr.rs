@@ -43,8 +43,10 @@ impl Entry {
     }
 }
 
+/// The container types whose EBR chain edk2 walks (`EXTENDED_DOS_PARTITION`,
+/// `EXTENDED_WINDOWS_PARTITION`); Linux's `0x85` is published as a partition like any other.
 fn is_extended(t: u8) -> bool {
-    matches!(t, 0x05 | 0x0F | 0x85)
+    matches!(t, 0x05 | 0x0F)
 }
 
 fn has_signature(block: &[u8]) -> bool {
@@ -62,12 +64,14 @@ pub(crate) fn classify(block0: &[u8]) -> Classified {
         return Classified::NotMbr;
     }
     let entries: [Entry; 4] = core::array::from_fn(|i| entry(block0, i));
-    // Linux's msdos parser uses the same test to tell a partition table from boot code: a
-    // filesystem boot sector has arbitrary bytes where the boot flags would be.
-    if entries.iter().any(|e| e.boot != 0 && e.boot != 0x80) {
-        return Classified::NotMbr;
-    }
-    if entries.iter().any(|e| e.os_type == PROTECTIVE) {
+    // As edk2's PartitionInstallGptChildHandles: the protective entry starts at LBA 1 (UEFI
+    // 2.10 §5.2.3); its boot indicator is not looked at. A filesystem's boot code where the
+    // entries would be is told apart by the entry checks in `scan`, as edk2's
+    // PartitionValidMbr does, not by the boot indicator bytes.
+    if entries
+        .iter()
+        .any(|e| e.os_type == PROTECTIVE && e.start == 1)
+    {
         return Classified::Protective;
     }
     Classified::Mbr
@@ -125,7 +129,9 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
 
     let mut partitions = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if e.used() && !is_extended(e.os_type) {
+        // A protective entry that did not make this a GPT (as edk2: the guard of a GPT
+        // with no partitions) spans the GPT structures and is not a partition.
+        if e.used() && !is_extended(e.os_type) && e.os_type != PROTECTIVE {
             partitions.push(make(i as u32 + 1, e.start as u64, e.size as u64, e, false));
         }
     }
@@ -139,7 +145,11 @@ pub(crate) fn scan<D: BlockRead + ?Sized>(
         let ext_end = ext_start + e.size as u64;
         let mut ebr_lba = ext_start;
         for _ in 0..MAX_LOGICAL {
-            let ebr = read_block(disk, ebr_lba)?;
+            // An unreadable EBR ends this chain and keeps what was found, as edk2 does; the
+            // primaries (an ESP among them) do not depend on the extended partition's sectors.
+            let Ok(ebr) = read_block(disk, ebr_lba) else {
+                break;
+            };
             if !has_signature(&ebr) {
                 break;
             }

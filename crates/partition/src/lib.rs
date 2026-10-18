@@ -6,11 +6,12 @@
 //! node (§10.3.5.1) needs.
 //!
 //! The rules follow edk2's `PartitionDxe` where the specification leaves room: a protective or
-//! hybrid MBR (any `0xEE` entry) always means GPT; a GPT whose primary header or entry array
-//! fails its CRC falls back to the backup at the end of the disk; GPT entries that are out of
-//! the usable range or overlap another entry are skipped rather than failing the whole disk; an
-//! MBR with an impossible entry is not treated as a partition table at all (so a FAT
-//! "superfloppy" boot sector is not misread as one).
+//! hybrid MBR (an `0xEE` entry starting at LBA 1) means GPT; a GPT whose primary header or entry
+//! array fails its CRC falls back to the backup at the end of the disk; GPT entries that are out
+//! of the usable range or overlap another entry are skipped rather than failing the whole disk;
+//! an MBR with an impossible entry is not treated as a partition table at all (so a FAT
+//! "superfloppy" boot sector is not misread as one); an unreadable EBR ends its chain and keeps
+//! the primaries.
 
 #![no_std]
 

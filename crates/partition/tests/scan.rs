@@ -506,3 +506,100 @@ fn fuzz_never_panics() {
         let _ = scan(&mut MemoryDisk::new(&d[..], 512));
     }
 }
+
+/// A disk whose block `fail_lba` cannot be read.
+struct FailingDisk {
+    inner: MemoryDisk<Vec<u8>>,
+    fail_lba: u64,
+}
+
+impl BlockRead for FailingDisk {
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+    fn num_blocks(&self) -> u64 {
+        self.inner.num_blocks()
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let n = buf.len() as u64 / self.block_size() as u64;
+        if (lba..lba + n).contains(&self.fail_lba) {
+            return Err(IoError::Device);
+        }
+        self.inner.read_blocks(lba, buf)
+    }
+}
+
+/// An unreadable EBR ends that chain but keeps every primary and every logical found so
+/// far, as edk2's `PartitionDxe/Mbr.c` does (the primaries are installed before the chain
+/// is walked, and a read error only ends the walk).
+#[test]
+fn ebr_read_error_keeps_the_primaries() {
+    let mut disk = vec![0u8; 512 * 1000];
+    mbr_entry(&mut disk[..512], 0, 0x80, 0xEF, 1, 50);
+    mbr_entry(&mut disk[..512], 1, 0, 0x05, 100, 900);
+    mbr_entry(&mut disk[100 * 512..101 * 512], 0, 0, 0x83, 1, 10);
+    mbr_entry(&mut disk[100 * 512..101 * 512], 1, 0, 0x05, 200, 10);
+    // The second EBR, at 300, is unreadable.
+    let mut d = FailingDisk {
+        inner: MemoryDisk::new(disk, 512),
+        fail_lba: 300,
+    };
+    let t = scan(&mut d).unwrap();
+    let got: Vec<(u32, u64, bool)> = t
+        .partitions
+        .iter()
+        .map(|p| (p.number, p.start_lba, p.is_esp()))
+        .collect();
+    assert_eq!(got, vec![(1, 1, true), (5, 101, false)]);
+    // The first EBR unreadable: the primaries alone.
+    d.fail_lba = 100;
+    let nums: Vec<u32> = scan(&mut d)
+        .unwrap()
+        .partitions
+        .iter()
+        .map(|p| p.number)
+        .collect();
+    assert_eq!(nums, vec![1]);
+}
+
+/// The protective MBR edk2 accepts (`PartitionDxe/Gpt.c`): an `0xEE` entry starting at LBA 1.
+/// One starting elsewhere is an ordinary MBR entry, which the MBR scan then skips
+/// (`Mbr.c`: the guard entry of a GPT with no partitions).
+#[test]
+fn protective_mbr_needs_start_lba_1() {
+    let mut disk = build_gpt(512, 400, &sample_entries(34));
+    disk[446 + 8..446 + 12].copy_from_slice(&2u32.to_le_bytes());
+    disk[446 + 12..446 + 16].copy_from_slice(&398u32.to_le_bytes());
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    assert!(matches!(t.kind, TableKind::Mbr { .. }), "{:?}", t.kind);
+    assert!(t.partitions.is_empty());
+    // A boot flag on the protective entry does not matter.
+    let mut disk = build_gpt(512, 400, &sample_entries(34));
+    disk[446] = 0x80;
+    let t = scan(&mut MemoryDisk::new(&disk[..], 512)).unwrap();
+    assert!(matches!(t.kind, TableKind::Gpt { .. }));
+    assert_eq!(t.partitions.len(), 2);
+}
+
+/// edk2's `PartitionValidMbr` judges a table by its entries' starts, sizes and overlaps,
+/// not by the boot indicator byte; and only `0x05` and `0x0F` are extended containers.
+#[test]
+fn mbr_validity_follows_edk2() {
+    let mut d = vec![0u8; 512 * 64];
+    mbr_entry(&mut d[..512], 0, 0x01, 0x83, 1, 10);
+    mbr_entry(&mut d[..512], 1, 0x7F, 0x85, 20, 10);
+    let t = scan(&mut MemoryDisk::new(&d[..], 512)).unwrap();
+    assert!(matches!(t.kind, TableKind::Mbr { .. }), "{:?}", t.kind);
+    let got: Vec<(u32, u64, bool)> = t
+        .partitions
+        .iter()
+        .map(|p| {
+            let PartitionKind::Mbr(m) = &p.kind else {
+                panic!()
+            };
+            (p.number, p.start_lba, m.logical)
+        })
+        .collect();
+    // Type 0x85 is published as it is, not expanded.
+    assert_eq!(got, vec![(1, 1, false), (2, 20, false)]);
+}
