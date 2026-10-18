@@ -635,7 +635,7 @@ impl OpenAttributes {
         })
     }
 
-    /// Whether the open is recorded with an agent that must be an image handle.
+    /// Whether the open names an agent that must be a handle.
     fn needs_agent(self) -> bool {
         matches!(
             self,
@@ -679,9 +679,10 @@ pub unsafe extern "efiapi" fn open_protocol(
     }
     let guid = unsafe { *guid };
     let r = handles::DB.with(|db| {
-        // The agent and controller an open names must exist (edk2's CoreValidateHandle on
-        // each), and a child controller is never its own parent.
-        if (how.needs_agent() && !db.is_image(agent))
+        // The agent and controller an open names must be handles (edk2's CoreValidateHandle
+        // on each; §7.3.9 asks for a valid EFI_HANDLE, not an image), and a child controller
+        // is never its own parent.
+        if (how.needs_agent() && !db.is_handle(agent))
             || (how.needs_controller() && !db.is_handle(controller))
             || (how == OpenAttributes::ByChildController && controller == handle)
         {
