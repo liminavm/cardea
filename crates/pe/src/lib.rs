@@ -511,3 +511,32 @@ impl<'a> PeImage<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The field readers either return the bytes at `off` or `Truncated`, for every offset and
+    /// every buffer of up to 16 bytes: they never read outside the buffer, whatever the offset.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn readers_stay_inside_the_buffer() {
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let data = &bytes[..len];
+        let off: usize = kani::any();
+        match read_u32(data, off) {
+            Ok(v) => {
+                assert!(off + 4 <= len);
+                assert_eq!(
+                    v.to_le_bytes(),
+                    [data[off], data[off + 1], data[off + 2], data[off + 3]]
+                );
+            }
+            Err(e) => assert!(matches!(e, Error::Truncated) && off.saturating_add(4) > len),
+        }
+        assert_eq!(read_u16(data, off).is_ok(), off.saturating_add(2) <= len);
+        assert_eq!(read_u64(data, off).is_ok(), off.saturating_add(8) <= len);
+    }
+}

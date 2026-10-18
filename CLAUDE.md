@@ -89,8 +89,10 @@ than two `&mut` to one thing. The only exceptions are structures whose address t
 and keeps (the system table, runtime services, protocol interfaces), which `Global::as_ptr`
 provides.
 
-**Panics abort.** Both profiles build with `panic = "abort"`; the panic handler prints the location
-on the serial line and halts. A loud stop is the behaviour we want for a firmware bug.
+**Panics abort.** Both profiles build with `panic = "abort"` and with overflow checks, so an
+overflow that escaped a check halts instead of computing with a wrapped value; the panic handler
+prints the location on the serial line and halts. A loud stop is the behaviour we want for a
+firmware bug.
 
 ## Checkers
 
@@ -107,9 +109,11 @@ Each property is held by the cheapest checker that can hold it, and every checke
   fuzz/Cargo.toml --bins` before committing: a target that stopped building fuzzes nothing.
 - Miri — `cargo +nightly miri test` over the crates.
 - `harness/sabotage/sweep.py` — breaks each guarded property on purpose and checks its witness
-  goes red. A new guard gets an entry; an entry that survives is a hole.
-- Boots, which only a machine can check: QEMU's `virt` with HVF for quick iteration, and
-  limina's suite with `LIMINA_FIRMWARE` and `LIMINA_GOP_FIRMWARE` both pointing at the build.
+  (`<package>:<test filter>` or `kani:<package>:<module::proofs::name>`) goes red. A new guard
+  gets an entry; an entry that survives is a hole.
+- Boots, which only a machine can check: `scripts/qemu-boot.sh <disk> [pattern]` on QEMU's
+  `virt` with HVF for quick iteration, and limina's suite with `LIMINA_FIRMWARE` and
+  `LIMINA_GOP_FIRMWARE` both pointing at the build.
   A proxy (a status, a log line) is not a boot; the guest reaching userspace, or the pixels on
   its display, is.
 
@@ -121,7 +125,8 @@ a sabotage entry for each guard.
 - `scripts/build.sh` builds `out/cardea.fd`; `README.md` has the toolchain and the build
   variables.
 - `git config core.hooksPath .githooks` once per clone: the pre-commit hook runs `cargo fmt
-  --check` and clippy (`-D warnings`) for the host crates and for the firmware target.
+  --check`, clippy (`-D warnings`) for the host crates and for the firmware target, and checks
+  the fuzz targets build.
 - Commit as work finishes. Never `git add -A`. Never push without asking.
 
 ## Commit messages
