@@ -520,6 +520,7 @@ unsafe extern "efiapi" fn install_configuration_table(
 unsafe extern "efiapi" fn exit_boot_services(_image: Handle, key: usize) -> Status {
     events::signal_group(&efi::EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES);
     if mem::MEMORY.with(|m| m.map.key) != key {
+        events::signal_group(&crate::tcg::EVENT_GROUP_EXIT_BOOT_SERVICES_FAILED);
         return Status::INVALID_PARAMETER;
     }
     events::signal_group(&efi::EVENT_GROUP_EXIT_BOOT_SERVICES);

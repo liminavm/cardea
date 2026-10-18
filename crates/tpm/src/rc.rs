@@ -3,9 +3,10 @@
 
 //! `TPM_RC` response codes (TPM 2.0 Library Part 2 §6.6, `MdePkg/Include/IndustryStandard/Tpm20.h`).
 
-/// A non-zero `TPM_RC` a TPM answered with.
+/// A `TPM_RC` a TPM answered with. Built from the wire by [`ResponseCode::new`]; compared
+/// against the constants below (after [`ResponseCode::base`] for a format-1 code).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ResponseCode(pub u32);
+pub struct ResponseCode(u32);
 
 /// What a format-1 response code points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,77 +22,91 @@ pub enum Subject {
 }
 
 impl ResponseCode {
-    pub const SUCCESS: u32 = 0x000;
-    pub const BAD_TAG: u32 = 0x01E;
-    pub const INITIALIZE: u32 = 0x100;
-    pub const FAILURE: u32 = 0x101;
-    pub const SEQUENCE: u32 = 0x103;
-    pub const DISABLED: u32 = 0x120;
-    pub const EXCLUSIVE: u32 = 0x121;
-    pub const AUTH_TYPE: u32 = 0x124;
-    pub const AUTH_MISSING: u32 = 0x125;
-    pub const POLICY: u32 = 0x126;
-    pub const PCR: u32 = 0x127;
-    pub const PCR_CHANGED: u32 = 0x128;
-    pub const UPGRADE: u32 = 0x12D;
-    pub const REBOOT: u32 = 0x130;
-    pub const COMMAND_SIZE: u32 = 0x142;
-    pub const COMMAND_CODE: u32 = 0x143;
-    pub const AUTHSIZE: u32 = 0x144;
-    pub const AUTH_CONTEXT: u32 = 0x145;
-    pub const NEEDS_TEST: u32 = 0x153;
-    pub const NO_RESULT: u32 = 0x154;
-    pub const SENSITIVE: u32 = 0x155;
+    /// A code as the TPM sent it.
+    pub const fn new(raw: u32) -> ResponseCode {
+        ResponseCode(raw)
+    }
+
+    /// The code on the wire.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub const fn is_success(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const SUCCESS: ResponseCode = ResponseCode(0x000);
+    pub const BAD_TAG: ResponseCode = ResponseCode(0x01E);
+    pub const INITIALIZE: ResponseCode = ResponseCode(0x100);
+    pub const FAILURE: ResponseCode = ResponseCode(0x101);
+    pub const SEQUENCE: ResponseCode = ResponseCode(0x103);
+    pub const DISABLED: ResponseCode = ResponseCode(0x120);
+    pub const EXCLUSIVE: ResponseCode = ResponseCode(0x121);
+    pub const AUTH_TYPE: ResponseCode = ResponseCode(0x124);
+    pub const AUTH_MISSING: ResponseCode = ResponseCode(0x125);
+    pub const POLICY: ResponseCode = ResponseCode(0x126);
+    pub const PCR: ResponseCode = ResponseCode(0x127);
+    pub const PCR_CHANGED: ResponseCode = ResponseCode(0x128);
+    pub const UPGRADE: ResponseCode = ResponseCode(0x12D);
+    pub const REBOOT: ResponseCode = ResponseCode(0x130);
+    pub const COMMAND_SIZE: ResponseCode = ResponseCode(0x142);
+    pub const COMMAND_CODE: ResponseCode = ResponseCode(0x143);
+    pub const AUTHSIZE: ResponseCode = ResponseCode(0x144);
+    pub const AUTH_CONTEXT: ResponseCode = ResponseCode(0x145);
+    pub const NEEDS_TEST: ResponseCode = ResponseCode(0x153);
+    pub const NO_RESULT: ResponseCode = ResponseCode(0x154);
+    pub const SENSITIVE: ResponseCode = ResponseCode(0x155);
 
     /// Format-1 error numbers, before the position bits are added.
-    pub const ASYMMETRIC: u32 = 0x081;
-    pub const ATTRIBUTES: u32 = 0x082;
-    pub const HASH: u32 = 0x083;
-    pub const VALUE: u32 = 0x084;
-    pub const HIERARCHY: u32 = 0x085;
-    pub const KEY_SIZE: u32 = 0x087;
-    pub const MGF: u32 = 0x088;
-    pub const MODE: u32 = 0x089;
-    pub const TYPE: u32 = 0x08A;
-    pub const HANDLE: u32 = 0x08B;
-    pub const KDF: u32 = 0x08C;
-    pub const RANGE: u32 = 0x08D;
-    pub const AUTH_FAIL: u32 = 0x08E;
-    pub const NONCE: u32 = 0x08F;
-    pub const PP: u32 = 0x090;
-    pub const SCHEME: u32 = 0x092;
-    pub const SIZE: u32 = 0x095;
-    pub const SYMMETRIC: u32 = 0x096;
-    pub const TAG: u32 = 0x097;
-    pub const SELECTOR: u32 = 0x098;
-    pub const INSUFFICIENT: u32 = 0x09A;
-    pub const SIGNATURE: u32 = 0x09B;
-    pub const KEY: u32 = 0x09C;
-    pub const POLICY_FAIL: u32 = 0x09D;
-    pub const INTEGRITY: u32 = 0x09F;
-    pub const TICKET: u32 = 0x0A0;
-    pub const BAD_AUTH: u32 = 0x0A2;
-    pub const EXPIRED: u32 = 0x0A3;
-    pub const POLICY_CC: u32 = 0x0A4;
-    pub const BINDING: u32 = 0x0A5;
-    pub const CURVE: u32 = 0x0A6;
-    pub const ECC_POINT: u32 = 0x0A7;
+    pub const ASYMMETRIC: ResponseCode = ResponseCode(0x081);
+    pub const ATTRIBUTES: ResponseCode = ResponseCode(0x082);
+    pub const HASH: ResponseCode = ResponseCode(0x083);
+    pub const VALUE: ResponseCode = ResponseCode(0x084);
+    pub const HIERARCHY: ResponseCode = ResponseCode(0x085);
+    pub const KEY_SIZE: ResponseCode = ResponseCode(0x087);
+    pub const MGF: ResponseCode = ResponseCode(0x088);
+    pub const MODE: ResponseCode = ResponseCode(0x089);
+    pub const TYPE: ResponseCode = ResponseCode(0x08A);
+    pub const HANDLE: ResponseCode = ResponseCode(0x08B);
+    pub const KDF: ResponseCode = ResponseCode(0x08C);
+    pub const RANGE: ResponseCode = ResponseCode(0x08D);
+    pub const AUTH_FAIL: ResponseCode = ResponseCode(0x08E);
+    pub const NONCE: ResponseCode = ResponseCode(0x08F);
+    pub const PP: ResponseCode = ResponseCode(0x090);
+    pub const SCHEME: ResponseCode = ResponseCode(0x092);
+    pub const SIZE: ResponseCode = ResponseCode(0x095);
+    pub const SYMMETRIC: ResponseCode = ResponseCode(0x096);
+    pub const TAG: ResponseCode = ResponseCode(0x097);
+    pub const SELECTOR: ResponseCode = ResponseCode(0x098);
+    pub const INSUFFICIENT: ResponseCode = ResponseCode(0x09A);
+    pub const SIGNATURE: ResponseCode = ResponseCode(0x09B);
+    pub const KEY: ResponseCode = ResponseCode(0x09C);
+    pub const POLICY_FAIL: ResponseCode = ResponseCode(0x09D);
+    pub const INTEGRITY: ResponseCode = ResponseCode(0x09F);
+    pub const TICKET: ResponseCode = ResponseCode(0x0A0);
+    pub const BAD_AUTH: ResponseCode = ResponseCode(0x0A2);
+    pub const EXPIRED: ResponseCode = ResponseCode(0x0A3);
+    pub const POLICY_CC: ResponseCode = ResponseCode(0x0A4);
+    pub const BINDING: ResponseCode = ResponseCode(0x0A5);
+    pub const CURVE: ResponseCode = ResponseCode(0x0A6);
+    pub const ECC_POINT: ResponseCode = ResponseCode(0x0A7);
 
     /// Warnings (format 0 with the severity bit).
-    pub const CONTEXT_GAP: u32 = 0x901;
-    pub const OBJECT_MEMORY: u32 = 0x902;
-    pub const SESSION_MEMORY: u32 = 0x903;
-    pub const MEMORY: u32 = 0x904;
-    pub const SESSION_HANDLES: u32 = 0x905;
-    pub const OBJECT_HANDLES: u32 = 0x906;
-    pub const LOCALITY: u32 = 0x907;
-    pub const YIELDED: u32 = 0x908;
-    pub const CANCELED: u32 = 0x909;
-    pub const TESTING: u32 = 0x90A;
-    pub const NV_RATE: u32 = 0x920;
-    pub const LOCKOUT: u32 = 0x921;
-    pub const RETRY: u32 = 0x922;
-    pub const NV_UNAVAILABLE: u32 = 0x923;
+    pub const CONTEXT_GAP: ResponseCode = ResponseCode(0x901);
+    pub const OBJECT_MEMORY: ResponseCode = ResponseCode(0x902);
+    pub const SESSION_MEMORY: ResponseCode = ResponseCode(0x903);
+    pub const MEMORY: ResponseCode = ResponseCode(0x904);
+    pub const SESSION_HANDLES: ResponseCode = ResponseCode(0x905);
+    pub const OBJECT_HANDLES: ResponseCode = ResponseCode(0x906);
+    pub const LOCALITY: ResponseCode = ResponseCode(0x907);
+    pub const YIELDED: ResponseCode = ResponseCode(0x908);
+    pub const CANCELED: ResponseCode = ResponseCode(0x909);
+    pub const TESTING: ResponseCode = ResponseCode(0x90A);
+    pub const NV_RATE: ResponseCode = ResponseCode(0x920);
+    pub const LOCKOUT: ResponseCode = ResponseCode(0x921);
+    pub const RETRY: ResponseCode = ResponseCode(0x922);
+    pub const NV_UNAVAILABLE: ResponseCode = ResponseCode(0x923);
 
     /// Format 1 carries a handle, parameter or session position (Part 2 §6.6.2).
     pub const fn is_format1(self) -> bool {
@@ -99,11 +114,11 @@ impl ResponseCode {
     }
 
     /// The code without its position: what to compare against the constants above.
-    pub const fn base(self) -> u32 {
+    pub const fn base(self) -> ResponseCode {
         if self.is_format1() {
-            self.0 & 0x0BF
+            ResponseCode(self.0 & 0x0BF)
         } else {
-            self.0
+            self
         }
     }
 
@@ -237,15 +252,15 @@ mod tests {
     #[test]
     fn format1_codes_decode_their_position() {
         // TPM_RC_HASH on parameter 1: 0x080 | 0x003 | P | (1 << 8).
-        let rc = ResponseCode(0x1C3);
+        let rc = ResponseCode::new(0x1C3);
         assert!(rc.is_format1());
         assert_eq!(rc.base(), ResponseCode::HASH);
         assert_eq!(rc.subject(), Subject::Parameter(1));
         assert_eq!(format!("{rc:?}"), "TPM_RC(0x1c3 HASH parameter 1)");
         // TPM_RC_VALUE on handle 1.
-        assert_eq!(ResponseCode(0x184).subject(), Subject::Handle(1));
+        assert_eq!(ResponseCode::new(0x184).subject(), Subject::Handle(1));
         // TPM_RC_AUTH_FAIL on session 1.
-        let rc = ResponseCode(0x98E);
+        let rc = ResponseCode::new(0x98E);
         assert_eq!(rc.base(), ResponseCode::AUTH_FAIL);
         assert_eq!(rc.subject(), Subject::Session(1));
         assert!(!rc.is_warning());
@@ -253,14 +268,14 @@ mod tests {
 
     #[test]
     fn format0_codes_and_warnings() {
-        let rc = ResponseCode(ResponseCode::INITIALIZE);
+        let rc = ResponseCode::INITIALIZE;
         assert!(!rc.is_format1());
         assert_eq!(rc.subject(), Subject::None);
-        assert!(ResponseCode(ResponseCode::RETRY).is_warning());
-        assert!(ResponseCode(ResponseCode::TESTING).is_warning());
-        assert!(!ResponseCode(ResponseCode::COMMAND_CODE).is_warning());
+        assert!(ResponseCode::RETRY.is_warning());
+        assert!(ResponseCode::TESTING.is_warning());
+        assert!(!ResponseCode::COMMAND_CODE.is_warning());
         assert_eq!(
-            format!("{:?}", ResponseCode(ResponseCode::COMMAND_CODE)),
+            format!("{:?}", ResponseCode::COMMAND_CODE),
             "TPM_RC(0x143 COMMAND_CODE)"
         );
     }

@@ -11,21 +11,25 @@
 //! - [`eventlog`]: the crypto-agile event log and the final events table over buffers the
 //!   firmware allocates, with a parser and a replay to PCR values.
 //! - [`events`]: the event types and event data structures edk2 logs, byte for byte.
+//! - [`tcg2`]: the measured boot itself ([`tcg2::MeasuredBoot`]): the sequence below as phases
+//!   that refuse a measurement out of its place, and the checks and statuses of every
+//!   `EFI_TCG2_PROTOCOL` service. The firmware is only the ABI around it.
 //!
 //! # Bring-up
 //!
 //! ```text
 //! let mut tpm = Tpm::new(Tis::new(mmio, delay));
 //! tpm.transport().request_locality()?;
-//! tpm.startup(StartupType::Clear)?;          // TPM_RC_INITIALIZE counts as success
-//! tpm.self_test(false)?;
-//! let banks = tpm.pcr_banks()?;              // janus: SHA-256 only
-//! let mut log = EventLog::new(log_buf, Some(final_buf), banks.active, SpecIdParams::default())?;
-//! log.measure(0, EV_S_CRTM_VERSION, &v, &v, |pcr, d| tpm.pcr_extend(pcr, d))?;
+//! let mut boot = MeasuredBoot::start(tpm, log_buf, Some(final_buf), SpecIdParams::default())?;
+//! boot.measure_platform(&[], firmware, firmware_base)?;   // 1-2 below
+//! boot.secure_boot_policy(&mut vars)?;                   // 3-4, once the variables exist
+//! boot.ready_to_boot(&mut vars)?;                        // 5-7, before each LoadImage
+//! boot.measure_image(file, path)?;                       // 9, from LoadImage; 8 from the disk
+//! boot.exit_boot_services(true)?;                        // 10-11
 //! ```
 //!
-//! Extend only the *active* banks (`PcrBanks::active`): a digest for a bank the TPM does not
-//! implement is `TPM_RC_HASH` (janus implements only SHA-256). `PcrBanks::active_bitmap`
+//! Only the *active* banks are extended (`PcrBanks::active`): a digest for a bank the TPM does
+//! not implement is `TPM_RC_HASH` (janus implements only SHA-256). `PcrBanks::active_bitmap`
 //! differing from `active.bitmap()` means an active bank this crate cannot hash (SM3).
 //!
 //! # The measurements edk2 makes on a boot without Secure Boot
@@ -109,23 +113,55 @@ pub mod command;
 pub mod eventlog;
 pub mod events;
 pub mod hash;
+#[cfg(feature = "mock")]
+pub mod mock;
+pub mod pcr;
 pub mod rc;
+pub mod tcg2;
 pub mod tis;
 
 pub use command::{PcrBanks, StartupType, Tpm};
 pub use eventlog::{EventLog, LogError, MeasureError, SpecIdParams};
 pub use hash::{Banks, Digest, DigestList, HashAlg, MultiHasher};
+pub use pcr::PcrIndex;
 pub use rc::ResponseCode;
+pub use tcg2::{MeasuredBoot, Phase, Tcg2Error};
 pub use tis::{Tis, TisError};
 
 /// Something that carries one TPM command to the TPM and its response back.
 pub trait Transport {
-    type Error;
+    type Error: TransportError;
 
     /// Sends `cmd`, a whole command frame, and writes the response into `rsp`, returning its
     /// length. A response with an error code is still `Ok`: only a failure to exchange the
     /// frames is an error.
     fn transmit(&mut self, cmd: &[u8], rsp: &mut [u8]) -> Result<usize, Self::Error>;
+}
+
+/// What a transport's failure means to `EFI_TCG2_PROTOCOL.SubmitCommand`, which answers
+/// `EFI_BUFFER_TOO_SMALL` for a frame that did not fit and `EFI_DEVICE_ERROR` for the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportFailure {
+    /// The command is not a frame: shorter than a header, or its size field is not its length.
+    InvalidCommand,
+    /// The response is larger than the caller's buffer.
+    ResponseTooLarge,
+    /// The TPM did not take the command whole.
+    CommandNotAccepted,
+    /// The device did not answer, or answered nonsense.
+    Device,
+}
+
+/// The classification every [`Transport::Error`] gives of itself.
+pub trait TransportError {
+    fn failure(&self) -> TransportFailure;
+}
+
+/// A transport that cannot say more than that it failed.
+impl TransportError for () {
+    fn failure(&self) -> TransportFailure {
+        TransportFailure::Device
+    }
 }
 
 /// Why a TPM command failed.
@@ -137,8 +173,8 @@ pub enum TpmError<E> {
     Response(ResponseCode),
     /// The response does not parse, or disagrees with its own header.
     Malformed,
-    /// An argument no TPM would accept (a PCR above 23, an empty digest list, a PCR read from
-    /// a bank that is not allocated).
+    /// An argument no TPM would accept (an empty digest list, a PCR read from a bank that is
+    /// not allocated).
     InvalidArgument,
 }
 

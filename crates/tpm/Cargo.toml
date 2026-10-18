@@ -8,10 +8,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cardea-pe.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 
+[features]
+# The mock TIS register file and clock (`cardea_tpm::mock`), for tests and fuzz targets.
+mock = []
+
 [dev-dependencies]
+cardea-tpm = { path = ".", features = ["mock"] }
 # The vTPM engine behind libkrun's TIS device, for end-to-end tests of the driver and the log.
 janus = { git = "https://github.com/liminavm/janus", rev = "3f7721ff32a83f5d9a545f8fc5ad7b6587c4c2bd" }
 
