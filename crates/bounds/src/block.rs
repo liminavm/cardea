@@ -106,6 +106,8 @@ mod tests {
         assert_eq!(last_block(0, 512), None);
         assert_eq!(last_block(7, 4096), None);
         assert_eq!(last_block(1 << 55, 512), None);
+        // A product that wraps to a small nonzero capacity.
+        assert_eq!(last_block((1 << 55) + 1, 512), None);
         assert_eq!(last_block(100, 0), None);
     }
 }

@@ -136,7 +136,7 @@ SABOTAGES = [
         'an XSDT shorter than its header may be accepted',
         'crates/acpi/src/lib.rs',
         '    if len < HEADER_SIZE || !(len - HEADER_SIZE).is_multiple_of(8) {',
-        '    if len < HEADER_SIZE - 1 || !len.abs_diff(HEADER_SIZE).is_multiple_of(8) {',
+        '    if !len.wrapping_sub(HEADER_SIZE).is_multiple_of(8) {',
         'cardea-acpi:a_broken_xsdt_is_refused',
     ),
 ]

@@ -236,7 +236,7 @@ mod tests {
         let mut w = window(64, &[0x1000]);
         w[64] = b'R';
         assert_eq!(parse(&w, BASE), Err(Error::BadXsdtSignature));
-        for len in [0u32, 8, 35, 37, 44 + 8, u32::MAX] {
+        for len in [0u32, 4, 8, 28, 35, 37, 44 + 8, u32::MAX] {
             let mut w = window(64, &[0x1000]);
             w[68..72].copy_from_slice(&len.to_le_bytes());
             assert_eq!(parse(&w, BASE), Err(Error::BadXsdtLength), "{len}");
