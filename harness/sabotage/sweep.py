@@ -118,6 +118,27 @@ SABOTAGES = [
         '    let bytes = sectors.wrapping_mul(512);',
         'cardea-bounds:capacity_is_whole_blocks_that_fit',
     ),
+    (
+        'an XSDT pointer outside the ACPI window may be followed',
+        'crates/acpi/src/lib.rs',
+        '        .ok_or(Error::XsdtOutsideWindow)?;\n    let header = off',
+        '        .unwrap_or(0);\n    let header = off',
+        'cardea-acpi:an_xsdt_outside_the_window_is_refused',
+    ),
+    (
+        'an XSDT may run past the window',
+        'crates/acpi/src/lib.rs',
+        '        .and_then(|end| window.get(off..end))\n        .ok_or(Error::BadXsdtLength)?;',
+        '        .and_then(|end| window.get(off..end.min(window.len())))\n        .ok_or(Error::BadXsdtLength)?;',
+        'kani:cardea-acpi:proofs::a_parsed_xsdt_lies_inside_the_window',
+    ),
+    (
+        'an XSDT shorter than its header may be accepted',
+        'crates/acpi/src/lib.rs',
+        '    if len < HEADER_SIZE || !(len - HEADER_SIZE).is_multiple_of(8) {',
+        '    if len < HEADER_SIZE - 1 || !len.abs_diff(HEADER_SIZE).is_multiple_of(8) {',
+        'cardea-acpi:a_broken_xsdt_is_refused',
+    ),
 ]
 
 

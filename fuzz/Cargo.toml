@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+cardea-acpi = { path = "../crates/acpi" }
 cardea-bounds = { path = "../crates/bounds" }
 cardea-pe = { path = "../crates/pe" }
 cardea-virtqueue = { path = "../crates/virtqueue" }
@@ -37,6 +38,13 @@ bench = false
 [[bin]]
 name = "bounds"
 path = "fuzz_targets/bounds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acpi_window"
+path = "fuzz_targets/acpi_window.rs"
 test = false
 doc = false
 bench = false

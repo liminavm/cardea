@@ -13,6 +13,7 @@ test = false
 bench = false
 
 [dependencies]
+cardea-acpi.workspace = true
 cardea-bounds.workspace = true
 cardea-fat.workspace = true
 cardea-gfx.workspace = true
