@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/fat",
     "crates/gfx",
+    "crates/memmap",
     "crates/partition",
     "crates/pe",
     "crates/tpm",
@@ -31,6 +32,7 @@ publish = false
 [workspace.dependencies]
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }
+cardea-memmap = { path = "crates/memmap" }
 cardea-partition = { path = "crates/partition" }
 cardea-pe = { path = "crates/pe" }
 cardea-tpm = { path = "crates/tpm" }

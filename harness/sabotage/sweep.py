@@ -55,6 +55,48 @@ SABOTAGES = [
         '    let end = off.checked_add(3).ok_or(Error::Truncated)?;\n    let b = data.get(off..end + 1)',
         'kani:cardea-pe:proofs::readers_stay_inside_the_buffer',
     ),
+    (
+        'a page count may exceed the address space',
+        'crates/memmap/src/lib.rs',
+        '        if n == 0 || n > MAX_PAGES {',
+        '        if n == 0 {',
+        'cardea-memmap:huge_page_counts_are_refused',
+    ),
+    (
+        'a range may run past the end of the address space',
+        'crates/memmap/src/lib.rs',
+        '        if !start.is_page_aligned() || start.0 + pages.bytes() > MAX_ADDRESS + 1 {',
+        '        if !start.is_page_aligned() {',
+        'cardea-memmap:addresses_beyond_the_address_space_are_refused',
+    ),
+    (
+        'an image may free memory it did not allocate',
+        'crates/memmap/src/lib.rs',
+        '        if r.origin != who || who == Origin::Free || who == Origin::Platform {',
+        '        if who == Origin::Free {',
+        'cardea-memmap:images_free_only_their_own_pages',
+    ),
+    (
+        'an image may free firmware memory (proof)',
+        'crates/memmap/src/lib.rs',
+        '        if r.origin != who || who == Origin::Free || who == Origin::Platform {',
+        '        if who == Origin::Free {',
+        'kani:cardea-memmap:proofs::images_cannot_free_firmware_or_platform_memory',
+    ),
+    (
+        'an allocation may overlap the region above it',
+        'crates/memmap/src/lib.rs',
+        '                let s = top.checked_sub(size)? & !(align - 1);\n                (s >= r.start.0).then_some(PhysAddr(s))',
+        '                let s = top.checked_sub(size)? & !(align - 1);\n                (s + size >= r.start.0).then_some(PhysAddr(s))',
+        'kani:cardea-memmap:proofs::allocate_never_wraps_and_keeps_the_invariant',
+    ),
+    (
+        'a retype may answer for a range outside its region',
+        'crates/memmap/src/lib.rs',
+        '            .position(|r| r.start <= start && end <= r.end())\n            .ok_or(Error::NotFound)?;\n        let r = self.regions[i];\n        if r.kind != from {',
+        '            .position(|r| r.start <= start)\n            .ok_or(Error::NotFound)?;\n        let r = self.regions[i];\n        if r.kind != from {',
+        'kani:cardea-memmap:proofs::retype_never_wraps_and_keeps_the_invariant',
+    ),
 ]
 
 

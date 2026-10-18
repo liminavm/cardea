@@ -46,6 +46,7 @@ version = "0.1.0"
 dependencies = [
  "cardea-fat",
  "cardea-gfx",
+ "cardea-memmap",
  "cardea-partition",
  "cardea-pe",
  "cardea-tpm",
@@ -62,6 +63,10 @@ version = "0.1.0"
 
 [[package]]
 name = "cardea-gfx"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-memmap"
 version = "0.1.0"
 
 [[package]]

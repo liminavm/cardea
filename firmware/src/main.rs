@@ -142,6 +142,7 @@ fn init_memory(m: &machine::Machine) {
             low,
             uefi::CONVENTIONAL_MEMORY,
             uefi::BOOT_SERVICES_DATA,
+            mem::Origin::Platform,
         );
         if let Some(size) = smbios_size() {
             // The whole runtime granule around the tables (the device tree shares it).
@@ -153,6 +154,7 @@ fn init_memory(m: &machine::Machine) {
                 (last - first) / mem::PAGE,
                 uefi::BOOT_SERVICES_DATA,
                 uefi::RUNTIME_SERVICES_DATA,
+                mem::Origin::Platform,
             );
         }
         let text = (text_end() - start) / mem::PAGE;
@@ -161,12 +163,14 @@ fn init_memory(m: &machine::Machine) {
             text,
             uefi::CONVENTIONAL_MEMORY,
             uefi::RUNTIME_SERVICES_CODE,
+            mem::Origin::Firmware,
         );
         let _ = map.retype(
             text_end(),
             mem::pages_for(end - text_end()),
             uefi::CONVENTIONAL_MEMORY,
             uefi::RUNTIME_SERVICES_DATA,
+            mem::Origin::Firmware,
         );
         if let Some(vars) = m.efi_vars {
             let _ = map.add(
@@ -230,8 +234,8 @@ extern "C" fn boot_services_phase() -> ! {
             for r in mm.map.regions() {
                 println!(
                     "  {:#014x}-{:#014x} type {:2} attr {:#x}",
-                    r.start,
-                    r.start + r.pages * mem::PAGE,
+                    r.start(),
+                    r.end(),
                     r.kind,
                     r.attrs
                 );

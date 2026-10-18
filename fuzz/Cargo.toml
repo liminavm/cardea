@@ -12,6 +12,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 cardea-pe = { path = "../crates/pe" }
 sha2 = { version = "0.11.1", default-features = false }
+arbitrary = { version = "1.4.2", features = ["derive"] }
+cardea-memmap = { path = "../crates/memmap" }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
 # sees it.
@@ -21,6 +23,13 @@ members = ["."]
 [[bin]]
 name = "pe_image"
 path = "fuzz_targets/pe_image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "memmap_ops"
+path = "fuzz_targets/memmap_ops.rs"
 test = false
 doc = false
 bench = false

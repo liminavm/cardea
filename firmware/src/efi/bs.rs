@@ -59,7 +59,7 @@ unsafe extern "efiapi" fn allocate_pages(
     if addr.is_null() || !valid_alloc_type(kind) {
         return Status::INVALID_PARAMETER;
     }
-    match mem::allocate_pages(how, kind, pages as u64, unsafe { *addr }) {
+    match mem::allocate_image_pages(how, kind, pages as u64, unsafe { *addr }) {
         Ok(a) => {
             unsafe { *addr = a };
             Status::SUCCESS
@@ -69,7 +69,7 @@ unsafe extern "efiapi" fn allocate_pages(
 }
 
 unsafe extern "efiapi" fn free_pages(addr: efi::PhysicalAddress, pages: usize) -> Status {
-    status(mem::free_pages(addr, pages as u64))
+    status(mem::free_image_pages(addr, pages as u64))
 }
 
 unsafe extern "efiapi" fn get_memory_map(
@@ -105,9 +105,9 @@ unsafe extern "efiapi" fn get_memory_map(
                 core::ptr::write_bytes(d as *mut u8, 0, DESCRIPTOR_SIZE);
                 d.write_unaligned(efi::MemoryDescriptor {
                     r#type: r.kind,
-                    physical_start: r.start,
+                    physical_start: r.start(),
                     virtual_start: 0,
-                    number_of_pages: r.pages,
+                    number_of_pages: r.pages(),
                     attribute: r.attrs,
                 });
             }
