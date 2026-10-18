@@ -384,3 +384,31 @@ fn fsinfo_free_count_is_not_trusted_over_the_fat() {
     let stored = u32::from_le_bytes(dev.data[512 + 488..512 + 492].try_into().unwrap());
     assert_eq!(stored, cluster_count - 1);
 }
+
+/// Entries behind a directory's END marker (first byte 0) are unreachable by definition
+/// (FAT specification §6); a new entry must never be placed behind it, and the marker must
+/// still terminate the directory after the entry is written.
+#[test]
+fn new_entries_never_land_behind_the_end_marker() {
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    let g = geometry(&img);
+    put_entry(&mut img, g.root_off, b"A          ", 0x20, 0, 0);
+    // Entry 1 is END; entry 2 looks used; entries 3.. are END again.
+    put_entry(&mut img, g.root_off + 64, b"GARBAGE    ", 0x20, 0, 0);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let mut root = fs.root();
+    let name = "needs three slots.txt";
+    let h = open(&mut fs, &root, name, OpenMode::Create).unwrap();
+    fs.close(h).unwrap();
+    let h = open(&mut fs, &root, name, OpenMode::Read).unwrap();
+    fs.close(h).unwrap();
+    assert_eq!(names(&mut fs, &mut root), vec!["A", name]);
+    // A one-slot entry and the volume label take the same path.
+    let h = open(&mut fs, &root, "B", OpenMode::Create).unwrap();
+    fs.close(h).unwrap();
+    fs.set_volume_label(&u("LBL")).unwrap();
+    assert_eq!(names(&mut fs, &mut root), vec!["A", name, "B"]);
+    fs.close(root).unwrap();
+    let dev = fs.unmount().unwrap();
+    fsck("end-marker.img", &dev.data);
+}

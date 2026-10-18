@@ -504,13 +504,32 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         Ok(())
     }
 
-    /// Find (or make, by growing the directory) `n` consecutive free entries.
-    fn free_run(&mut self, dir: usize, n: u32) -> Result<u32> {
+    /// How many entries directory `dir` can hold as it stands.
+    fn dir_capacity(&mut self, dir: usize) -> Result<u32> {
+        if self.is_fixed_root(dir) {
+            return Ok(self.vol.layout.root_entries);
+        }
+        let per_cluster = self.cluster_size() / ENTRY_SIZE;
+        let clusters = table::chain_len(self.extents(dir)?) as u64;
+        Ok((clusters * per_cluster).min(MAX_DIR_ENTRIES as u64) as u32)
+    }
+
+    /// Find (or make, by growing the directory) `n` consecutive free entries, and claim them:
+    /// the caller writes every one of them next. The first END entry (first byte 0) is the
+    /// directory's logical end (FAT specification §6): whatever lies behind it is unreachable,
+    /// so the run may extend through it, never starts behind it, and the directory is
+    /// terminated again right after the run.
+    fn claim_run(&mut self, dir: usize, n: u32) -> Result<u32> {
         let mut run_start = 0;
         let mut run = 0;
         let mut index = 0;
+        let mut at_end = false;
         while let Some(raw) = self.read_raw(dir, index)? {
-            if raw.is_free() || raw.is_end() {
+            if raw.is_end() {
+                at_end = true;
+                break;
+            }
+            if raw.is_free() {
                 if run == 0 {
                     run_start = index;
                 }
@@ -523,20 +542,37 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             }
             index += 1;
         }
-        // `index` is now the directory's capacity in entries.
-        if self.is_fixed_root(dir) {
-            return Err(Error::VolumeFull);
-        }
+        // The run continues from `index` through the END entries (or the directory is full
+        // to its capacity and must grow).
         if run == 0 {
             run_start = index;
         }
-        let missing = (n - run) as u64 * ENTRY_SIZE;
-        let clusters = missing.div_ceil(self.cluster_size()) as u32;
-        let new_cap = index as u64 + clusters as u64 * self.cluster_size() / ENTRY_SIZE;
-        if new_cap > MAX_DIR_ENTRIES as u64 {
-            return Err(Error::VolumeFull);
+        let capacity = if at_end {
+            self.dir_capacity(dir)?
+        } else {
+            index
+        };
+        let run_end = run_start as u64 + n as u64;
+        if run_end > capacity as u64 {
+            if self.is_fixed_root(dir) {
+                return Err(Error::VolumeFull);
+            }
+            let missing = (run_end - capacity as u64) * ENTRY_SIZE;
+            let clusters = missing.div_ceil(self.cluster_size()) as u32;
+            let new_cap = capacity as u64 + clusters as u64 * self.cluster_size() / ENTRY_SIZE;
+            if new_cap > MAX_DIR_ENTRIES as u64 {
+                return Err(Error::VolumeFull);
+            }
+            self.grow_dir(dir, clusters)?;
         }
-        self.grow_dir(dir, clusters)?;
+        if at_end {
+            // Re-terminate behind the run, so the bytes behind the old END stay unreachable.
+            // (A grown cluster is zero already; the write is then a no-op.)
+            let after = run_end as u32;
+            if let Some(off) = self.entry_offset(dir, after)? {
+                self.vol.write(off, &[0u8; ENTRY_SIZE as usize])?;
+            }
+        }
         Ok(run_start)
     }
 
@@ -563,7 +599,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         raw.set_name(&short);
         raw.0[12] = 0;
         let slots = lfn.len() as u32 + 1;
-        let start = self.free_run(dir, slots)?;
+        let start = self.claim_run(dir, slots)?;
         for (k, e) in lfn.iter().enumerate() {
             self.write_raw(dir, start + k as u32, &RawEntry(*e))?;
         }
@@ -1351,7 +1387,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 e.set_name(&raw);
                 e.set_attr(dirent::ATTR_VOLUME_ID);
                 e.set_modified(&now);
-                let index = self.free_run(ROOT, 1)?;
+                let index = self.claim_run(ROOT, 1)?;
                 self.write_raw(ROOT, index, &e)
             }
         }
