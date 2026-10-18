@@ -26,7 +26,9 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "cardea-gfx",
+ "cardea-memmap",
  "cardea-pe",
+ "cardea-time",
  "cardea-varstore",
  "libfuzzer-sys",
  "sha2",
@@ -37,11 +39,19 @@ name = "cardea-gfx"
 version = "0.1.0"
 
 [[package]]
+name = "cardea-memmap"
+version = "0.1.0"
+
+[[package]]
 name = "cardea-pe"
 version = "0.1.0"
 dependencies = [
  "sha2",
 ]
+
+[[package]]
+name = "cardea-time"
+version = "0.1.0"
 
 [[package]]
 name = "cardea-varstore"

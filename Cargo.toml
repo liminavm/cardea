@@ -3,8 +3,10 @@ resolver = "3"
 members = [
     "crates/fat",
     "crates/gfx",
+    "crates/memmap",
     "crates/partition",
     "crates/pe",
+    "crates/time",
     "crates/tpm",
     "crates/varstore",
     "firmware",
@@ -14,8 +16,10 @@ members = [
 default-members = [
     "crates/fat",
     "crates/gfx",
+    "crates/memmap",
     "crates/partition",
     "crates/pe",
+    "crates/time",
     "crates/tpm",
     "crates/varstore",
 ]
@@ -31,8 +35,10 @@ publish = false
 [workspace.dependencies]
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }
+cardea-memmap = { path = "crates/memmap" }
 cardea-partition = { path = "crates/partition" }
 cardea-pe = { path = "crates/pe" }
+cardea-time = { path = "crates/time" }
 cardea-tpm = { path = "crates/tpm" }
 cardea-varstore = { path = "crates/varstore" }
 fdt = "0.1.5"

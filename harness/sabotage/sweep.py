@@ -160,6 +160,62 @@ SABOTAGES = [
         '                true\n            } else {',
         'cardea-varstore:two_added_copies_walk_once',
     ),
+    (
+        'a page count may exceed the address space',
+        'crates/memmap/src/lib.rs',
+        '        if n == 0 || n > MAX_PAGES {',
+        '        if n == 0 {',
+        'cardea-memmap:huge_page_counts_are_refused',
+    ),
+    (
+        'a range may run past the end of the address space',
+        'crates/memmap/src/lib.rs',
+        '        if !start.is_page_aligned() || start.0 + pages.bytes() > MAX_ADDRESS + 1 {',
+        '        if !start.is_page_aligned() {',
+        'cardea-memmap:addresses_beyond_the_address_space_are_refused',
+    ),
+    (
+        'an image may free memory it did not allocate',
+        'crates/memmap/src/lib.rs',
+        '        if r.origin != who || who == Origin::Free || who == Origin::Platform {',
+        '        if who == Origin::Free {',
+        'cardea-memmap:images_free_only_their_own_pages',
+    ),
+    (
+        'an image may free firmware memory (proof)',
+        'crates/memmap/src/lib.rs',
+        '        if r.origin != who || who == Origin::Free || who == Origin::Platform {',
+        '        if who == Origin::Free {',
+        'kani:cardea-memmap:proofs::images_cannot_free_firmware_or_platform_memory',
+    ),
+    (
+        'a split may leave the head overlapping the allocation',
+        'crates/memmap/src/lib.rs',
+        '            self.regions[i].pages = Pages(head);',
+        '            self.regions[i].pages = Pages(head + 1);',
+        'kani:cardea-memmap:proofs::allocate_never_wraps_and_keeps_the_invariant',
+    ),
+    (
+        'a retype may answer for a range outside its region',
+        'crates/memmap/src/lib.rs',
+        '            .position(|r| r.start <= start && end <= r.end())\n            .ok_or(Error::NotFound)?;\n        let r = self.regions[i];\n        if r.kind != from {',
+        '            .position(|r| r.start <= start)\n            .ok_or(Error::NotFound)?;\n        let r = self.regions[i];\n        if r.kind != from {',
+        'kani:cardea-memmap:proofs::retype_never_wraps_and_keeps_the_invariant',
+    ),
+    (
+        'a day the month does not have is accepted',
+        'crates/time/src/lib.rs',
+        '            && self.day <= days_in_month(self.year, self.month)\n',
+        '            && self.day <= 31\n',
+        'cardea-time:invalid_fields_are_refused',
+    ),
+    (
+        'a leap day is lost converting the clock',
+        'crates/time/src/lib.rs',
+        '    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;',
+        '    let doe = yoe * 365 + yoe / 4 + doy;',
+        'kani:cardea-time:proofs::pl031_seconds_round_trip',
+    ),
 ]
 
 
