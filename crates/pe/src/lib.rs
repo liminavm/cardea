@@ -172,11 +172,22 @@ pub fn machine(data: &[u8]) -> Result<u16, Error> {
     read_u16(data, pe + 4)
 }
 
-/// One `IMAGE_DATA_DIRECTORY` entry. `virtual_address` is an RVA, except for the security
-/// directory where it is a file offset.
+/// An offset from the image base: where something sits in the *loaded* image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Rva(pub u32);
+
+/// An offset into the image *file*. The two spaces differ wherever `PointerToRawData` and
+/// `VirtualAddress` do, which is every image with a section alignment above its file
+/// alignment; a slice taken in the wrong one reads the wrong bytes without failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileOffset(pub u32);
+
+/// One `IMAGE_DATA_DIRECTORY` entry: `A` says which space its address is in. The security
+/// directory is the only one addressed by file offset (PE/COFF "Optional Header Data
+/// Directories"); every other directory is an RVA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DataDirectory {
-    pub virtual_address: u32,
+pub struct DataDirectory<A> {
+    pub address: A,
     pub size: u32,
 }
 
@@ -186,9 +197,9 @@ pub struct Section {
     /// The raw 8-byte name; long names appear as "/NNN" string-table references.
     pub name: [u8; 8],
     pub virtual_size: u32,
-    pub virtual_address: u32,
+    pub virtual_address: Rva,
     pub size_of_raw_data: u32,
-    pub pointer_to_raw_data: u32,
+    pub pointer_to_raw_data: FileOffset,
     pub characteristics: u32,
 }
 
@@ -229,9 +240,9 @@ impl Section {
         Section {
             name,
             virtual_size: u32_at(8),
-            virtual_address: u32_at(12),
+            virtual_address: Rva(u32_at(12)),
             size_of_raw_data: u32_at(16),
-            pointer_to_raw_data: u32_at(20),
+            pointer_to_raw_data: FileOffset(u32_at(20)),
             characteristics: u32_at(36),
         }
     }
@@ -366,17 +377,21 @@ impl<'a> PeImage<'a> {
         for s in image.sections() {
             let end = s
                 .virtual_address
+                .0
                 .checked_add(s.loaded_size())
                 .ok_or(Error::Malformed("section end overflows"))?;
             if end > size_of_image {
                 return Err(Error::Malformed("section extends past SizeOfImage"));
             }
             if s.size_of_raw_data > 0 {
-                if s.virtual_address < size_of_headers || s.pointer_to_raw_data < size_of_headers {
+                if s.virtual_address.0 < size_of_headers
+                    || s.pointer_to_raw_data.0 < size_of_headers
+                {
                     return Err(Error::Malformed("section overlaps the headers"));
                 }
                 let raw_end = s
                     .pointer_to_raw_data
+                    .0
                     .checked_add(s.size_of_raw_data)
                     .ok_or(Error::Malformed("section raw data overflows"))?;
                 if raw_end as usize > data.len() {
@@ -385,11 +400,12 @@ impl<'a> PeImage<'a> {
             }
         }
 
-        if let Some(sec) = image.data_directory(DIRECTORY_SECURITY)
+        if let Some(sec) = image.security_directory()
             && sec.size != 0
         {
             let end = sec
-                .virtual_address
+                .address
+                .0
                 .checked_add(sec.size)
                 .ok_or(Error::Malformed("certificate table overflows"))?;
             if end as usize > data.len() {
@@ -471,29 +487,43 @@ impl<'a> PeImage<'a> {
         }
     }
 
-    /// The data directory at `index`, if the optional header has that many.
-    pub fn data_directory(&self, index: usize) -> Option<DataDirectory> {
+    /// The raw `(VirtualAddress, Size)` pair of the data directory at `index`, if the optional
+    /// header has that many. The typed accessors below know which space the address is in;
+    /// this is for the directories they do not cover.
+    pub fn data_directory(&self, index: usize) -> Option<(u32, u32)> {
         if index >= self.number_of_directories {
             return None;
         }
         let off = self.opt + OPTIONAL_HEADER_FIXED_SIZE + 8 * index;
+        Some((
+            read_u32(self.data, off).ok()?,
+            read_u32(self.data, off + 4).ok()?,
+        ))
+    }
+
+    fn rva_directory(&self, index: usize) -> Option<DataDirectory<Rva>> {
+        let (address, size) = self.data_directory(index)?;
         Some(DataDirectory {
-            virtual_address: read_u32(self.data, off).ok()?,
-            size: read_u32(self.data, off + 4).ok()?,
+            address: Rva(address),
+            size,
         })
     }
 
-    pub fn base_relocation_directory(&self) -> Option<DataDirectory> {
-        self.data_directory(DIRECTORY_BASE_RELOCATION)
+    pub fn base_relocation_directory(&self) -> Option<DataDirectory<Rva>> {
+        self.rva_directory(DIRECTORY_BASE_RELOCATION)
     }
 
-    /// The attribute certificate table (its address is a file offset).
-    pub fn security_directory(&self) -> Option<DataDirectory> {
-        self.data_directory(DIRECTORY_SECURITY)
+    /// The attribute certificate table, the one directory addressed by file offset.
+    pub fn security_directory(&self) -> Option<DataDirectory<FileOffset>> {
+        let (address, size) = self.data_directory(DIRECTORY_SECURITY)?;
+        Some(DataDirectory {
+            address: FileOffset(address),
+            size,
+        })
     }
 
-    pub fn debug_directory(&self) -> Option<DataDirectory> {
-        self.data_directory(DIRECTORY_DEBUG)
+    pub fn debug_directory(&self) -> Option<DataDirectory<Rva>> {
+        self.rva_directory(DIRECTORY_DEBUG)
     }
 
     pub(crate) fn checksum_offset(&self) -> usize {
@@ -538,5 +568,49 @@ mod proofs {
         }
         assert_eq!(read_u16(data, off).is_ok(), off.saturating_add(2) <= len);
         assert_eq!(read_u64(data, off).is_ok(), off.saturating_add(8) <= len);
+    }
+
+    /// Whatever a section header says, what `load` copies never exceeds the raw data, and what
+    /// the section occupies never falls short of either its virtual size or what is copied.
+    #[kani::proof]
+    fn section_sizes_nest() {
+        let bytes: [u8; SECTION_HEADER_SIZE] = kani::any();
+        let s = Section::from_bytes(&bytes);
+        assert!(s.copy_size() <= s.size_of_raw_data);
+        assert!(s.loaded_size() >= s.virtual_size);
+        assert!(s.loaded_size() >= s.copy_size());
+        assert!(s.name_bytes().len() <= 8);
+    }
+
+    /// The certificate table iterator stays inside its table for every table of up to 24
+    /// bytes: each certificate's data lies within it, and the walk ends.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn certificates_stay_inside_the_table() {
+        let bytes: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 24);
+        let table = &bytes[..len];
+        let mut it = Certificates { table, offset: 0 };
+        let mut n = 0;
+        while let Some(c) = it.next() {
+            n += 1;
+            assert!(n <= 3);
+            if let Ok(c) = c {
+                assert!(
+                    c.data.len() <= len.saturating_sub(authenticode::WIN_CERTIFICATE_HEADER_SIZE)
+                );
+            }
+        }
+    }
+
+    /// Rounding a size up to a page never goes below it, lands on a page, and saturates at
+    /// the last page rather than wrapping.
+    #[kani::proof]
+    fn page_round_up_is_monotone_and_aligned() {
+        let v: u32 = kani::any();
+        let r = load::page_round_up(v);
+        assert!(r >= v || v > !(PAGE_SIZE - 1));
+        assert!(r % PAGE_SIZE == 0);
     }
 }

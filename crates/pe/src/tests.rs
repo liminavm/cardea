@@ -215,8 +215,8 @@ fn parses_headers() {
     let names: Vec<&[u8]> = img.sections().map(|s| s.name).map(|n| leak(n)).collect();
     assert_eq!(names, [&b".data"[..], b".text", b".reloc"]);
     assert_eq!(
-        img.base_relocation_directory().unwrap().virtual_address,
-        0x2000
+        img.base_relocation_directory().unwrap().address,
+        Rva(0x2000)
     );
     assert_eq!(img.security_directory().unwrap().size, 0);
     assert_eq!(img.debug_directory().unwrap().size, 0);
@@ -272,6 +272,64 @@ fn rejects_section_outside_image() {
         PeImage::parse(&s.build()),
         Err(Error::Malformed(_))
     ));
+}
+
+#[test]
+fn rejects_raw_data_past_the_file() {
+    // A section whose raw data runs past the file: `Truncated`, never a read past the slice
+    // in `load` or in the digest.
+    let mut s = sample();
+    s.sections[1].file_off = 0x800;
+    let mut f = s.build();
+    let text = OPT + 112 + 8 * 16 + 40; // the second section header
+    put32(&mut f, text + 16, 0x1000); // SizeOfRawData
+    assert_eq!(PeImage::parse(&f).err(), Some(Error::Truncated));
+    put32(&mut f, text + 16, 0x200);
+    put32(&mut f, text + 20, 0xffff_ff00); // PointerToRawData
+    assert!(matches!(
+        PeImage::parse(&f),
+        Err(Error::Malformed("section raw data overflows"))
+    ));
+}
+
+#[test]
+fn rejects_zero_section_alignment() {
+    let mut s = sample();
+    s.section_alignment = 0;
+    assert!(matches!(
+        PeImage::parse(&s.build()),
+        Err(Error::Malformed("SectionAlignment not a power of two"))
+    ));
+    s.section_alignment = 0x1800;
+    assert!(matches!(
+        PeImage::parse(&s.build()),
+        Err(Error::Malformed("SectionAlignment not a power of two"))
+    ));
+}
+
+#[test]
+fn certificate_table_overlapping_hashed_data_is_an_error() {
+    // HashPeImage step 16: with the certificate table larger than what follows the sections,
+    // `FileSize < SumOfBytesHashed + CertSize` and the hash fails.
+    let mut s = sample();
+    s.certs = vec![(
+        WIN_CERT_REVISION_2_0,
+        WIN_CERT_TYPE_PKCS_SIGNED_DATA,
+        pattern(0x20, 1),
+    )];
+    let mut f = s.build();
+    let dirs = OPT + 112;
+    let start = u32::from_le_bytes(f[dirs + 32..dirs + 36].try_into().unwrap());
+    let size = u32::from_le_bytes(f[dirs + 36..dirs + 40].try_into().unwrap());
+    // Same end, so `parse` still accepts it; the table now claims the last section's bytes
+    // (and more than the 0x100-byte gap between .data and .text could make up for).
+    put32(&mut f, dirs + 32, start - 0x200);
+    put32(&mut f, dirs + 36, size + 0x200);
+    let img = PeImage::parse(&f).unwrap();
+    assert_eq!(
+        img.authenticode_digest::<Sha256>().err(),
+        Some(Error::Malformed("certificate table overlaps hashed data"))
+    );
 }
 
 #[test]
@@ -411,25 +469,25 @@ fn memory_protections_follow_sections() {
         ranges,
         [
             MemoryProtection {
-                rva: 0,
+                rva: Rva(0),
                 size: 0x1000,
                 writable: false,
                 executable: false
             },
             MemoryProtection {
-                rva: 0x3000,
+                rva: Rva(0x3000),
                 size: 0x2000,
                 writable: true,
                 executable: false
             },
             MemoryProtection {
-                rva: 0x1000,
+                rva: Rva(0x1000),
                 size: 0x1000,
                 writable: false,
                 executable: true
             },
             MemoryProtection {
-                rva: 0x2000,
+                rva: Rva(0x2000),
                 size: 0x1000,
                 writable: false,
                 executable: false
@@ -621,21 +679,15 @@ fn hostile_input_never_panics() {
 // ---------------------------------------------------------------------------------------------
 // Fixtures: real Fedora 44 aarch64 binaries, found through $CARDEA_FIXTURES/pe.
 
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    let Some(dir) = std::env::var_os("CARDEA_FIXTURES") else {
-        eprintln!("CARDEA_FIXTURES not set; skipping {name}");
-        return None;
-    };
+/// A fixture, or a loud failure: these tests are `#[ignore]`d, so whoever runs them asked
+/// for the fixtures and must not get a vacuous pass.
+fn fixture(name: &str) -> Vec<u8> {
+    let dir = std::env::var_os("CARDEA_FIXTURES")
+        .expect("CARDEA_FIXTURES must name the directory holding pe/*.efi");
     let path: PathBuf = [dir.into(), PathBuf::from("pe"), PathBuf::from(name)]
         .iter()
         .collect();
-    match std::fs::read(&path) {
-        Ok(d) => Some(d),
-        Err(e) => {
-            eprintln!("{}: {e}; skipping", path.display());
-            None
-        }
-    }
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -676,10 +728,11 @@ const EXPECTED: &[Expected] = &[
     },
 ];
 
+#[ignore = "needs CARDEA_FIXTURES=<dir> holding pe/*.efi and f44-efi.vars; run with `cargo test -- --ignored`"]
 #[test]
 fn fixture_authenticode_digests() {
     for e in EXPECTED {
-        let Some(f) = fixture(e.name) else { continue };
+        let f = fixture(e.name);
         let img = PeImage::parse(&f).unwrap();
         assert_eq!(
             hex(&img.authenticode_digest::<Sha256>().unwrap()),
@@ -708,10 +761,11 @@ fn fixture_authenticode_digests() {
     }
 }
 
+#[ignore = "needs CARDEA_FIXTURES=<dir> holding pe/*.efi and f44-efi.vars; run with `cargo test -- --ignored`"]
 #[test]
 fn fixture_certificates() {
     for e in EXPECTED {
-        let Some(f) = fixture(e.name) else { continue };
+        let f = fixture(e.name);
         let img = PeImage::parse(&f).unwrap();
         let certs: Vec<Certificate> = img.certificates().map(Result::unwrap).collect();
         assert!(!certs.is_empty(), "{} is signed", e.name);
@@ -731,10 +785,11 @@ fn fixture_certificates() {
     }
 }
 
+#[ignore = "needs CARDEA_FIXTURES=<dir> holding pe/*.efi and f44-efi.vars; run with `cargo test -- --ignored`"]
 #[test]
 fn fixture_headers_and_load() {
     for e in EXPECTED {
-        let Some(f) = fixture(e.name) else { continue };
+        let f = fixture(e.name);
         let img = PeImage::parse(&f).unwrap();
         eprintln!(
             "{}: subsystem {} entry {:#x} base {:#x} image {:#x} headers {:#x} nx {} sections {}",
@@ -765,13 +820,10 @@ fn fixture_headers_and_load() {
             let mut reference = vec![0u8; mem.len()];
             for s in img.sections() {
                 let n = s.copy_size() as usize;
-                let src = s.pointer_to_raw_data as usize;
-                reference[s.virtual_address as usize..][..n].copy_from_slice(&f[src..src + n]);
+                let src = s.pointer_to_raw_data.0 as usize;
+                reference[s.virtual_address.0 as usize..][..n].copy_from_slice(&f[src..src + n]);
             }
-            let (start, end) = (
-                dir.virtual_address as usize,
-                (dir.virtual_address + dir.size) as usize,
-            );
+            let (start, end) = (dir.address.0 as usize, (dir.address.0 + dir.size) as usize);
             let mut b = start;
             let mut count = 0;
             while b < end {

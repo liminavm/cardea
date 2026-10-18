@@ -90,6 +90,162 @@ const AUTH_ATTRIBUTES: u32 =
     EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS | EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS;
 const ACCESS_ATTRIBUTES: u32 = EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS;
 
+/// The attribute combinations a stored variable can have (UEFI 2.10 §8.2.3). Boot-service
+/// access is implied: runtime access without it is refused by `SetVariable`, so no record has
+/// it. A hardware error record (no storage for them here, as `PcdHwErrStorageSize` is 0 on
+/// edk2's virt platforms) or the deprecated counter-based authenticated write are not
+/// representable: a record carrying those bits is not a variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attributes {
+    /// `EFI_VARIABLE_NON_VOLATILE`.
+    pub non_volatile: bool,
+    /// `EFI_VARIABLE_RUNTIME_ACCESS`.
+    pub runtime: bool,
+    /// `EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS`: the variable was written through a
+    /// signature check (by edk2: this store only reads such variables, see [`Request::decode`]).
+    pub time_authenticated: bool,
+}
+
+impl Attributes {
+    /// `EFI_VARIABLE_BOOTSERVICE_ACCESS` alone.
+    pub const BS: Attributes = Attributes::new(false, false);
+    /// `EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS`.
+    pub const BS_RT: Attributes = Attributes::new(false, true);
+    /// `EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS`.
+    pub const NV_BS: Attributes = Attributes::new(true, false);
+    /// `EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS`.
+    pub const NV_BS_RT: Attributes = Attributes::new(true, true);
+
+    const fn new(non_volatile: bool, runtime: bool) -> Attributes {
+        Attributes {
+            non_volatile,
+            runtime,
+            time_authenticated: false,
+        }
+    }
+
+    /// The attribute word as a record stores it and as `GetVariable` reports it.
+    pub const fn bits(self) -> u32 {
+        let mut bits = EFI_VARIABLE_BOOTSERVICE_ACCESS;
+        if self.non_volatile {
+            bits |= EFI_VARIABLE_NON_VOLATILE;
+        }
+        if self.runtime {
+            bits |= EFI_VARIABLE_RUNTIME_ACCESS;
+        }
+        if self.time_authenticated {
+            bits |= EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS;
+        }
+        bits
+    }
+
+    /// The combination a stored record's attribute word names, or `None` when no variable can
+    /// have it: such a record is not live.
+    pub const fn from_stored(bits: u32) -> Option<Attributes> {
+        const REPRESENTABLE: u32 = EFI_VARIABLE_NON_VOLATILE
+            | EFI_VARIABLE_BOOTSERVICE_ACCESS
+            | EFI_VARIABLE_RUNTIME_ACCESS
+            | EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS;
+        if bits & !REPRESENTABLE != 0 || bits & EFI_VARIABLE_BOOTSERVICE_ACCESS == 0 {
+            return None;
+        }
+        Some(Attributes {
+            non_volatile: bits & EFI_VARIABLE_NON_VOLATILE != 0,
+            runtime: bits & EFI_VARIABLE_RUNTIME_ACCESS != 0,
+            time_authenticated: bits & EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS != 0,
+        })
+    }
+}
+
+/// What a `SetVariable` call asks for: decoded once from the caller's attribute word by
+/// [`decode`](Request::decode), in the order `VariableServiceSetVariable` refuses combinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    /// `None` when the word names no access at all, which deletes the variable (UEFI 2.10
+    /// §8.2.3: "if no access attributes are specified, the variable is deleted").
+    pub attributes: Option<Attributes>,
+    /// `EFI_VARIABLE_APPEND_WRITE`.
+    pub append: bool,
+}
+
+impl Request {
+    /// A delete: no access attributes.
+    pub const DELETE: Request = Request {
+        attributes: None,
+        append: false,
+    };
+
+    /// A write with `attributes` that replaces any existing data.
+    pub const fn write(attributes: Attributes) -> Request {
+        Request {
+            attributes: Some(attributes),
+            append: false,
+        }
+    }
+
+    /// A write with `attributes` that appends to any existing data.
+    pub const fn append(attributes: Attributes) -> Request {
+        Request {
+            attributes: Some(attributes),
+            append: true,
+        }
+    }
+
+    /// The caller's attribute word, checked as `VariableServiceSetVariable` checks it
+    /// (`MdeModulePkg/Universal/Variable/RuntimeDxe/Variable.c`), first refusal wins:
+    ///
+    /// 1. a bit outside `EFI_VARIABLE_ATTRIBUTES_MASK` (plus the deprecated
+    ///    `EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS`) — `InvalidParameter`;
+    /// 2. runtime access without boot-service access — `InvalidParameter`, or `Unsupported`
+    ///    when the deprecated bit is set too;
+    /// 3. `EFI_VARIABLE_NON_VOLATILE` alone — the same pair;
+    /// 4. either authenticated-write bit — `Unsupported`. **Deviation:** edk2 goes on to
+    ///    verify the `EFI_VARIABLE_AUTHENTICATION_2` payload (`EFI_SECURITY_VIOLATION` when it
+    ///    is malformed or unsigned) and would accept a valid one. Nothing here verifies a
+    ///    signature, so an authenticated write is declined up front as unsupported;
+    /// 5. `EFI_VARIABLE_HARDWARE_ERROR_RECORD` — `InvalidParameter` (no storage for them).
+    pub fn decode(attributes: u32) -> Result<Request, Status> {
+        if attributes & !(ATTRIBUTES_MASK | EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS) != 0 {
+            return Err(Status::InvalidParameter);
+        }
+        let deprecated = attributes & EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS != 0;
+        if attributes & ACCESS_ATTRIBUTES == EFI_VARIABLE_RUNTIME_ACCESS
+            || attributes & ATTRIBUTES_MASK == EFI_VARIABLE_NON_VOLATILE
+        {
+            return Err(if deprecated {
+                Status::Unsupported
+            } else {
+                Status::InvalidParameter
+            });
+        }
+        if attributes & AUTH_ATTRIBUTES != 0 {
+            return Err(Status::Unsupported);
+        }
+        if attributes & EFI_VARIABLE_HARDWARE_ERROR_RECORD != 0 {
+            return Err(Status::InvalidParameter);
+        }
+        let access = attributes & ACCESS_ATTRIBUTES != 0;
+        Ok(Request {
+            attributes: access.then(|| {
+                Attributes::new(
+                    attributes & EFI_VARIABLE_NON_VOLATILE != 0,
+                    attributes & EFI_VARIABLE_RUNTIME_ACCESS != 0,
+                )
+            }),
+            append: attributes & EFI_VARIABLE_APPEND_WRITE != 0,
+        })
+    }
+}
+
+/// Whether a store survives the boot. A volatile store is read-only once the OS runs (UEFI 2.10
+/// §8.2.3: "variables that have runtime access but that are not nonvolatile are read-only
+/// data variables once ExitBootServices() is performed").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volatility {
+    Volatile,
+    NonVolatile,
+}
+
 pub const VAR_HEADER_VALID_ONLY: u8 = 0x7F;
 pub const VAR_ADDED: u8 = 0x3F;
 pub const VAR_IN_DELETED_TRANSITION: u8 = 0xFE;
@@ -191,12 +347,29 @@ pub enum OpenError {
     BufferTooSmall,
     /// Every header byte is 0xFF: the region was never formatted (edk2's `EfiRaw`).
     Erased,
+    /// Every header byte is 0: a store file the VMM created and nothing wrote yet.
+    Blank,
     /// The signature is neither variable-store GUID.
     BadSignature,
     /// `Format` is not `VARIABLE_STORE_FORMATTED` or `State` is not `VARIABLE_STORE_HEALTHY`.
     NotHealthy,
-    /// `Size` is smaller than the header or larger than the buffer.
+    /// `Size` is smaller than the header, larger than the buffer, or not a multiple of the
+    /// record alignment (a record could then end inside the store with its successor's offset
+    /// past it).
     BadSize,
+}
+
+impl core::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            OpenError::BufferTooSmall => "is too small for a store header",
+            OpenError::Erased => "is erased",
+            OpenError::Blank => "is blank",
+            OpenError::BadSignature => "has no variable-store signature",
+            OpenError::NotHealthy => "is not marked formatted and healthy",
+            OpenError::BadSize => "has a Size outside the window or not a multiple of 4",
+        })
+    }
 }
 
 /// Whether the caller runs before or after ExitBootServices. At runtime, variables without
@@ -317,7 +490,7 @@ pub struct Variable<'a> {
     pub name: Name<'a>,
     pub guid: Guid,
     /// As `GetVariable` reports them (never `EFI_VARIABLE_APPEND_WRITE`).
-    pub attributes: u32,
+    pub attributes: Attributes,
     pub data: &'a [u8],
     /// The authenticated-header fields; zero in a plain-header store.
     pub monotonic_count: u64,
@@ -334,7 +507,8 @@ pub struct Variable<'a> {
 struct Record {
     offset: usize,
     state: u8,
-    attributes: u32,
+    /// `None` when the stored word is no combination a variable can have.
+    attributes: Option<Attributes>,
     name: usize,
     name_size: usize,
     data: usize,
@@ -343,10 +517,24 @@ struct Record {
     next: usize,
 }
 
+impl Record {
+    /// Whether the record can be a variable's copy: a decodable attribute word in a state that
+    /// is neither fresh nor deleted. A copy in deleted transition is live only without a
+    /// `VAR_ADDED` twin ([`VarStore::is_live`]).
+    fn is_candidate(&self) -> bool {
+        self.attributes.is_some() && matches!(self.state, VAR_ADDED | VAR_ADDED_IN_TRANSITION)
+    }
+
+    fn is_added(&self) -> bool {
+        self.attributes.is_some() && self.state == VAR_ADDED
+    }
+}
+
 /// The UEFI variable store over a caller-provided region.
 pub struct VarStore<'a> {
     buf: &'a mut [u8],
     format: HeaderFormat,
+    volatility: Volatility,
     /// The store's `Size`: records live in `[FIRST_RECORD, end)`.
     end: usize,
     read_only: bool,
@@ -382,26 +570,33 @@ fn name_size(name: &[u16]) -> Result<usize, Status> {
 }
 
 impl<'a> VarStore<'a> {
-    /// Writes an empty store over `buf`: the header for `format`, the rest erased to 0xFF.
-    pub fn format(buf: &'a mut [u8], format: HeaderFormat) -> Result<Self, OpenError> {
-        if buf.len() < FIRST_RECORD + format.header_size() || u32::try_from(buf.len()).is_err() {
+    /// Writes an empty store over `buf`: the header for `format`, the rest erased to 0xFF. The
+    /// store's `Size` is the buffer's length rounded down to the record alignment; any bytes
+    /// past it are erased and never used.
+    pub fn format(
+        buf: &'a mut [u8],
+        format: HeaderFormat,
+        volatility: Volatility,
+    ) -> Result<Self, OpenError> {
+        let end = buf.len() & !(HEADER_ALIGNMENT - 1);
+        if end < FIRST_RECORD + format.header_size() || u32::try_from(end).is_err() {
             return Err(OpenError::BufferTooSmall);
         }
-        let size = buf.len() as u32;
+        let size = end as u32;
         buf.fill(ERASED);
         buf[..16].copy_from_slice(&format.signature());
         buf[16..20].copy_from_slice(&size.to_le_bytes());
         buf[20] = VARIABLE_STORE_FORMATTED;
         buf[21] = VARIABLE_STORE_HEALTHY;
         buf[22..28].fill(0);
-        let end = buf.len();
-        Ok(Self::new(buf, format, end))
+        Ok(Self::new(buf, format, volatility, end))
     }
 
-    /// Validates the store header in `buf` (`GetVariableStoreStatus`).
+    /// Validates the store header in `buf` (`GetVariableStoreStatus`). A store that was there
+    /// to open is non-volatile: it outlived whatever wrote it.
     pub fn open(buf: &'a mut [u8]) -> Result<Self, OpenError> {
         let (format, size) = Self::check_header(buf)?;
-        Ok(Self::new(buf, format, size))
+        Ok(Self::new(buf, format, Volatility::NonVolatile, size))
     }
 
     fn check_header(buf: &[u8]) -> Result<(HeaderFormat, usize), OpenError> {
@@ -415,6 +610,8 @@ impl<'a> VarStore<'a> {
             HeaderFormat::Plain
         } else if buf[..22].iter().all(|&b| b == ERASED) {
             return Err(OpenError::Erased);
+        } else if buf[..STORE_HEADER_SIZE].iter().all(|&b| b == 0) {
+            return Err(OpenError::Blank);
         } else {
             return Err(OpenError::BadSignature);
         };
@@ -422,26 +619,37 @@ impl<'a> VarStore<'a> {
             return Err(OpenError::NotHealthy);
         }
         let size = rd32(buf, 16) as usize;
-        if size < FIRST_RECORD || size > buf.len() {
+        // Records sit on `HEADER_ALIGNMENT` boundaries, so a `Size` off that grid lets a record
+        // end inside the store while its successor's offset lies past it; every walk would then
+        // step outside. `record` relies on `Size` being aligned.
+        if size < FIRST_RECORD || size > buf.len() || !size.is_multiple_of(HEADER_ALIGNMENT) {
             return Err(OpenError::BadSize);
         }
         Ok((format, size))
     }
 
-    /// [`open`](Self::open)s `buf`, or formats it as an authenticated store when it holds no
-    /// valid store. The flag reports whether it was formatted.
+    /// [`open`](Self::open)s `buf`, or formats it as an authenticated store when it is
+    /// [`Erased`](OpenError::Erased) or [`Blank`](OpenError::Blank): a region nothing has
+    /// written yet. Any other refusal is returned with `buf` untouched, so a damaged store is
+    /// never wiped. The flag reports whether it was formatted.
     pub fn open_or_format(buf: &'a mut [u8]) -> Result<(Self, bool), OpenError> {
         match Self::check_header(buf) {
-            Ok((format, size)) => Ok((Self::new(buf, format, size), false)),
-            Err(OpenError::BufferTooSmall) => Err(OpenError::BufferTooSmall),
-            Err(_) => Ok((Self::format(buf, HeaderFormat::Authenticated)?, true)),
+            Ok((format, size)) => {
+                Ok((Self::new(buf, format, Volatility::NonVolatile, size), false))
+            }
+            Err(OpenError::Erased | OpenError::Blank) => Ok((
+                Self::format(buf, HeaderFormat::Authenticated, Volatility::NonVolatile)?,
+                true,
+            )),
+            Err(e) => Err(e),
         }
     }
 
-    fn new(buf: &'a mut [u8], format: HeaderFormat, end: usize) -> Self {
+    fn new(buf: &'a mut [u8], format: HeaderFormat, volatility: Volatility, end: usize) -> Self {
         VarStore {
             buf,
             format,
+            volatility,
             end,
             read_only: false,
             limits: Limits::default(),
@@ -452,6 +660,10 @@ impl<'a> VarStore<'a> {
 
     pub fn header_format(&self) -> HeaderFormat {
         self.format
+    }
+
+    pub fn volatility(&self) -> Volatility {
+        self.volatility
     }
 
     /// The store's `Size` field: bytes of the region it occupies.
@@ -493,19 +705,16 @@ impl<'a> VarStore<'a> {
             return None;
         }
         let state = self.buf[offset + 2];
-        let attributes = rd32(self.buf, offset + 4);
+        let word = rd32(self.buf, offset + 4);
         let mut name_size = rd32(self.buf, offset + self.format.name_size_offset());
         let mut data_size = rd32(self.buf, offset + self.format.data_size_offset());
         // `NameSizeOfVariable` / `DataSizeOfVariable`: a header still partly erased has no
         // name or data, so walking steps over just the header.
-        if state == ERASED
-            || attributes == u32::MAX
-            || name_size == u32::MAX
-            || data_size == u32::MAX
-        {
+        if state == ERASED || word == u32::MAX || name_size == u32::MAX || data_size == u32::MAX {
             name_size = 0;
             data_size = 0;
         }
+        let attributes = Attributes::from_stored(word);
         let name = offset + hdr;
         let data = name.checked_add(name_size as usize)?;
         let data_end = data.checked_add(data_size as usize)?;
@@ -567,20 +776,32 @@ impl<'a> VarStore<'a> {
 
     fn has_added_twin(&self, r: &Record) -> bool {
         self.records()
-            .any(|o| o.offset != r.offset && o.state == VAR_ADDED && self.same_variable(&o, r))
+            .any(|o| o.offset != r.offset && o.is_added() && self.same_variable(&o, r))
     }
 
-    /// Whether the record is the live copy of its variable (see the module docs).
+    /// A `VAR_ADDED` copy of `r`'s variable before `r` in the store.
+    fn has_earlier_added_twin(&self, r: &Record) -> bool {
+        self.records()
+            .take_while(|o| o.offset < r.offset)
+            .any(|o| o.is_added() && self.same_variable(&o, r))
+    }
+
+    /// Whether the record is the live copy of its variable (see the module docs): what
+    /// `FindVariableEx` returns for its name — the first `VAR_ADDED` copy, else the last one
+    /// in deleted transition. Flash never sets a state bit back, so edk2 leaves at most one
+    /// `VAR_ADDED` copy; a hostile store can hold two, and naming both live would make the
+    /// GetNextVariableName walk (which resumes from the copy `find` returns) loop forever.
     fn is_live(&self, r: &Record) -> bool {
-        match r.state {
-            VAR_ADDED => true,
-            VAR_ADDED_IN_TRANSITION => !self.has_added_twin(r),
-            _ => false,
-        }
+        r.is_candidate()
+            && if r.state == VAR_ADDED {
+                !self.has_earlier_added_twin(r)
+            } else {
+                !self.has_added_twin(r)
+            }
     }
 
     fn visible(r: &Record, phase: Phase) -> bool {
-        phase == Phase::BootServices || r.attributes & EFI_VARIABLE_RUNTIME_ACCESS != 0
+        phase == Phase::BootServices || r.attributes.is_some_and(|a| a.runtime)
     }
 
     /// `FindVariableEx`: the first `VAR_ADDED` copy, else the last copy in deleted
@@ -594,7 +815,7 @@ impl<'a> VarStore<'a> {
     ) -> Option<Record> {
         let mut in_transition = None;
         for r in self.records() {
-            if r.state != VAR_ADDED && r.state != VAR_ADDED_IN_TRANSITION {
+            if !r.is_candidate() {
                 continue;
             }
             if !ignore_runtime_check && !Self::visible(&r, phase) {
@@ -612,6 +833,7 @@ impl<'a> VarStore<'a> {
     }
 
     fn variable(&self, r: &Record) -> Option<Variable<'_>> {
+        let attributes = r.attributes?;
         let name = self.name_of(r)?;
         let mut guid = [0u8; 16];
         guid.copy_from_slice(self.guid_of(r));
@@ -630,7 +852,7 @@ impl<'a> VarStore<'a> {
         Some(Variable {
             name: Name(name),
             guid,
-            attributes: r.attributes,
+            attributes,
             data: &self.buf[r.data..r.data + r.data_size],
             monotonic_count,
             timestamp,
@@ -662,7 +884,7 @@ impl<'a> VarStore<'a> {
         guid: &Guid,
         phase: Phase,
         out: &mut [u8],
-    ) -> Result<(u32, usize), Status> {
+    ) -> Result<(Attributes, usize), Status> {
         let v = self.get(name, guid, phase)?;
         let dst = out
             .get_mut(..v.data.len())
@@ -715,7 +937,12 @@ impl<'a> VarStore<'a> {
         }
     }
 
-    /// `QueryVariableInfo` for variables with `attributes`.
+    /// `QueryVariableInfo` for variables with `attributes`, the caller's word: nothing is
+    /// stored, and `VariableServiceQueryVariableInfo` refuses combinations in its own order
+    /// (`attributes == 0`, the deprecated authenticated-write bit, no attribute at all, only
+    /// `EFI_VARIABLE_NON_VOLATILE`, runtime without boot-service access, no runtime access at
+    /// runtime, a hardware error record without `EFI_VARIABLE_NON_VOLATILE`, then the
+    /// unsupported authenticated and hardware-error kinds).
     ///
     /// The maximum storage is the store minus its header, the remaining storage what live
     /// variables leave of it (deleted records are reclaimable at any time, runtime included),
@@ -811,12 +1038,18 @@ impl<'a> VarStore<'a> {
     }
 
     /// Builds the header bytes for a new record.
-    fn header(&self, attributes: u32, name_size: usize, data_size: usize, guid: &Guid) -> [u8; 60] {
+    fn header(
+        &self,
+        attributes: Attributes,
+        name_size: usize,
+        data_size: usize,
+        guid: &Guid,
+    ) -> [u8; 60] {
         let mut h = [0u8; 60];
         h[0..2].copy_from_slice(&VARIABLE_DATA.to_le_bytes());
         h[2] = VAR_HEADER_VALID_ONLY;
         h[3] = 0; // Reserved
-        h[4..8].copy_from_slice(&attributes.to_le_bytes());
+        h[4..8].copy_from_slice(&attributes.bits().to_le_bytes());
         // Authenticated headers: MonotonicCount, TimeStamp and PubKeyIndex stay zero until
         // authenticated writes are supported (edk2's UpdateVariable passes 0, 0, NULL).
         let n = self.format.name_size_offset();
@@ -827,8 +1060,26 @@ impl<'a> VarStore<'a> {
         h
     }
 
-    /// `SetVariable`. Empty `data` (without `EFI_VARIABLE_APPEND_WRITE`) or no access attributes
-    /// delete; `EFI_VARIABLE_APPEND_WRITE` appends to an existing variable or creates one.
+    /// `SetVariable`. Empty `data` (without append) or a request without access attributes
+    /// deletes; an append adds to an existing variable's data or creates the variable.
+    ///
+    /// Refusals follow `VariableServiceSetVariable` and the libraries it calls, first one
+    /// wins (`MdeModulePkg/Universal/Variable/RuntimeDxe/Variable.c`,
+    /// `SecurityPkg/Library/AuthVariableLib/AuthService.c` `ProcessVariable`):
+    ///
+    /// - a read-only store, or a volatile store once the OS runs — `WriteProtected`;
+    /// - a name that is empty or holds a NUL — `InvalidParameter`;
+    /// - name and data over the size limit for the kind — `InvalidParameter`;
+    /// - no existing variable: a delete — `NotFound`; a create at runtime without both
+    ///   `EFI_VARIABLE_NON_VOLATILE` and `EFI_VARIABLE_RUNTIME_ACCESS` — `InvalidParameter`;
+    /// - an existing variable without runtime access, at runtime — `WriteProtected`;
+    /// - attributes that differ from the existing variable's (append aside) —
+    ///   `InvalidParameter`;
+    /// - an existing variable written through a signature check — `WriteProtected` ("if the
+    ///   variable is already write-protected, it always needs authentication before update";
+    ///   edk2 lets a physically present user delete one, which a VM cannot be);
+    /// - an existing variable without `EFI_VARIABLE_NON_VOLATILE`, at runtime —
+    ///   `InvalidParameter` (`UpdateVariable`; a volatile store refused the write earlier).
     ///
     /// An update is crash-safe in edk2's order: the old record is marked in deleted transition,
     /// the new one is written (data, then a `VAR_HEADER_VALID_ONLY` header, then `VAR_ADDED`),
@@ -839,39 +1090,20 @@ impl<'a> VarStore<'a> {
         &mut self,
         name: &[u16],
         guid: &Guid,
-        attributes: u32,
+        request: Request,
         data: &[u8],
         phase: Phase,
     ) -> Result<(), Status> {
-        if self.read_only {
+        if self.read_only || (phase == Phase::Runtime && self.volatility == Volatility::Volatile) {
             return Err(Status::WriteProtected);
         }
-        let name_size = name_size(name)?;
-
-        // VariableServiceSetVariable's attribute checks, in its order.
-        if attributes & !(ATTRIBUTES_MASK | EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS) != 0 {
-            return Err(Status::InvalidParameter);
-        }
-        let deprecated = attributes & EFI_VARIABLE_AUTHENTICATED_WRITE_ACCESS != 0;
-        if attributes & ACCESS_ATTRIBUTES == EFI_VARIABLE_RUNTIME_ACCESS
-            || attributes & ATTRIBUTES_MASK == EFI_VARIABLE_NON_VOLATILE
-        {
-            return Err(if deprecated {
-                Status::Unsupported
-            } else {
-                Status::InvalidParameter
-            });
-        }
-        if attributes & AUTH_ATTRIBUTES != 0 {
-            // Authenticated writes need Secure Boot's signature checks.
+        if request.attributes.is_some_and(|a| a.time_authenticated) {
+            // Nothing here verifies a signature (see `Request::decode`).
             return Err(Status::Unsupported);
         }
-        if attributes & EFI_VARIABLE_HARDWARE_ERROR_RECORD != 0 {
-            // No hardware error record storage (PcdHwErrStorageSize is 0).
-            return Err(Status::InvalidParameter);
-        }
+        let name_size = name_size(name)?;
         let hdr = self.format.header_size();
-        let limit = if attributes & EFI_VARIABLE_NON_VOLATILE != 0 {
+        let limit = if request.attributes.is_some_and(|a| a.non_volatile) {
             self.limits.max_variable_size
         } else {
             self.limits.max_volatile_variable_size
@@ -880,37 +1112,36 @@ impl<'a> VarStore<'a> {
             return Err(Status::InvalidParameter);
         }
 
-        let append = attributes & EFI_VARIABLE_APPEND_WRITE != 0;
-        let stored_attributes = attributes & !EFI_VARIABLE_APPEND_WRITE;
-        let delete = (!append && data.is_empty()) || attributes & ACCESS_ATTRIBUTES == 0;
+        let append = request.append;
+        let delete = (!append && data.is_empty()) || request.attributes.is_none();
 
         let Some(existing) = self.find(name, guid, phase, true) else {
             if append && data.is_empty() {
                 return Ok(());
             }
-            if delete {
+            let Some(attributes) = request.attributes.filter(|_| !delete) else {
                 return Err(Status::NotFound);
-            }
-            if phase == Phase::Runtime
-                && attributes & (EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE)
-                    != (EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE)
-            {
+            };
+            if phase == Phase::Runtime && !(attributes.runtime && attributes.non_volatile) {
                 return Err(Status::InvalidParameter);
             }
-            return self.write(name, guid, stored_attributes, None, data);
+            return self.write(name, guid, attributes, None, data);
+        };
+        let Some(stored) = existing.attributes else {
+            // `find` only returns candidates, which decode.
+            return Err(Status::NotFound);
         };
 
-        if existing.attributes & AUTH_ATTRIBUTES != 0 {
-            // Changing or deleting an authenticated variable needs its signature check.
-            return Err(Status::SecurityViolation);
-        }
-        if phase == Phase::Runtime && existing.attributes & EFI_VARIABLE_RUNTIME_ACCESS == 0 {
+        if phase == Phase::Runtime && !stored.runtime {
             return Err(Status::WriteProtected);
         }
-        if attributes != 0 && stored_attributes != existing.attributes {
+        if request.attributes.is_some_and(|a| a != stored) {
             return Err(Status::InvalidParameter);
         }
-        if phase == Phase::Runtime && existing.attributes & EFI_VARIABLE_NON_VOLATILE == 0 {
+        if stored.time_authenticated {
+            return Err(Status::WriteProtected);
+        }
+        if phase == Phase::Runtime && !stored.non_volatile {
             return Err(Status::InvalidParameter);
         }
 
@@ -930,7 +1161,7 @@ impl<'a> VarStore<'a> {
             return Ok(());
         }
         let keep = append.then_some(existing);
-        self.write(name, guid, existing.attributes, keep, data)
+        self.write(name, guid, stored, keep, data)
     }
 
     /// Marks every copy of `r`'s variable other than `keep` deleted, `r` itself last so an
@@ -941,7 +1172,7 @@ impl<'a> VarStore<'a> {
             offset = o.next;
             if o.offset != r.offset
                 && Some(o.offset) != keep
-                && (o.state == VAR_ADDED || o.state == VAR_ADDED_IN_TRANSITION)
+                && o.is_candidate()
                 && self.same_variable(&o, r)
             {
                 self.clear_state(o.offset, VAR_DELETED);
@@ -956,7 +1187,7 @@ impl<'a> VarStore<'a> {
         &mut self,
         name: &[u16],
         guid: &Guid,
-        attributes: u32,
+        attributes: Attributes,
         prefix: Option<Record>,
         data: &[u8],
     ) -> Result<(), Status> {
@@ -1028,7 +1259,7 @@ impl<'a> VarStore<'a> {
         at: usize,
         name: &[u16],
         guid: &Guid,
-        attributes: u32,
+        attributes: Attributes,
         prefix: Option<Record>,
         data: &[u8],
         data_size: usize,
@@ -1084,18 +1315,20 @@ impl<'a> VarStore<'a> {
 
     fn reclaim_in_place(&mut self) {
         // Pass 1: settle every variable on exactly one VAR_ADDED copy — the one `find` returns.
+        // A record whose attribute word is no combination a variable can have is nobody's copy
+        // and is dropped with the dead ones.
         let mut offset = FIRST_RECORD;
         while let Some(r) = self.record(offset) {
             offset = r.next;
+            if !r.is_candidate() {
+                if r.state == VAR_ADDED || r.state == VAR_ADDED_IN_TRANSITION {
+                    self.clear_state(r.offset, VAR_DELETED);
+                }
+                continue;
+            }
             match r.state {
                 VAR_ADDED => {
-                    let earlier = Records {
-                        store: self,
-                        offset: FIRST_RECORD,
-                    }
-                    .take_while(|o| o.offset < r.offset)
-                    .any(|o| o.state == VAR_ADDED && self.same_variable(&o, &r));
-                    if earlier {
+                    if self.has_earlier_added_twin(&r) {
                         self.clear_state(r.offset, VAR_DELETED);
                     }
                 }
@@ -1104,7 +1337,11 @@ impl<'a> VarStore<'a> {
                         store: self,
                         offset: r.next,
                     }
-                    .any(|o| o.state == VAR_ADDED_IN_TRANSITION && self.same_variable(&o, &r));
+                    .any(|o| {
+                        o.is_candidate()
+                            && o.state == VAR_ADDED_IN_TRANSITION
+                            && self.same_variable(&o, &r)
+                    });
                     if self.has_added_twin(&r) || later_transition {
                         self.clear_state(r.offset, VAR_DELETED);
                     } else {
@@ -1123,7 +1360,7 @@ impl<'a> VarStore<'a> {
         let mut offset = FIRST_RECORD;
         while let Some(r) = self.record(offset) {
             offset = r.next;
-            if r.state != VAR_ADDED {
+            if !r.is_added() {
                 continue;
             }
             let len = r.next - r.offset;
@@ -1167,6 +1404,47 @@ impl<'s> Iterator for Variables<'s, '_> {
         let (v, next) = store.first_live_from(self.offset, self.phase)?;
         self.offset = next;
         Some(v)
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A header `open` accepts names a `Size` inside the buffer, on the record grid and past
+    /// the store header, for every header and every buffer of up to 96 bytes.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn accepted_size_is_bounded_and_aligned() {
+        let bytes: [u8; 96] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 96);
+        if let Ok((_, size)) = VarStore::check_header(&bytes[..len]) {
+            assert!(size <= len);
+            assert!(size.is_multiple_of(HEADER_ALIGNMENT));
+            assert!(size >= FIRST_RECORD);
+        }
+    }
+
+    /// Every record `record` returns ends inside the store, and the offset it names for the
+    /// next record lies after it and never past `Size`: a walk cannot step outside the store.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn records_end_inside_the_store() {
+        let mut bytes: [u8; 128] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 128);
+        let Ok((format, size)) = VarStore::check_header(&bytes[..len]) else {
+            return;
+        };
+        let store = VarStore::new(&mut bytes[..len], format, Volatility::NonVolatile, size);
+        let offset: usize = kani::any();
+        kani::assume(offset.is_multiple_of(HEADER_ALIGNMENT) && offset <= size);
+        if let Some(r) = store.record(offset) {
+            assert!(r.data + r.data_size <= size);
+            assert!(r.next > r.offset);
+            assert!(r.next <= size);
+        }
     }
 }
 

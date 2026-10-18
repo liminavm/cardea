@@ -13,7 +13,7 @@
 
 use core::ffi::c_void;
 
-use cardea_varstore::{HeaderFormat, Phase, VarStore};
+use cardea_varstore::{HeaderFormat, Phase, Request, VarStore, Volatility};
 use r_efi::efi::{self, Guid, Status};
 
 use crate::machine::Machine;
@@ -42,45 +42,64 @@ fn region(kind: u32, size: usize) -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size) })
 }
 
-fn open_or_format(buf: &'static mut [u8]) -> Option<VarStore<'static>> {
-    let p = buf.as_mut_ptr();
-    let len = buf.len();
-    if let Ok(s) = VarStore::open(buf) {
-        return Some(s);
+/// The VMM's store window, opened; formatted first when nothing ever wrote it. A window that
+/// held a store and no longer parses is left exactly as it is — the OS wrote it, and wiping it
+/// would turn one bad byte into a lost BootOrder — and this boot runs on RAM instead.
+fn open_window(r: crate::machine::Range) -> Option<VarStore<'static>> {
+    let buf = unsafe { core::slice::from_raw_parts_mut(r.base as *mut u8, r.size as usize) };
+    match VarStore::open_or_format(buf) {
+        Ok((store, formatted)) => {
+            if formatted {
+                println!("cardea: formatted the VMM's variable store");
+            }
+            Some(store)
+        }
+        Err(e) => {
+            println!(
+                "cardea: the VMM's variable store {e}: left untouched; variables last for this boot"
+            );
+            None
+        }
     }
-    // A new store file is all zeroes; an erased one all 0xFF. Either way, start afresh.
-    let buf = unsafe { core::slice::from_raw_parts_mut(p, len) };
-    VarStore::format(buf, HeaderFormat::Authenticated).ok()
 }
 
 pub fn init(m: &Machine) {
-    let nv_buf = match m.efi_vars {
-        Some(r) => unsafe { core::slice::from_raw_parts_mut(r.base as *mut u8, r.size as usize) },
+    let nv = match m.efi_vars {
+        Some(r) => open_window(r),
         None => {
             println!("cardea: no variable store from the VMM; variables last for this boot");
-            match region(efi::RUNTIME_SERVICES_DATA, RAM_NV_SIZE) {
-                Some(b) => b,
-                None => return,
-            }
+            None
         }
     };
-    let Some(nv) = open_or_format(nv_buf) else {
-        println!("cardea: the variable store is unusable");
-        runtime::withdraw_variable_services();
-        return;
+    let nv = match nv {
+        Some(s) => s,
+        None => {
+            let ram = region(efi::RUNTIME_SERVICES_DATA, RAM_NV_SIZE).and_then(|b| {
+                VarStore::format(b, HeaderFormat::Authenticated, Volatility::NonVolatile).ok()
+            });
+            let Some(s) = ram else {
+                println!("cardea: no memory for a variable store");
+                runtime::withdraw_variable_services();
+                return;
+            };
+            s
+        }
     };
     let Some(vbuf) = region(efi::RUNTIME_SERVICES_DATA, VOLATILE_SIZE) else {
         runtime::withdraw_variable_services();
         return;
     };
-    let Ok(volatile) = VarStore::format(vbuf, HeaderFormat::Authenticated) else {
+    let Ok(volatile) = VarStore::format(vbuf, HeaderFormat::Authenticated, Volatility::Volatile)
+    else {
         runtime::withdraw_variable_services();
         return;
     };
     STORES.set(Some(Stores { nv, volatile }));
 }
 
-/// Volatile variables cannot change once the OS runs.
+/// Volatile variables cannot change once the OS runs. The volatile store refuses runtime
+/// writes by itself (it knows it is volatile); this marks it read-only as well, so the
+/// ExitBootServices moment is visible in the store even before `runtime::at_runtime` is.
 pub fn exit_boot_services() {
     STORES.with(|s| {
         if let Some(s) = s {
@@ -144,7 +163,7 @@ pub unsafe fn get(
             if len <= have && !(len > 0 && data.is_null()) {
                 unsafe { core::ptr::copy_nonoverlapping(v.data.as_ptr(), data as *mut u8, len) };
             }
-            (v.attributes, len)
+            (v.attributes.bits(), len)
         }))
     });
     match r {
@@ -244,33 +263,36 @@ pub unsafe fn set(
 }
 
 fn write_units(n: &[u16], g: &[u8; 16], attrs: u32, bytes: &[u8]) -> Status {
+    let request = match Request::decode(attrs) {
+        Ok(r) => r,
+        Err(e) => return status(e),
+    };
     let ph = phase();
     STORES.with(|s| {
         let Some(s) = s.as_mut() else {
             return Status::NOT_FOUND;
         };
-        let deleting = attrs & !efi::VARIABLE_APPEND_WRITE == 0
-            || (bytes.is_empty() && attrs & efi::VARIABLE_APPEND_WRITE == 0);
+        let deleting = request.attributes.is_none() || (bytes.is_empty() && !request.append);
         // A variable lives in one store: a delete goes where it is, and a change of
         // volatility is refused, as the variable's attributes must match.
         let in_volatile = s.volatile.get(n, g, Phase::BootServices).is_ok();
         let in_nv = s.nv.get(n, g, Phase::BootServices).is_ok();
         let r = if deleting {
             if in_volatile {
-                s.volatile.set(n, g, attrs, bytes, ph)
+                s.volatile.set(n, g, request, bytes, ph)
             } else {
-                s.nv.set(n, g, attrs, bytes, ph)
+                s.nv.set(n, g, request, bytes, ph)
             }
-        } else if attrs & efi::VARIABLE_NON_VOLATILE != 0 {
+        } else if request.attributes.is_some_and(|a| a.non_volatile) {
             if in_volatile {
                 Err(cardea_varstore::Status::InvalidParameter)
             } else {
-                s.nv.set(n, g, attrs, bytes, ph)
+                s.nv.set(n, g, request, bytes, ph)
             }
         } else if in_nv {
             Err(cardea_varstore::Status::InvalidParameter)
         } else {
-            s.volatile.set(n, g, attrs, bytes, ph)
+            s.volatile.set(n, g, request, bytes, ph)
         };
         match r {
             Ok(()) => Status::SUCCESS,

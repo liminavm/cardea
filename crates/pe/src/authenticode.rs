@@ -15,7 +15,7 @@
 //! (PE/COFF "The Attribute Certificate Table"); its directory address is a file offset.
 
 use crate::digest::{Digest, Output};
-use crate::{DIRECTORY_SECURITY, Error, PeImage, Section, read_u16, read_u32};
+use crate::{DIRECTORY_SECURITY, Error, FileOffset, PeImage, Section, read_u16, read_u32};
 
 /// `WIN_CERT_REVISION_2_0`.
 pub const WIN_CERT_REVISION_2_0: u16 = 0x0200;
@@ -26,7 +26,7 @@ pub const WIN_CERT_TYPE_EFI_PKCS115: u16 = 0x0EF0;
 /// `WIN_CERT_TYPE_EFI_GUID`.
 pub const WIN_CERT_TYPE_EFI_GUID: u16 = 0x0EF1;
 
-const WIN_CERTIFICATE_HEADER_SIZE: usize = 8;
+pub(crate) const WIN_CERTIFICATE_HEADER_SIZE: usize = 8;
 
 impl<'a> PeImage<'a> {
     /// Feeds the Authenticode-covered byte ranges of the image file to `update`, in hashing
@@ -49,9 +49,9 @@ impl<'a> PeImage<'a> {
         // Sections by ascending PointerToRawData, ties in table order (edk2 uses a stable
         // insertion sort). A selection pass over the (small) table avoids allocating.
         let mut hashed = headers as u64;
-        let mut previous: Option<(u32, usize)> = None;
+        let mut previous: Option<(FileOffset, usize)> = None;
         loop {
-            let mut next: Option<(u32, usize, Section)> = None;
+            let mut next: Option<(FileOffset, usize, Section)> = None;
             for (index, s) in self.sections().enumerate() {
                 if s.size_of_raw_data == 0 {
                     continue;
@@ -68,7 +68,7 @@ impl<'a> PeImage<'a> {
                 break;
             };
             previous = Some((pointer, index));
-            let start = pointer as usize;
+            let start = pointer.0 as usize;
             // Validated by `parse` to lie within the file.
             update(&data[start..start + s.size_of_raw_data as usize]);
             hashed += u64::from(s.size_of_raw_data);
@@ -98,7 +98,7 @@ impl<'a> PeImage<'a> {
         let table = match self.security_directory() {
             Some(d) if d.size != 0 => {
                 // `parse` checked the table lies within the file.
-                let start = d.virtual_address as usize;
+                let start = d.address.0 as usize;
                 &self.data()[start..start + d.size as usize]
             }
             _ => &[],
@@ -122,8 +122,8 @@ pub struct Certificate<'a> {
 /// length is impossible.
 #[derive(Clone)]
 pub struct Certificates<'a> {
-    table: &'a [u8],
-    offset: usize,
+    pub(crate) table: &'a [u8],
+    pub(crate) offset: usize,
 }
 
 impl<'a> Iterator for Certificates<'a> {
