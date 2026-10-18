@@ -109,7 +109,7 @@ SABOTAGES = [
         'crates/fat/src/table.rs',
         '            let free = self.free_clusters()?;',
         '            let free = 0u32;',
-        'cardea-fat:scenario_on_formatted_volumes',
+        'cardea-fat:fsinfo_free_count_is_not_trusted_over_the_fat',
     ),
     (
         'a long name may be longer than the format allows',
