@@ -31,6 +31,33 @@ pub fn enter_runtime() {
     unsafe { AT_RUNTIME = true };
 }
 
+/// edk2's `gMtcVendorGuid`: the monotonic counter's non-volatile high word lives in its
+/// variable `MTC`, so it keeps counting across a change of firmware.
+const MTC_VENDOR: efi::Guid = efi::Guid::from_fields(
+    0xeb704011,
+    0x1402,
+    0x11d3,
+    0x8e,
+    0x77,
+    &[0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+);
+const MTC_ATTRS: u32 =
+    efi::VARIABLE_NON_VOLATILE | efi::VARIABLE_BOOTSERVICE_ACCESS | efi::VARIABLE_RUNTIME_ACCESS;
+
+fn save_monotonic_high(high: u32) -> Status {
+    crate::vars::write("MTC", &MTC_VENDOR, MTC_ATTRS, &high.to_le_bytes())
+}
+
+/// The high word goes up by one on every boot (UEFI 2.10 §8.5.2).
+pub fn load_monotonic_high() {
+    let saved = crate::vars::read("MTC", &MTC_VENDOR)
+        .and_then(|b| <[u8; 4]>::try_from(b.as_slice()).ok())
+        .map_or(0, u32::from_le_bytes);
+    let high = saved.wrapping_add(1);
+    unsafe { MONOTONIC_HIGH = high };
+    let _ = save_monotonic_high(high);
+}
+
 pub fn monotonic_high() -> u64 {
     unsafe { MONOTONIC_HIGH as u64 }
 }
@@ -215,9 +242,14 @@ unsafe extern "efiapi" fn get_next_high_mono_count(high: *mut u32) -> Status {
     if high.is_null() {
         return Status::INVALID_PARAMETER;
     }
+    let next = unsafe { MONOTONIC_HIGH.wrapping_add(1) };
+    let s = save_monotonic_high(next);
+    if s != Status::SUCCESS {
+        return s;
+    }
     unsafe {
-        MONOTONIC_HIGH += 1;
-        *high = MONOTONIC_HIGH;
+        MONOTONIC_HIGH = next;
+        *high = next;
     }
     Status::SUCCESS
 }

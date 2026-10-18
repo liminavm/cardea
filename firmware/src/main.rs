@@ -209,6 +209,7 @@ extern "C" fn boot_services_phase() -> ! {
     runtime::init(m.rtc, m.psci_hvc);
     efi::image::init();
     vars::init(&m);
+    runtime::load_monotonic_high();
     console::init();
     if let Some(tpm) = m.tpm {
         let (start, _) = image_range();
