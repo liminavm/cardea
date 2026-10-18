@@ -348,3 +348,118 @@ impl Cache {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dev {
+        data: Vec<u8>,
+        reads: usize,
+        writes: usize,
+    }
+
+    impl BlockDevice for Dev {
+        fn block_size(&self) -> u32 {
+            512
+        }
+        fn num_blocks(&self) -> u64 {
+            (self.data.len() / 512) as u64
+        }
+        fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let o = lba as usize * 512;
+            buf.copy_from_slice(&self.data[o..o + buf.len()]);
+            self.reads += 1;
+            Ok(())
+        }
+        fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), IoError> {
+            let o = lba as usize * 512;
+            self.data[o..o + buf.len()].copy_from_slice(buf);
+            self.writes += 1;
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            Ok(())
+        }
+    }
+
+    fn dev() -> Dev {
+        Dev {
+            data: (0..64 * 1024).map(|i| (i / 512) as u8).collect(),
+            reads: 0,
+            writes: 0,
+        }
+    }
+
+    #[test]
+    fn direct_read_sees_dirty_pages() {
+        let mut d = dev();
+        let mut c = Cache::new(512, d.num_blocks(), 64 * 1024);
+        c.write(&mut d, 5000, b"dirty").unwrap();
+        assert_eq!(d.writes, 0);
+        let mut buf = vec![0u8; 40000];
+        c.read_bulk(&mut d, 100, &mut buf).unwrap();
+        assert_eq!(&buf[4900..4905], b"dirty");
+        assert_eq!(buf[0], (100 / 512) as u8);
+        assert_eq!(buf[39999], (40099 / 512) as u8);
+    }
+
+    #[test]
+    fn direct_write_refreshes_cached_pages() {
+        let mut d = dev();
+        let mut c = Cache::new(512, d.num_blocks(), 64 * 1024);
+        c.write(&mut d, 8192 + 10, b"old").unwrap();
+        let data = vec![0xAB; 3 * 4096];
+        c.write_bulk(&mut d, 4096, &data).unwrap();
+        let mut b = [0u8; 3];
+        c.read(&mut d, 8192 + 10, &mut b).unwrap();
+        assert_eq!(b, [0xAB; 3]);
+        // The stale dirty copy must not be written back over the direct write.
+        c.flush(&mut d).unwrap();
+        assert_eq!(&d.data[8192 + 10..8192 + 13], &[0xAB; 3]);
+    }
+
+    #[test]
+    fn eviction_writes_back_and_bounds_hold() {
+        let mut d = Dev {
+            data: vec![0; 32 * 4096],
+            reads: 0,
+            writes: 0,
+        };
+        let mut c = Cache::new(512, d.num_blocks(), 16 * 4096);
+        for p in 0..16u64 {
+            c.write(&mut d, p * 4096, &[p as u8 + 100]).unwrap();
+        }
+        assert_eq!(d.writes, 0);
+        // Touching more pages than fit forces the dirty ones out.
+        let mut b = [0u8; 1];
+        for p in 16..32u64 {
+            c.read(&mut d, p * 4096, &mut b).unwrap();
+        }
+        assert_eq!(d.writes, 16);
+        for p in 0..16usize {
+            assert_eq!(d.data[p * 4096], p as u8 + 100);
+        }
+        c.read(&mut d, 0, &mut b).unwrap();
+        assert_eq!(b[0], 100);
+        assert!(c.read(&mut d, 32 * 4096 - 1, &mut [0u8; 2]).is_err());
+        assert!(c.read(&mut d, u64::MAX, &mut b).is_err());
+    }
+
+    #[test]
+    fn prefetch_is_one_request_per_gap() {
+        let mut d = dev();
+        let mut c = Cache::new(512, d.num_blocks(), 64 * 1024);
+        let mut b = [0u8; 1];
+        c.read(&mut d, 3 * 4096, &mut b).unwrap();
+        let before = d.reads;
+        c.prefetch(&mut d, 0, 6 * 4096).unwrap();
+        assert_eq!(d.reads - before, 2);
+        let before = d.reads;
+        for p in 0..6 {
+            c.read(&mut d, p * 4096 + 7, &mut b).unwrap();
+            assert_eq!(b[0], (p * 8) as u8);
+        }
+        assert_eq!(d.reads, before);
+    }
+}

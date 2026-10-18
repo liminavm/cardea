@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+//! Malformed and hostile images: every failure must be an error, never a panic or a hang.
+
+mod common;
+
+use cardea_fat::{Error, FatType, FileSystem, FixedClock, MountOptions, OpenMode};
+use common::*;
+
+struct Geometry {
+    fat_off: usize,
+    fat_bytes: usize,
+    root_off: usize,
+    data_off: usize,
+}
+
+fn geometry(img: &[u8]) -> Geometry {
+    let reserved = u16::from_le_bytes([img[14], img[15]]) as usize;
+    let root_entries = u16::from_le_bytes([img[17], img[18]]) as usize;
+    let fat16 = u16::from_le_bytes([img[22], img[23]]) as usize;
+    let fat_secs = if fat16 != 0 {
+        fat16
+    } else {
+        u32::from_le_bytes([img[36], img[37], img[38], img[39]]) as usize
+    };
+    let root_off = (reserved + 2 * fat_secs) * 512;
+    Geometry {
+        fat_off: reserved * 512,
+        fat_bytes: fat_secs * 512,
+        root_off,
+        data_off: root_off + root_entries * 32,
+    }
+}
+
+/// Set a FAT16 entry in both copies.
+fn set_fat16(img: &mut [u8], c: usize, v: u16) {
+    let g = geometry(img);
+    for copy in 0..2 {
+        let o = g.fat_off + copy * g.fat_bytes + c * 2;
+        img[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn put_entry(img: &mut [u8], off: usize, name: &[u8; 11], attr: u8, cluster: u16, size: u32) {
+    let e = &mut img[off..off + 32];
+    e.fill(0);
+    e[..11].copy_from_slice(name);
+    e[11] = attr;
+    e[26..28].copy_from_slice(&cluster.to_le_bytes());
+    e[28..32].copy_from_slice(&size.to_le_bytes());
+}
+
+#[test]
+fn cluster_chain_cycle() {
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    let g = geometry(&img);
+    put_entry(&mut img, g.root_off, b"LOOP    BIN", 0x20, 3, 100_000);
+    set_fat16(&mut img, 3, 4);
+    set_fat16(&mut img, 4, 5);
+    set_fat16(&mut img, 5, 3);
+    // A directory whose chain loops on itself.
+    put_entry(&mut img, g.root_off + 32, b"LOOPDIR    ", 0x10, 6, 0);
+    set_fat16(&mut img, 6, 6);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let mut f = open(&mut fs, &root, "loop.bin", OpenMode::ReadWrite).unwrap();
+    let mut buf = vec![0u8; 100_000];
+    assert_eq!(fs.read(&mut f, &mut buf).unwrap_err(), Error::Corrupt);
+    assert_eq!(fs.write(&mut f, b"x").unwrap_err(), Error::Corrupt);
+    assert_eq!(fs.set_size(&f, 10).unwrap_err(), Error::Corrupt);
+    assert_eq!(fs.delete(f).unwrap_err(), Error::Corrupt);
+    let mut d = open(&mut fs, &root, "loopdir", OpenMode::ReadWrite).unwrap();
+    assert_eq!(fs.read_dir(&mut d).unwrap_err(), Error::Corrupt);
+    assert_eq!(
+        open(&mut fs, &d, "x", OpenMode::Create).unwrap_err(),
+        Error::Corrupt
+    );
+}
+
+#[test]
+fn bad_links_and_sizes() {
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    let g = geometry(&img);
+    // Links past the last cluster, to a free cluster, to a bad cluster, and a first cluster
+    // out of range.
+    put_entry(&mut img, g.root_off, b"PASTEND BIN", 0x20, 3, 2000);
+    set_fat16(&mut img, 3, 0xFFF0);
+    put_entry(&mut img, g.root_off + 32, b"TOFREE  BIN", 0x20, 7, 2000);
+    set_fat16(&mut img, 7, 8);
+    put_entry(&mut img, g.root_off + 64, b"TOBAD   BIN", 0x20, 9, 2000);
+    set_fat16(&mut img, 9, 0xFFF7);
+    put_entry(&mut img, g.root_off + 96, b"FIRSTBADBIN", 0x20, 0xFFF0, 10);
+    // A size larger than the chain.
+    put_entry(&mut img, g.root_off + 128, b"SHORT   BIN", 0x20, 11, 5000);
+    set_fat16(&mut img, 11, 0xFFFF);
+    // A directory without clusters.
+    put_entry(&mut img, g.root_off + 160, b"NOCLUS     ", 0x10, 0, 0);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let mut buf = vec![0u8; 5000];
+    for name in ["pastend.bin", "tofree.bin", "tobad.bin", "short.bin"] {
+        let mut f = open(&mut fs, &root, name, OpenMode::Read).unwrap();
+        assert_eq!(
+            fs.read(&mut f, &mut buf).unwrap_err(),
+            Error::Corrupt,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        open(&mut fs, &root, "firstbad.bin", OpenMode::Read).unwrap_err(),
+        Error::Corrupt
+    );
+    assert_eq!(
+        open(&mut fs, &root, "noclus", OpenMode::Read).unwrap_err(),
+        Error::Corrupt
+    );
+    // The listing still works and reports what it can.
+    let mut root = root;
+    assert_eq!(names(&mut fs, &mut root).len(), 6);
+}
+
+#[test]
+fn malformed_boot_sectors() {
+    let good = mkfs(FatType::Fat16, 32768, 1);
+    let mount_err = |img: Vec<u8>| {
+        FileSystem::mount(
+            MemDevice::new(img, 512),
+            FixedClock(NOW),
+            MountOptions::default(),
+        )
+        .err()
+    };
+    let mutate = |f: &dyn Fn(&mut Vec<u8>)| {
+        let mut img = good.clone();
+        f(&mut img);
+        img
+    };
+    assert_eq!(mount_err(vec![0u8; 512 * 64]), Some(Error::NotFat));
+    assert_eq!(mount_err(vec![0u8; 100]), Some(Error::NotFat));
+    assert_eq!(mount_err(mutate(&|i| i[12] = 0)), Some(Error::NotFat)); // bytes/sector
+    assert_eq!(mount_err(mutate(&|i| i[13] = 0)), Some(Error::NotFat)); // sectors/cluster
+    assert_eq!(mount_err(mutate(&|i| i[13] = 3)), Some(Error::NotFat));
+    assert_eq!(mount_err(mutate(&|i| i[16] = 0)), Some(Error::NotFat)); // FATs
+    assert_eq!(
+        mount_err(mutate(&|i| i[14..16].fill(0))),
+        Some(Error::NotFat)
+    );
+    assert_eq!(
+        mount_err(mutate(&|i| i[17..19].fill(0))),
+        Some(Error::NotFat)
+    ); // root entries
+    // A FAT too small for the clusters.
+    assert_eq!(mount_err(mutate(&|i| i[22] = 2)), Some(Error::Corrupt));
+    // Everything past the reserved area claimed by FATs.
+    assert_eq!(
+        mount_err(mutate(
+            &|i| i[22..24].copy_from_slice(&0xFFFFu16.to_le_bytes())
+        )),
+        Some(Error::NotFat)
+    );
+    // A FAT32 root cluster out of range.
+    let mut f32 = mkfs(FatType::Fat32, 81920, 1);
+    f32[44..48].copy_from_slice(&0x0FFF_FFF0u32.to_le_bytes());
+    assert_eq!(mount_err(f32), Some(Error::Corrupt));
+    // A bogus FSInfo free count is ignored rather than trusted.
+    let mut f32 = mkfs(FatType::Fat32, 81920, 1);
+    f32[512 + 488..512 + 492].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut fs = mount(MemDevice::new(f32, 512));
+    assert!(fs.volume_info().unwrap().free_space > 0);
+}
+
+#[test]
+fn truncated_device() {
+    // The boot sector claims 16 MiB; the device holds 4.
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    img.truncate(4 << 20);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let mut f = open(&mut fs, &root, "f", OpenMode::Create).unwrap();
+    // Allocation stays inside the device.
+    let free = fs.volume_info().unwrap().free_space;
+    assert!(free < 4 << 20);
+    fs.write(&mut f, &vec![1u8; free as usize]).unwrap();
+    assert_eq!(fs.write(&mut f, b"x").unwrap_err(), Error::VolumeFull);
+    fs.close(f).unwrap();
+}
+
+#[test]
+fn directory_entry_pointing_at_an_ancestor() {
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    let g = geometry(&img);
+    put_entry(&mut img, g.root_off, b"A          ", 0x10, 2, 0);
+    set_fat16(&mut img, 2, 0xFFFF);
+    let a = g.data_off;
+    put_entry(&mut img, a, b".          ", 0x10, 2, 0);
+    put_entry(&mut img, a + 32, b"..         ", 0x10, 0, 0);
+    // "A\SELF" is A again.
+    put_entry(&mut img, a + 64, b"SELF       ", 0x10, 2, 0);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let deep = "a\\self\\self\\self\\self\\self\\self\\self";
+    let mut d = open(&mut fs, &root, deep, OpenMode::Read).unwrap();
+    assert_eq!(names(&mut fs, &mut d), vec![".", "..", "SELF"]);
+    // A non-empty directory cannot be deleted through its alias either.
+    let w = open(&mut fs, &root, "a\\self", OpenMode::ReadWrite).unwrap();
+    assert_eq!(fs.delete(w).unwrap_err(), Error::DirectoryNotEmpty);
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// A volume with some structure to break: nested directories, long names, multi-cluster
+/// files.
+fn populated(fat: FatType) -> Vec<u8> {
+    let img = match fat {
+        FatType::Fat12 => mkfs(fat, 4096, 1),
+        FatType::Fat16 => mkfs(fat, 32768, 1),
+        FatType::Fat32 => mkfs(fat, 81920, 1),
+    };
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let d = mkdir(&mut fs, &root, "EFI");
+    let b = mkdir(&mut fs, &d, "Boot loaders");
+    for (i, dir) in [&root, &d, &b].into_iter().enumerate() {
+        for j in 0..6 {
+            let mut f = open(
+                &mut fs,
+                dir,
+                &format!("file with long name {j}.efi"),
+                OpenMode::Create,
+            )
+            .unwrap();
+            fs.write(&mut f, &pattern(700 * (j + 1), (i * 10 + j) as u32))
+                .unwrap();
+            fs.close(f).unwrap();
+        }
+    }
+    fs.close(b).unwrap();
+    fs.close(d).unwrap();
+    fs.close(root).unwrap();
+    fs.unmount().unwrap().data
+}
+
+/// Exercise everything on a possibly broken volume, ignoring errors.
+fn torture(fs: &mut Fs) {
+    let root = fs.root();
+    let mut stack = vec![(root, 0)];
+    let mut visited = 0;
+    while let Some((mut dir, depth)) = stack.pop() {
+        let mut entries = 0;
+        while let Ok(Some(e)) = fs.read_dir(&mut dir) {
+            entries += 1;
+            visited += 1;
+            if entries > 300 || visited > 2000 {
+                break;
+            }
+            if e.name.iter().all(|&c| c == '.' as u16) {
+                continue;
+            }
+            let Ok(mut h) = fs.open(&dir, &e.name, OpenMode::ReadWrite, 0) else {
+                continue;
+            };
+            let _ = fs.info(&h);
+            if e.is_directory() {
+                if depth < 6 {
+                    stack.push((h, depth + 1));
+                } else {
+                    let _ = fs.close(h);
+                }
+                continue;
+            }
+            let mut buf = vec![0u8; 16384];
+            let _ = fs.read(&mut h, &mut buf);
+            let _ = fs.set_position(&mut h, 100);
+            let _ = fs.write(&mut h, b"scribble");
+            let _ = fs.set_size(&h, 10);
+            if visited % 3 == 0 {
+                let _ = fs.rename(&h, &u("renamed by torture"));
+            }
+            if visited % 4 == 0 {
+                let _ = fs.delete(h);
+            } else {
+                let _ = fs.close(h);
+            }
+        }
+        if let Ok(h) = fs.open(&dir, &u("new file"), OpenMode::Create, 0) {
+            let mut h = h;
+            let _ = fs.write(&mut h, &[0x5A; 3000]);
+            let _ = fs.close(h);
+        }
+        if let Ok(h) = fs.open(
+            &dir,
+            &u("new dir"),
+            OpenMode::Create,
+            cardea_fat::ATTR_DIRECTORY,
+        ) {
+            let _ = fs.delete(h);
+        }
+        let _ = fs.close(dir);
+    }
+    let _ = fs.volume_info();
+    let _ = fs.set_volume_label(&u("FUZZ"));
+    let _ = fs.flush();
+}
+
+#[test]
+fn fuzzed_images_never_panic() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    // CARDEA_FUZZ_ITERS raises the count for a longer soak.
+    let iters: usize = std::env::var("CARDEA_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
+    for fat in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
+        let mut mounted = 0;
+        let base = populated(fat);
+        let g = geometry(&base);
+        let regions = [
+            (0usize, 512usize),
+            (g.fat_off, 512),
+            (g.fat_off + 512, 1024),
+            (g.root_off, 1024),
+            (g.data_off, 8192),
+        ];
+        for _ in 0..iters {
+            let mut img = base.clone();
+            for _ in 0..1 + rng.below(12) {
+                let (start, len) = regions[rng.below(regions.len())];
+                let off = start + rng.below(len);
+                match rng.below(3) {
+                    0 => img[off] = rng.next() as u8,
+                    1 => img[off] ^= 1 << rng.below(8),
+                    _ => img[off] = [0x00, 0xFF, 0xE5, 0x0F, 0x10, 0x2E][rng.below(6)],
+                }
+            }
+            if let Ok(mut fs) = FileSystem::mount(
+                MemDevice::new(img, 512),
+                FixedClock(NOW),
+                MountOptions::default(),
+            ) {
+                mounted += 1;
+                torture(&mut fs);
+            }
+        }
+        eprintln!("{fat:?}: {mounted} of {iters} mutated images mounted");
+    }
+}

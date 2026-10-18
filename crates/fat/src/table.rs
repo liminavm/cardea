@@ -358,6 +358,11 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut c = first;
         for _ in 0..self.layout.cluster_count {
+            // A link back into the part already freed (a cycle) reads as free here: stop
+            // before counting a cluster twice.
+            if self.fat_get(c)? == 0 {
+                return Err(Error::Corrupt);
+            }
             let next = self.next(c);
             self.fat_set(c, 0)?;
             if let Some(free) = self.free_count.as_mut() {
