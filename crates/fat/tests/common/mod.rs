@@ -408,3 +408,143 @@ pub fn fsck(name: &str, img: &[u8]) {
         path.display()
     );
 }
+
+/// A large device of which only the written blocks exist; the rest reads as zeros. For
+/// volumes whose size, not contents, is the point (a FAT of tens of MiB).
+pub struct SparseDevice {
+    pub block_size: u32,
+    pub num_blocks: u64,
+    blocks: std::collections::BTreeMap<u64, Vec<u8>>,
+    pub reads: usize,
+    pub writes: usize,
+}
+
+impl SparseDevice {
+    pub fn new(block_size: u32, num_blocks: u64) -> Self {
+        SparseDevice {
+            block_size,
+            num_blocks,
+            blocks: std::collections::BTreeMap::new(),
+            reads: 0,
+            writes: 0,
+        }
+    }
+
+    /// Write `bytes` at a byte offset.
+    pub fn put(&mut self, off: u64, bytes: &[u8]) {
+        let bs = self.block_size as u64;
+        for (i, b) in bytes.iter().enumerate() {
+            let pos = off + i as u64;
+            let blk = self
+                .blocks
+                .entry(pos / bs)
+                .or_insert_with(|| vec![0; bs as usize]);
+            blk[(pos % bs) as usize] = *b;
+        }
+    }
+}
+
+impl BlockDevice for SparseDevice {
+    fn block_size(&self) -> u32 {
+        self.block_size
+    }
+    fn num_blocks(&self) -> u64 {
+        self.num_blocks
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let bs = self.block_size as usize;
+        if buf.is_empty()
+            || !buf.len().is_multiple_of(bs)
+            || lba + (buf.len() / bs) as u64 > self.num_blocks
+        {
+            return Err(IoError::OutOfRange);
+        }
+        self.reads += 1;
+        for (i, chunk) in buf.chunks_mut(bs).enumerate() {
+            match self.blocks.get(&(lba + i as u64)) {
+                Some(b) => chunk.copy_from_slice(b),
+                None => chunk.fill(0),
+            }
+        }
+        Ok(())
+    }
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), IoError> {
+        let bs = self.block_size as usize;
+        if buf.is_empty()
+            || !buf.len().is_multiple_of(bs)
+            || lba + (buf.len() / bs) as u64 > self.num_blocks
+        {
+            return Err(IoError::OutOfRange);
+        }
+        self.writes += 1;
+        for (i, chunk) in buf.chunks(bs).enumerate() {
+            self.blocks.insert(lba + i as u64, chunk.to_vec());
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+/// Byte offsets of the first FAT and of the data area of a FAT32 volume laid out by
+/// [`fat32_sparse`].
+pub struct SparseLayout {
+    pub fat_off: u64,
+    pub data_off: u64,
+}
+
+/// An empty FAT32 volume of `total` 512-byte sectors (one FAT, 32 reserved sectors, no
+/// FSInfo) on a sparse device, with `spc` sectors per cluster.
+pub fn fat32_sparse(total: u32, spc: u8) -> (SparseDevice, SparseLayout) {
+    let bps = 512u32;
+    let reserved = 32u32;
+    let mut fat_secs = 1u32;
+    let clusters = loop {
+        let clusters = (total - reserved - fat_secs) / spc as u32;
+        let need = ((clusters as u64 + 2) * 4).div_ceil(bps as u64) as u32;
+        if need <= fat_secs {
+            break clusters;
+        }
+        fat_secs = need;
+    };
+    assert!(clusters >= 65525, "{clusters} clusters is not FAT32");
+    let mut b = [0u8; 512];
+    b[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    b[11..13].copy_from_slice(&(bps as u16).to_le_bytes());
+    b[13] = spc;
+    b[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
+    b[16] = 1;
+    b[32..36].copy_from_slice(&total.to_le_bytes());
+    b[36..40].copy_from_slice(&fat_secs.to_le_bytes());
+    b[44..48].copy_from_slice(&2u32.to_le_bytes());
+    b[48..50].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    let mut dev = SparseDevice::new(512, total as u64);
+    dev.put(0, &b);
+    let fat_off = reserved as u64 * 512;
+    dev.put(fat_off, &0x0FFF_FFF8u32.to_le_bytes());
+    dev.put(fat_off + 4, &0x0FFF_FFFFu32.to_le_bytes());
+    dev.put(fat_off + 8, &0x0FFF_FFFFu32.to_le_bytes());
+    let data_off = (reserved + fat_secs) as u64 * 512;
+    (dev, SparseLayout { fat_off, data_off })
+}
+
+/// A 32-byte short entry at a byte offset of a sparse device.
+pub fn put_entry32(
+    dev: &mut SparseDevice,
+    off: u64,
+    name: &[u8; 11],
+    attr: u8,
+    cluster: u32,
+    size: u32,
+) {
+    let mut e = [0u8; 32];
+    e[..11].copy_from_slice(name);
+    e[11] = attr;
+    e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    e[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    e[28..32].copy_from_slice(&size.to_le_bytes());
+    dev.put(off, &e);
+}

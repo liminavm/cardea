@@ -17,6 +17,9 @@ cardea-gfx = { path = "../crates/gfx" }
 arbitrary = { version = "1.4.2", features = ["derive"] }
 cardea-memmap = { path = "../crates/memmap" }
 cardea-time = { path = "../crates/time" }
+cardea-fat = { path = "../crates/fat" }
+cardea-partition = { path = "../crates/partition" }
+cardea-fuzz-storage = { path = "support/storage" }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
 # sees it.
@@ -82,6 +85,41 @@ bench = false
 [[bin]]
 name = "time_fields"
 path = "fuzz_targets/time_fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "partition_scan"
+path = "fuzz_targets/partition_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpt_header"
+path = "fuzz_targets/gpt_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_mount"
+path = "fuzz_targets/fat_mount.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_ops"
+path = "fuzz_targets/fat_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fat_names"
+path = "fuzz_targets/fat_names.rs"
 test = false
 doc = false
 bench = false

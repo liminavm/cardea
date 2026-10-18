@@ -596,3 +596,92 @@ fn handles_are_bound_to_their_filesystem_and_closures_are_clocks() {
     a.close(ra).unwrap();
     b.close(rb).unwrap();
 }
+
+/// A caller may seek anywhere (`SetPosition` allows past EOF); a write from there must be
+/// refused as `FileTooLarge`, never overflow the end computation.
+#[test]
+fn write_at_a_position_near_u64_max_is_too_large() {
+    let img = mkfs(FatType::Fat16, 32768, 1);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let mut f = open(&mut fs, &root, "x", OpenMode::Create).unwrap();
+    let free = fs.volume_info().unwrap().free_space;
+    for pos in [u64::MAX - 1, u64::MAX - 1000, u32::MAX as u64, 1 << 40] {
+        fs.set_position(&mut f, pos).unwrap();
+        assert_eq!(
+            fs.write(&mut f, b"ab").unwrap_err(),
+            Error::FileTooLarge,
+            "{pos}"
+        );
+    }
+    // Nothing was allocated or resized by the refused writes.
+    assert_eq!(fs.info(&f).unwrap().size, 0);
+    assert_eq!(fs.volume_info().unwrap().free_space, free);
+    fs.close(f).unwrap();
+}
+
+/// `Delete` refuses in edk2's order (FatPkg `Delete.c`): a read-only handle is
+/// `EFI_WRITE_PROTECTED` first, then the root is `EFI_ACCESS_DENIED`.
+#[test]
+fn delete_refuses_in_edk2_order() {
+    let img = mkfs(FatType::Fat16, 32768, 1);
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let w = open(&mut fs, &root, "f", OpenMode::Create).unwrap();
+    fs.close(w).unwrap();
+    let r = open(&mut fs, &root, "f", OpenMode::Read).unwrap();
+    assert_eq!(fs.delete(r).unwrap_err(), Error::WriteProtected);
+    // A writable handle on the root: the root itself is refused.
+    assert_eq!(fs.delete(root).unwrap_err(), Error::AccessDenied);
+    // On a read-only volume every handle is read-only, so the root is WriteProtected too.
+    let mut dev = MemDevice::new(mkfs(FatType::Fat16, 32768, 1), 512);
+    dev.read_only = true;
+    let mut ro = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let root = ro.root();
+    assert_eq!(ro.delete(root).unwrap_err(), Error::WriteProtected);
+}
+
+/// A file whose chain runs past its size (an interrupted write left the size behind) is
+/// extended after the chain's real end, as edk2 does, never cut at the size.
+#[test]
+fn append_follows_a_chain_longer_than_the_size() {
+    let mut img = mkfs(FatType::Fat16, 32768, 1);
+    // Root at reserved 1 + 2 FATs of 128 sectors; data right after the 512-entry root.
+    let root_off = (1 + 2 * 128) * 512;
+    let data_off = root_off + 512 * 32;
+    let fat_off = 512;
+    let set = |img: &mut Vec<u8>, c: usize, v: u16| {
+        for copy in 0..2 {
+            let o = fat_off + copy * 128 * 512 + c * 2;
+            img[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    set(&mut img, 2, 3);
+    set(&mut img, 3, 4);
+    set(&mut img, 4, 0xFFFF);
+    let mut e = [0u8; 32];
+    e[..11].copy_from_slice(b"SHORT   BIN");
+    e[11] = 0x20;
+    e[26..28].copy_from_slice(&2u16.to_le_bytes());
+    e[28..32].copy_from_slice(&10u32.to_le_bytes());
+    img[root_off..root_off + 32].copy_from_slice(&e);
+    img[data_off..data_off + 10].copy_from_slice(b"0123456789");
+    let mut fs = mount(MemDevice::new(img, 512));
+    let root = fs.root();
+    let mut f = open(&mut fs, &root, "short.bin", OpenMode::ReadWrite).unwrap();
+    fs.set_position(&mut f, u64::MAX).unwrap();
+    let more = pattern(2000, 4);
+    fs.write(&mut f, &more).unwrap();
+    let back = read_all(&mut fs, &mut f);
+    assert_eq!(&back[..10], b"0123456789");
+    assert_eq!(&back[10..], &more[..]);
+    fs.close(f).unwrap();
+    fs.close(root).unwrap();
+    let dev = fs.unmount().unwrap();
+    // Clusters 2, 3, 4 are still the file's, followed by the new ones.
+    let fat16 =
+        |c: usize| u16::from_le_bytes([dev.data[fat_off + c * 2], dev.data[fat_off + c * 2 + 1]]);
+    assert_eq!((fat16(2), fat16(3)), (3, 4));
+    assert_ne!(fat16(4), 0xFFFF);
+    fsck("longer-chain.img", &dev.data);
+}

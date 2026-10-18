@@ -52,6 +52,28 @@ pub(crate) fn push_cluster(extents: &mut Vec<Extent>, cluster: u32) {
     });
 }
 
+/// The most runs a chain may be split into before it is refused as corrupt: 12 MiB of
+/// `Extent`s. A maximally fragmented 60 MiB initramfs on 512-byte clusters is ~122k runs,
+/// so this leaves eight times that; real chains are mostly a handful of runs.
+pub(crate) const MAX_EXTENTS: usize = 1 << 20;
+
+/// A cluster chain as walked: its runs, and whether the walk reached the end-of-chain mark
+/// (`false` when it stopped at the caller's bound with the chain going on).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Chain {
+    pub extents: Vec<Extent>,
+    pub complete: bool,
+}
+
+impl Chain {
+    pub(crate) fn empty() -> Self {
+        Chain {
+            extents: Vec::new(),
+            complete: true,
+        }
+    }
+}
+
 /// Keep the first `n` clusters of a chain.
 pub(crate) fn truncate_extents(extents: &mut Vec<Extent>, n: u32) {
     extents.retain(|e| e.index < n);
@@ -92,10 +114,9 @@ impl<D: BlockDevice> Volume<D> {
             v.cache.read(&mut v.dev, off, &mut s)?;
             let rd = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]);
             if rd(0) == FSINFO_LEAD && rd(484) == FSINFO_STRUCT && rd(508) == FSINFO_TRAIL {
-                let free = rd(488);
-                if free <= v.layout.cluster_count {
-                    v.free_count = Some(free);
-                }
+                // The free count is only a hint, and one the volume may have written
+                // wrongly; the table is the truth, so the count comes from a scan (as edk2's
+                // FatPkg computes it). Only the next-free hint is taken.
                 let next = rd(492);
                 if v.layout.is_valid_cluster(next) {
                     v.next_free = next;
@@ -221,25 +242,47 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
-    /// The runs of the chain starting at `first` (empty for cluster 0).
-    pub(crate) fn extents(&mut self, first: u32) -> Result<Vec<Extent>> {
-        let mut out = Vec::new();
+    /// The runs of the chain starting at `first` (empty for cluster 0), walking at most
+    /// `limit` clusters: what the caller will address, so a hostile chain costs no more than
+    /// the file it claims to be. The walk is bounded in memory by `MAX_EXTENTS`, and a cycle
+    /// is found by Brent's algorithm within a few times its length, whatever the bound.
+    pub(crate) fn extents(&mut self, first: u32, limit: u32) -> Result<Chain> {
+        let mut chain = Chain::empty();
         if first == 0 {
-            return Ok(out);
+            return Ok(chain);
         }
         if !self.layout.is_valid_cluster(first) {
             return Err(Error::Corrupt);
         }
         let mut c = first;
-        // A chain longer than the volume has clusters must contain a cycle.
-        for _ in 0..self.layout.cluster_count {
-            push_cluster(&mut out, c);
-            match self.next(c)? {
-                Some(n) => c = n,
-                None => return Ok(out),
+        let mut walked = 0u32;
+        // Brent: the tortoise sits at the last power-of-two step; the hare is `c`'s link.
+        let (mut tortoise, mut power, mut lam) = (first, 1u32, 1u32);
+        loop {
+            if walked == limit {
+                chain.complete = false;
+                return Ok(chain);
             }
+            push_cluster(&mut chain.extents, c);
+            if chain.extents.len() > MAX_EXTENTS {
+                // Too fragmented to address with a bounded table.
+                return Err(Error::Corrupt);
+            }
+            walked += 1;
+            let Some(n) = self.next(c)? else {
+                return Ok(chain);
+            };
+            if n == tortoise {
+                return Err(Error::Corrupt);
+            }
+            if lam == power {
+                tortoise = n;
+                power = power.saturating_mul(2);
+                lam = 0;
+            }
+            lam += 1;
+            c = n;
         }
-        Err(Error::Corrupt)
     }
 
     /// Visit FAT entries `from..to` in order, reading the table a page at a time; stop early
@@ -392,7 +435,8 @@ impl<D: BlockDevice> Volume<D> {
         if self.fsinfo_dirty
             && let Some(off) = self.layout.fsinfo_offset
         {
-            let free = self.free_count.unwrap_or(0xFFFF_FFFF);
+            // What is written back is a count taken from the table, never the hint read.
+            let free = self.free_clusters()?;
             self.cache
                 .write(&mut self.dev, off + 488, &free.to_le_bytes())?;
             self.cache

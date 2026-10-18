@@ -124,7 +124,14 @@ struct Node {
     size: u32,
     attr: u8,
     deleted: bool,
-    extents: Option<Vec<Extent>>,
+    extents: Option<table::Chain>,
+}
+
+/// The clusters a directory can address: the specification's entry limit, in clusters.
+fn dir_chain_limit(cluster_size: u64) -> u32 {
+    (MAX_DIR_ENTRIES as u64 * ENTRY_SIZE)
+        .div_ceil(cluster_size)
+        .max(1) as u32
 }
 
 impl Node {
@@ -346,13 +353,48 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         i == ROOT && self.vol.layout.fat_type != FatType::Fat32
     }
 
-    fn extents(&mut self, i: usize) -> Result<&Vec<Extent>> {
-        if self.node(i)?.extents.is_none() {
+    /// How far a node's chain is walked for reading: what its contents can address, so a
+    /// hostile chain costs no more than the entry claims.
+    fn chain_limit(&self, i: usize) -> Result<u32> {
+        let n = self.node(i)?;
+        let cs = self.cluster_size();
+        Ok(if n.is_dir() {
+            dir_chain_limit(cs)
+        } else {
+            (n.size as u64).div_ceil(cs) as u32
+        })
+    }
+
+    /// Node `i`'s chain, walked and cached: bounded by [`chain_limit`](Self::chain_limit),
+    /// or in `full` to its real end for the operations that extend it. Memory stays bounded
+    /// and cycles are caught either way (`Volume::extents`).
+    fn chain(&mut self, i: usize, full: bool) -> Result<&table::Chain> {
+        let cached = self
+            .node(i)?
+            .extents
+            .as_ref()
+            .is_some_and(|c| c.complete || !full);
+        if !cached {
             let first = self.node(i)?.first_cluster;
-            let ext = self.vol.extents(first)?;
-            self.node_mut(i)?.extents = Some(ext);
+            let limit = if full {
+                self.vol.layout.cluster_count
+            } else {
+                self.chain_limit(i)?
+            };
+            let chain = self.vol.extents(first, limit)?;
+            self.node_mut(i)?.extents = Some(chain);
         }
         self.node(i)?.extents.as_ref().ok_or(Error::Corrupt)
+    }
+
+    /// The runs a read of node `i` can address.
+    fn extents(&mut self, i: usize) -> Result<&Vec<Extent>> {
+        Ok(&self.chain(i, false)?.extents)
+    }
+
+    /// The whole chain of node `i`, for appending to it.
+    fn full_extents(&mut self, i: usize) -> Result<&Vec<Extent>> {
+        Ok(&self.chain(i, true)?.extents)
     }
 
     fn cluster_size(&self) -> u64 {
@@ -436,7 +478,10 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 if active && expect == 0 && name::lfn_checksum(&raw.name()) == csum {
                     let all = &units[..lfn_count as usize * 13];
                     let len = all.iter().position(|&c| c == 0).unwrap_or(all.len());
-                    if len > 0 {
+                    // Twenty full entries spell 260 units; a name longer than the format
+                    // allows is not a long name (the entry keeps its short one), so every
+                    // name a listing reports is one `open` accepts.
+                    if len > 0 && len <= name::MAX_LONG {
                         long = Some(all[..len].to_vec());
                         first_slot = start;
                     }
@@ -482,7 +527,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     /// Allocate `n` zeroed clusters and append them to directory `dir`'s chain.
     fn grow_dir(&mut self, dir: usize, n: u32) -> Result<()> {
         let last = {
-            let ext = self.extents(dir)?;
+            let ext = self.full_extents(dir)?;
             let len = table::chain_len(ext);
             if len == 0 {
                 return Err(Error::Corrupt);
@@ -496,21 +541,40 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             self.vol.cache.fill(&mut self.vol.dev, off, cs, 0)?;
         }
         let node = self.node_mut(dir)?;
-        if let Some(ext) = node.extents.as_mut() {
+        if let Some(chain) = node.extents.as_mut() {
             for c in new {
-                table::push_cluster(ext, c);
+                table::push_cluster(&mut chain.extents, c);
             }
         }
         Ok(())
     }
 
-    /// Find (or make, by growing the directory) `n` consecutive free entries.
-    fn free_run(&mut self, dir: usize, n: u32) -> Result<u32> {
+    /// How many entries directory `dir` can hold as it stands.
+    fn dir_capacity(&mut self, dir: usize) -> Result<u32> {
+        if self.is_fixed_root(dir) {
+            return Ok(self.vol.layout.root_entries);
+        }
+        let per_cluster = self.cluster_size() / ENTRY_SIZE;
+        let clusters = table::chain_len(self.extents(dir)?) as u64;
+        Ok((clusters * per_cluster).min(MAX_DIR_ENTRIES as u64) as u32)
+    }
+
+    /// Find (or make, by growing the directory) `n` consecutive free entries, and claim them:
+    /// the caller writes every one of them next. The first END entry (first byte 0) is the
+    /// directory's logical end (FAT specification §6): whatever lies behind it is unreachable,
+    /// so the run may extend through it, never starts behind it, and the directory is
+    /// terminated again right after the run.
+    fn claim_run(&mut self, dir: usize, n: u32) -> Result<u32> {
         let mut run_start = 0;
         let mut run = 0;
         let mut index = 0;
+        let mut at_end = false;
         while let Some(raw) = self.read_raw(dir, index)? {
-            if raw.is_free() || raw.is_end() {
+            if raw.is_end() {
+                at_end = true;
+                break;
+            }
+            if raw.is_free() {
                 if run == 0 {
                     run_start = index;
                 }
@@ -523,20 +587,37 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             }
             index += 1;
         }
-        // `index` is now the directory's capacity in entries.
-        if self.is_fixed_root(dir) {
-            return Err(Error::VolumeFull);
-        }
+        // The run continues from `index` through the END entries (or the directory is full
+        // to its capacity and must grow).
         if run == 0 {
             run_start = index;
         }
-        let missing = (n - run) as u64 * ENTRY_SIZE;
-        let clusters = missing.div_ceil(self.cluster_size()) as u32;
-        let new_cap = index as u64 + clusters as u64 * self.cluster_size() / ENTRY_SIZE;
-        if new_cap > MAX_DIR_ENTRIES as u64 {
-            return Err(Error::VolumeFull);
+        let capacity = if at_end {
+            self.dir_capacity(dir)?
+        } else {
+            index
+        };
+        let run_end = run_start as u64 + n as u64;
+        if run_end > capacity as u64 {
+            if self.is_fixed_root(dir) {
+                return Err(Error::VolumeFull);
+            }
+            let missing = (run_end - capacity as u64) * ENTRY_SIZE;
+            let clusters = missing.div_ceil(self.cluster_size()) as u32;
+            let new_cap = capacity as u64 + clusters as u64 * self.cluster_size() / ENTRY_SIZE;
+            if new_cap > MAX_DIR_ENTRIES as u64 {
+                return Err(Error::VolumeFull);
+            }
+            self.grow_dir(dir, clusters)?;
         }
-        self.grow_dir(dir, clusters)?;
+        if at_end {
+            // Re-terminate behind the run, so the bytes behind the old END stay unreachable.
+            // (A grown cluster is zero already; the write is then a no-op.)
+            let after = run_end as u32;
+            if let Some(off) = self.entry_offset(dir, after)? {
+                self.vol.write(off, &[0u8; ENTRY_SIZE as usize])?;
+            }
+        }
         Ok(run_start)
     }
 
@@ -563,7 +644,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         raw.set_name(&short);
         raw.0[12] = 0;
         let slots = lfn.len() as u32 + 1;
-        let start = self.free_run(dir, slots)?;
+        let start = self.claim_run(dir, slots)?;
         for (k, e) in lfn.iter().enumerate() {
             self.write_raw(dir, start + k as u32, &RawEntry(*e))?;
         }
@@ -823,11 +904,13 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
 
     fn delete_node(&mut self, file: &File) -> Result<()> {
         let i = file.node;
-        if i == ROOT || !file.writable {
-            return Err(Error::AccessDenied);
-        }
-        if self.read_only {
+        // As edk2 (FatPkg `Delete.c`): a read-only handle is refused as write-protected
+        // before the root is refused as access denied.
+        if !file.writable || self.read_only {
             return Err(Error::WriteProtected);
+        }
+        if i == ROOT {
+            return Err(Error::AccessDenied);
         }
         let (parent, entry, first_slot, first_cluster, is_dir) = {
             let n = self.live(i)?;
@@ -874,10 +957,13 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         if data.is_empty() {
             return Ok(0);
         }
-        let end = file.pos + data.len() as u64;
-        if end > u32::MAX as u64 {
-            return Err(Error::FileTooLarge);
-        }
+        // The position is the caller's: `SetPosition` accepts any value, so the end is
+        // computed checked, and a file is at most `u32::MAX` bytes (as edk2: `EFI_VOLUME_FULL`).
+        let end = file
+            .pos
+            .checked_add(data.len() as u64)
+            .filter(|&e| e <= u32::MAX as u64)
+            .ok_or(Error::FileTooLarge)?;
         let size = self.node(i)?.size as u64;
         self.ensure_allocated(i, end)?;
         if file.pos > size {
@@ -916,7 +1002,9 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         let cs = self.cluster_size();
         let need = bytes.div_ceil(cs) as u32;
         let (have, last) = {
-            let ext = self.extents(i)?;
+            // The whole chain: appending after a bounded walk would cut the chain where the
+            // size ends and orphan what a damaged entry still links beyond it.
+            let ext = self.full_extents(i)?;
             let have = table::chain_len(ext);
             let last = have
                 .checked_sub(1)
@@ -932,9 +1020,9 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         if n.first_cluster == 0 {
             n.first_cluster = new[0];
         }
-        let ext = n.extents.get_or_insert_with(Vec::new);
+        let chain = n.extents.get_or_insert_with(table::Chain::empty);
         for c in new {
-            table::push_cluster(ext, c);
+            table::push_cluster(&mut chain.extents, c);
         }
         let first = n.first_cluster;
         self.update_entry(i, |e| e.set_cluster(first))
@@ -1031,8 +1119,8 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 0
             } else {
                 self.vol
-                    .extents(c)
-                    .map_or(0, |e| table::chain_len(&e) as u64 * cs)
+                    .extents(c, dir_chain_limit(cs))
+                    .map_or(0, |ch| table::chain_len(&ch.extents) as u64 * cs)
             };
             (phys, phys)
         } else {
@@ -1126,13 +1214,14 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 self.vol.free_chain(first)?;
                 let n = self.node_mut(i)?;
                 n.first_cluster = 0;
-                n.extents = Some(Vec::new());
+                n.extents = Some(table::Chain::empty());
             } else if keep < have {
                 let (last, _) =
                     table::cluster_at(self.extents(i)?, keep - 1).ok_or(Error::Corrupt)?;
                 self.vol.truncate_after(last)?;
-                if let Some(ext) = self.node_mut(i)?.extents.as_mut() {
-                    table::truncate_extents(ext, keep);
+                if let Some(chain) = self.node_mut(i)?.extents.as_mut() {
+                    table::truncate_extents(&mut chain.extents, keep);
+                    chain.complete = true;
                 }
             }
         }
@@ -1346,7 +1435,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 e.set_name(&raw);
                 e.set_attr(dirent::ATTR_VOLUME_ID);
                 e.set_modified(&now);
-                let index = self.free_run(ROOT, 1)?;
+                let index = self.claim_run(ROOT, 1)?;
                 self.write_raw(ROOT, index, &e)
             }
         }

@@ -8,23 +8,21 @@ mod common;
 use cardea_fat::{Error, FatType, FileSystem, FixedClock, MountOptions, OpenMode};
 use common::{FileDevice, NOW, fixtures_dir, s, u};
 
-fn esp() -> Option<FileSystem<FileDevice, FixedClock>> {
+/// The reason these tests are ignored: the fixture is 500 MB and lives outside the tree.
+const IGNORED: &str = "needs f44-esp.img under CARDEA_FIXTURES (500 MB, not in tree); \
+                       cargo test -p cardea-fat --test esp -- --ignored";
+
+fn esp() -> FileSystem<FileDevice, FixedClock> {
     let path = fixtures_dir().join("f44-esp.img");
-    let Some(dev) = FileDevice::open(&path) else {
-        eprintln!(
-            "skipping: {} not found (set CARDEA_FIXTURES)",
-            path.display()
-        );
-        return None;
-    };
-    Some(FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap())
+    let dev = FileDevice::open(&path)
+        .unwrap_or_else(|| panic!("{} not found: {IGNORED}", path.display()));
+    FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap()
 }
 
 #[test]
+#[ignore = "needs f44-esp.img under CARDEA_FIXTURES (500 MB, not in tree)"]
 fn fedora_esp_listing_and_bootloader() {
-    let Some(mut fs) = esp() else {
-        return;
-    };
+    let mut fs = esp();
     assert_eq!(fs.fat_type(), FatType::Fat16);
     assert!(fs.is_read_only());
 
@@ -102,10 +100,9 @@ fn fs_reads(fs: &FileSystem<FileDevice, FixedClock>) -> usize {
 
 /// Walk the whole tree and read every file, checking the walk is consistent.
 #[test]
+#[ignore = "needs f44-esp.img under CARDEA_FIXTURES (500 MB, not in tree)"]
 fn fedora_esp_full_walk() {
-    let Some(mut fs) = esp() else {
-        return;
-    };
+    let mut fs = esp();
     let root = fs.root();
     let mut stack = vec![(root, String::new())];
     let mut files = 0;

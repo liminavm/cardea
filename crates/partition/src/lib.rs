@@ -1,27 +1,31 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
-//! Partition table discovery for UEFI block devices: GPT (UEFI 2.10 §5.3) and the legacy MBR
-//! with extended/logical partitions (§5.2), producing everything a `HARDDRIVE_DEVICE_PATH`
-//! node (§10.3.5.1) needs.
+//! Partition table discovery for UEFI block devices: GPT (UEFI 2.10 §5.3), El Torito boot
+//! images (§13.3.2) and the legacy MBR with extended/logical partitions (§5.2), tried in edk2's
+//! `PartitionDxe` order, producing everything a `HARDDRIVE_DEVICE_PATH` (§10.3.5.1) or CD-ROM
+//! device path node (§10.3.5.2) needs.
 //!
 //! The rules follow edk2's `PartitionDxe` where the specification leaves room: a protective or
-//! hybrid MBR (any `0xEE` entry) always means GPT; a GPT whose primary header or entry array
-//! fails its CRC falls back to the backup at the end of the disk; GPT entries that are out of
-//! the usable range or overlap another entry are skipped rather than failing the whole disk; an
-//! MBR with an impossible entry is not treated as a partition table at all (so a FAT
-//! "superfloppy" boot sector is not misread as one).
+//! hybrid MBR (an `0xEE` entry starting at LBA 1) means GPT; a GPT whose primary header or entry
+//! array fails its CRC falls back to the backup at the end of the disk; GPT entries that are out
+//! of the usable range or overlap another entry are skipped rather than failing the whole disk;
+//! an MBR with an impossible entry is not treated as a partition table at all (so a FAT
+//! "superfloppy" boot sector is not misread as one); an unreadable EBR ends its chain and keeps
+//! the primaries.
 
 #![no_std]
 
 extern crate alloc;
 
 mod crc32;
+mod el_torito;
 mod gpt;
 mod mbr;
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::num::NonZeroU64;
 
 pub use crc32::{Crc32, crc32};
 
@@ -200,44 +204,125 @@ pub struct MbrPartition {
     pub bootable: bool,
     /// A logical partition inside an extended partition.
     pub logical: bool,
+    /// The disk's signature at offset 440, which names the partition in its device path.
+    pub disk_signature: u32,
+}
+
+/// An El Torito boot image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElToritoEntry {
+    /// The catalog entry's index as edk2 numbers it: 0 for the initial/default entry, then
+    /// 1, 2, … for the further bootable entries.
+    pub boot_entry: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartitionKind {
     Gpt(GptPartition),
     Mbr(MbrPartition),
+    ElTorito(ElToritoEntry),
 }
 
-/// One partition, with the fields of its `HARDDRIVE_DEVICE_PATH` node.
+/// What the media device path node of a partition carries, derived from its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaNode {
+    /// A `HARDDRIVE_DEVICE_PATH`.
+    HardDrive {
+        /// [`MBR_TYPE_PCAT`] or [`MBR_TYPE_GPT`].
+        mbr_type: u8,
+        /// [`SIGNATURE_TYPE_MBR`] or [`SIGNATURE_TYPE_GUID`].
+        signature_type: u8,
+        /// The GPT unique partition GUID, or the MBR disk signature in the first four bytes
+        /// (little-endian, as stored at offset 440) and zeros after.
+        signature: [u8; 16],
+    },
+    /// A CD-ROM device path node.
+    CdRom { boot_entry: u32 },
+}
+
+/// One partition: where it is, and what its device path node needs. Built only by the
+/// scanners, so it always lies within a 64-bit LBA space and is never empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
-    /// UEFI numbering: GPT entry index + 1; MBR 1–4 for primaries by slot, 5+ for logicals
-    /// in chain order.
-    pub number: u32,
-    pub start_lba: u64,
-    pub num_blocks: u64,
-    /// [`MBR_TYPE_PCAT`] or [`MBR_TYPE_GPT`].
-    pub mbr_type: u8,
-    /// [`SIGNATURE_TYPE_MBR`] or [`SIGNATURE_TYPE_GUID`].
-    pub signature_type: u8,
-    /// The GPT unique partition GUID, or the MBR disk signature in the first four bytes
-    /// (little-endian, as stored at offset 440) and zeros after.
-    pub signature: [u8; 16],
-    pub kind: PartitionKind,
+    number: u32,
+    start_lba: u64,
+    num_blocks: NonZeroU64,
+    kind: PartitionKind,
 }
 
 impl Partition {
+    /// A partition of `num_blocks` blocks from `start_lba`, or `None` when it is empty or
+    /// would not end within a 64-bit LBA space.
+    pub(crate) fn new(
+        number: u32,
+        start_lba: u64,
+        num_blocks: u64,
+        kind: PartitionKind,
+    ) -> Option<Self> {
+        let num_blocks = NonZeroU64::new(num_blocks)?;
+        start_lba.checked_add(num_blocks.get() - 1)?;
+        Some(Partition {
+            number,
+            start_lba,
+            num_blocks,
+            kind,
+        })
+    }
+
+    /// UEFI numbering: GPT entry index + 1; MBR 1–4 for primaries by slot, 5+ for logicals
+    /// in chain order; El Torito boot entry + 1.
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    pub fn start_lba(&self) -> u64 {
+        self.start_lba
+    }
+
+    pub fn num_blocks(&self) -> u64 {
+        self.num_blocks.get()
+    }
+
+    /// The last LBA of the partition (inclusive).
+    pub fn end_lba(&self) -> u64 {
+        // Checked by `new`.
+        self.start_lba + (self.num_blocks.get() - 1)
+    }
+
+    pub fn kind(&self) -> &PartitionKind {
+        &self.kind
+    }
+
     /// Whether this is an EFI System Partition by its type.
     pub fn is_esp(&self) -> bool {
         match &self.kind {
             PartitionKind::Gpt(g) => g.type_guid == ESP_TYPE_GUID,
             PartitionKind::Mbr(m) => m.os_type == ESP_MBR_TYPE,
+            PartitionKind::ElTorito(_) => false,
         }
     }
 
-    /// The last LBA of the partition (inclusive).
-    pub fn end_lba(&self) -> u64 {
-        self.start_lba + self.num_blocks - 1
+    /// The fields of the partition's media device path node.
+    pub fn media_node(&self) -> MediaNode {
+        match &self.kind {
+            PartitionKind::Gpt(g) => MediaNode::HardDrive {
+                mbr_type: MBR_TYPE_GPT,
+                signature_type: SIGNATURE_TYPE_GUID,
+                signature: g.unique_guid.0,
+            },
+            PartitionKind::Mbr(m) => {
+                let mut signature = [0u8; 16];
+                signature[..4].copy_from_slice(&m.disk_signature.to_le_bytes());
+                MediaNode::HardDrive {
+                    mbr_type: MBR_TYPE_PCAT,
+                    signature_type: SIGNATURE_TYPE_MBR,
+                    signature,
+                }
+            }
+            PartitionKind::ElTorito(e) => MediaNode::CdRom {
+                boot_entry: e.boot_entry,
+            },
+        }
     }
 }
 
@@ -253,6 +338,8 @@ pub enum TableKind {
         /// The primary header or its entry array was corrupt and the backup was used.
         used_backup: bool,
     },
+    /// An El Torito boot catalog: the partitions are its bootable images.
+    ElTorito,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,25 +363,39 @@ impl From<IoError> for Error {
     }
 }
 
-/// Discover the partitions of `disk`.
+/// Discover the partitions of `disk`, in edk2's `PartitionDxe` order: a GPT (behind a
+/// protective MBR), else El Torito boot images, else the MBR. A protective MBR whose GPT is
+/// corrupt on both ends is [`Error::CorruptGpt`] unless the disk is an El Torito volume.
 pub fn scan<D: BlockRead + ?Sized>(disk: &mut D) -> Result<PartitionTable, Error> {
     let bs = disk.block_size();
     if bs < 512 || !bs.is_power_of_two() || bs > 1 << 20 {
         return Err(Error::UnsupportedBlockSize);
     }
+    let none = PartitionTable {
+        kind: TableKind::None,
+        partitions: Vec::new(),
+    };
     if disk.num_blocks() == 0 {
-        return Ok(PartitionTable {
-            kind: TableKind::None,
-            partitions: Vec::new(),
-        });
+        return Ok(none);
     }
     let block0 = read_block(disk, 0)?;
-    match mbr::classify(&block0) {
-        mbr::Classified::NotMbr => Ok(PartitionTable {
-            kind: TableKind::None,
-            partitions: Vec::new(),
-        }),
-        mbr::Classified::Protective => gpt::scan(disk),
+    let classified = mbr::classify(&block0);
+    if let mbr::Classified::Protective = classified {
+        match gpt::scan(disk) {
+            Err(Error::CorruptGpt) => {}
+            other => return other,
+        }
+    }
+    let images = el_torito::scan(disk);
+    if !images.is_empty() {
+        return Ok(PartitionTable {
+            kind: TableKind::ElTorito,
+            partitions: images,
+        });
+    }
+    match classified {
+        mbr::Classified::Protective => Err(Error::CorruptGpt),
+        mbr::Classified::NotMbr => Ok(none),
         mbr::Classified::Mbr => mbr::scan(disk, &block0),
     }
 }
@@ -324,6 +425,29 @@ fn le64(b: &[u8], off: usize) -> u64 {
         b[off + 6],
         b[off + 7],
     ])
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every start and length: a `Partition` is built only when it is not empty and its
+    /// last block fits a 64-bit LBA, and then `end_lba` is that last block.
+    #[kani::proof]
+    fn partitions_are_never_empty_and_end_within_lbas() {
+        let start: u64 = kani::any();
+        let len: u64 = kani::any();
+        let kind = PartitionKind::ElTorito(ElToritoEntry { boot_entry: 0 });
+        match Partition::new(1, start, len, kind) {
+            Some(p) => {
+                assert!(len != 0);
+                assert_eq!(p.num_blocks(), len);
+                assert_eq!(p.end_lba(), start + (len - 1));
+                assert!(p.end_lba() >= p.start_lba());
+            }
+            None => assert!(len == 0 || start.checked_add(len - 1).is_none()),
+        }
+    }
 }
 
 #[cfg(test)]

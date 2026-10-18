@@ -21,12 +21,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cardea-fat"
+version = "0.1.0"
+
+[[package]]
 name = "cardea-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "cardea-fat",
+ "cardea-fuzz-storage",
  "cardea-gfx",
  "cardea-memmap",
+ "cardea-partition",
  "cardea-pe",
  "cardea-time",
  "cardea-varstore",
@@ -35,11 +42,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cardea-fuzz-storage"
+version = "0.0.0"
+dependencies = [
+ "cardea-fat",
+ "cardea-partition",
+]
+
+[[package]]
 name = "cardea-gfx"
 version = "0.1.0"
 
 [[package]]
 name = "cardea-memmap"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-partition"
 version = "0.1.0"
 
 [[package]]
