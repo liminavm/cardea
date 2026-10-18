@@ -24,6 +24,7 @@ mod fs;
 mod gfxcon;
 mod machine;
 mod mem;
+mod partitions;
 mod peload;
 mod runtime;
 mod serial;

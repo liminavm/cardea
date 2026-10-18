@@ -7,10 +7,105 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cardea_partition::{BlockRead, TableKind};
+use r_efi::efi::Handle;
 use r_efi::protocols::block_io;
 
 use crate::block::{self, Backend, BlockDevice};
 use crate::efi::devpath::{self, DevicePath};
+use crate::{fs, tcg};
+
+struct Reader(*mut BlockDevice);
+
+impl BlockRead for Reader {
+    fn block_size(&self) -> u32 {
+        unsafe { (*self.0).block_size() }
+    }
+    fn num_blocks(&self) -> u64 {
+        unsafe { (*self.0).blocks() }
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), cardea_partition::IoError> {
+        unsafe { (*self.0).read(lba, buf) }.map_err(|_| cardea_partition::IoError::Device)
+    }
+}
+
+/// Discover a disk's partitions, publish them, and mount the file systems on them (or on the
+/// disk itself when it has no partition table), as edk2's PartitionDxe and FatDxe do.
+pub fn connect(disk: *mut BlockDevice) {
+    let table = cardea_partition::scan(&mut Reader(disk));
+    let mut children: Vec<Child> = Vec::new();
+    let mut gpt = false;
+    if let Ok(t) = &table
+        && let TableKind::Gpt { .. } = t.kind
+    {
+        gpt = true;
+        children = t.partitions.iter().map(child).collect();
+    }
+    if children.is_empty() && !gpt {
+        children = el_torito(unsafe { &mut *disk });
+    }
+    if children.is_empty()
+        && let Ok(t) = &table
+        && let TableKind::Mbr { .. } = t.kind
+    {
+        children = t.partitions.iter().map(child).collect();
+    }
+    if children.is_empty() {
+        fs::probe(disk);
+        return;
+    }
+    unsafe { (*disk).gpt = gpt };
+    for c in children {
+        let p = publish(disk, c);
+        fs::probe(p);
+    }
+}
+
+fn child(p: &cardea_partition::Partition) -> Child {
+    Child {
+        start: p.start_lba,
+        blocks: p.num_blocks,
+        node: DevicePath::new().hard_drive(
+            p.number,
+            p.start_lba,
+            p.num_blocks,
+            &p.signature,
+            p.mbr_type,
+            p.signature_type,
+        ),
+    }
+}
+
+/// Measure the GPT of the disk under the file system on `device` (PCR 5, once per boot).
+pub fn measure_gpt_of(device: Handle) {
+    let Some(dev) = fs::block_device(device) else {
+        return;
+    };
+    let Backend::Partition { parent, .. } = (unsafe { &(*dev).backend }) else {
+        return;
+    };
+    let parent = *parent;
+    if !unsafe { (*parent).gpt } {
+        return;
+    }
+    let p = unsafe { &mut *parent };
+    let bs = p.block_size() as usize;
+    let mut header = vec![0u8; bs];
+    if p.read(1, &mut header).is_err() {
+        return;
+    }
+    let entries_lba = u64::from_le_bytes(header[72..80].try_into().unwrap_or_default());
+    let count = u32::from_le_bytes(header[80..84].try_into().unwrap_or_default()) as usize;
+    let size = u32::from_le_bytes(header[84..88].try_into().unwrap_or_default()) as usize;
+    let Some(bytes) = count.checked_mul(size).filter(|&n| n > 0 && n <= 1 << 20) else {
+        return;
+    };
+    let mut entries = vec![0u8; bytes.div_ceil(bs) * bs];
+    if p.read(entries_lba, &mut entries).is_err() {
+        return;
+    }
+    tcg::measure_gpt(&header, &entries[..bytes]);
+}
 
 const MEDIA_CDROM: u8 = 2;
 const CD_BLOCK: u64 = 2048;
@@ -28,7 +123,7 @@ pub struct Child {
 /// match edk2's.
 pub fn el_torito(dev: &mut BlockDevice) -> Vec<Child> {
     let bs = dev.block_size() as u64;
-    if CD_BLOCK % bs != 0 {
+    if !CD_BLOCK.is_multiple_of(bs) {
         return Vec::new();
     }
     let per_cd = CD_BLOCK / bs;

@@ -36,6 +36,8 @@ pub struct BlockDevice {
     pub backend: Backend,
     pub handle: Handle,
     pub path: DevicePath,
+    /// A disk with a GPT (its partitions' path nodes carry GPT signatures).
+    pub gpt: bool,
 }
 
 #[repr(C)]
@@ -327,6 +329,7 @@ pub fn publish(backend: Backend, media: block_io::Media, path: DevicePath) -> *m
         backend,
         handle: null_mut(),
         path,
+        gpt: false,
     }));
     unsafe {
         let d = &mut *dev;
