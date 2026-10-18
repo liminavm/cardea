@@ -78,13 +78,15 @@
 //!    [`events::gpt_event`], digest of the event data.
 //! 9. PCR 4, `EV_EFI_BOOT_SERVICES_APPLICATION`: [`events::image_load_event`] (file buffer
 //!    address and size, PE `ImageBase`, full device path), digest = the PE Authenticode hash
-//!    ([`EventLog::measure_digests`]). Images from the firmware's own volumes are not
-//!    measured; a driver image loaded from elsewhere would be `EV_EFI_BOOT_SERVICES_DRIVER` /
-//!    `EV_EFI_RUNTIME_SERVICES_DRIVER` in PCR 2.
+//!    ([`EventLog::measure_digests`]). Driver images from the firmware's own (measured)
+//!    volumes are not measured, applications from them are; a driver image loaded from
+//!    elsewhere would be `EV_EFI_BOOT_SERVICES_DRIVER` / `EV_EFI_RUNTIME_SERVICES_DRIVER` in
+//!    PCR 2.
 //!
 //! Then the loaded applications measure through `EFI_TCG2_PROTOCOL.HashLogExtendEvent`: shim
 //! (PCR 4 the next image as `EV_EFI_BOOT_SERVICES_APPLICATION` when it loads it itself, PCR 14
-//! MOK lists as `EV_IPL`, PCR 7 `EV_EFI_VARIABLE_AUTHORITY`/`SbatLevel` when it verifies),
+//! MOK lists as `EV_IPL`, PCR 7 `SbatLevel` and the authorities it verifies with as
+//! `EV_EFI_VARIABLE_AUTHORITY`),
 //! GRUB (PCR 8 commands and PCR 9 files, `EV_IPL`), systemd-boot and the Linux EFI stub (PCR
 //! 9 initrd and load options, `EV_EVENT_TAG`; PCR 4 a kernel it loads). If a boot option
 //! returns, the next ReadyToBoot logs PCR 4 "Returning from EFI Application from Boot
