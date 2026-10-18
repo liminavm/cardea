@@ -6,6 +6,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use cardea_bounds::block::{self as range, Refusal};
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
@@ -66,34 +67,62 @@ impl BlockDevice {
         self.media.logical_partition
     }
 
+    /// The 512-byte sector of block `lba`, which the range check has put on the disk.
+    fn sector(&self, lba: u64) -> u64 {
+        lba * (self.block_size() / 512) as u64
+    }
+
     pub fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let bs = self.block_size() as u64;
-        if !(buf.len() as u64).is_multiple_of(bs) || lba + buf.len() as u64 / bs > self.blocks() {
-            return Err(IoError);
+        if buf.is_empty() {
+            return Ok(());
         }
+        range::blocks(
+            lba,
+            buf.len() as u64,
+            self.block_size(),
+            self.media.last_block,
+        )
+        .map_err(|_| IoError)?;
+        let sector = self.sector(lba);
         match &mut self.backend {
-            Backend::Virtio(v) => v.read(lba * bs / 512, buf).map_err(|_| IoError),
-            Backend::Partition { parent, start } => unsafe { (**parent).read(*start + lba, buf) },
+            Backend::Virtio(v) => v.read(sector, buf).map_err(|_| IoError),
+            Backend::Partition { parent, start } => {
+                let lba = start.checked_add(lba).ok_or(IoError)?;
+                // SAFETY: a partition's parent is a leaked Box that lives for the boot.
+                unsafe { (**parent).read(lba, buf) }
+            }
         }
     }
 
     pub fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), IoError> {
-        let bs = self.block_size() as u64;
-        if self.media.read_only
-            || !(buf.len() as u64).is_multiple_of(bs)
-            || lba + buf.len() as u64 / bs > self.blocks()
-        {
+        if self.media.read_only {
             return Err(IoError);
         }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        range::blocks(
+            lba,
+            buf.len() as u64,
+            self.block_size(),
+            self.media.last_block,
+        )
+        .map_err(|_| IoError)?;
+        let sector = self.sector(lba);
         match &mut self.backend {
-            Backend::Virtio(v) => v.write(lba * bs / 512, buf).map_err(|_| IoError),
-            Backend::Partition { parent, start } => unsafe { (**parent).write(*start + lba, buf) },
+            Backend::Virtio(v) => v.write(sector, buf).map_err(|_| IoError),
+            Backend::Partition { parent, start } => {
+                let lba = start.checked_add(lba).ok_or(IoError)?;
+                // SAFETY: as in `read`.
+                unsafe { (**parent).write(lba, buf) }
+            }
         }
     }
 
     pub fn flush(&mut self) -> Result<(), IoError> {
         match &mut self.backend {
             Backend::Virtio(v) => v.flush().map_err(|_| IoError),
+            // SAFETY: as in `read`.
             Backend::Partition { parent, .. } => unsafe { (**parent).flush() },
         }
     }
@@ -102,10 +131,14 @@ impl BlockDevice {
     /// caller's buffer, partial ones through a bounce block.
     pub fn read_bytes(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
         let bs = self.block_size() as u64;
-        let end = offset.checked_add(buf.len() as u64).ok_or(IoError)?;
-        if end > self.blocks() * bs {
-            return Err(IoError);
-        }
+        range::bytes(
+            offset,
+            buf.len() as u64,
+            self.block_size(),
+            self.media.last_block,
+        )
+        .map_err(|_| IoError)?;
+        let end = offset + buf.len() as u64;
         let mut pos = offset;
         let mut done = 0usize;
         let mut bounce = Vec::new();
@@ -133,10 +166,14 @@ impl BlockDevice {
 
     pub fn write_bytes(&mut self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
         let bs = self.block_size() as u64;
-        let end = offset.checked_add(buf.len() as u64).ok_or(IoError)?;
-        if end > self.blocks() * bs {
-            return Err(IoError);
-        }
+        range::bytes(
+            offset,
+            buf.len() as u64,
+            self.block_size(),
+            self.media.last_block,
+        )
+        .map_err(|_| IoError)?;
+        let end = offset + buf.len() as u64;
         let mut pos = offset;
         let mut done = 0usize;
         let mut bounce = Vec::new();
@@ -165,7 +202,17 @@ impl BlockDevice {
 }
 
 fn this<'a>(p: *mut block_io::Protocol) -> Option<&'a mut BlockDevice> {
+    // SAFETY: non-null; the caller's word that it is a protocol this driver installed, which
+    // is the first field of a `BlockDevice`.
     (!p.is_null()).then(|| unsafe { &mut *(p as *mut BlockDevice) })
+}
+
+/// A refused range as the protocol reports it.
+fn refused(r: Refusal) -> Status {
+    match r {
+        Refusal::BadBufferSize => Status::BAD_BUFFER_SIZE,
+        Refusal::OutOfRange => Status::INVALID_PARAMETER,
+    }
 }
 
 unsafe extern "efiapi" fn reset(_this: *mut block_io::Protocol, _extended: Boolean) -> Status {
@@ -191,12 +238,10 @@ unsafe extern "efiapi" fn read_blocks(
     if buf.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    if !size.is_multiple_of(d.block_size() as usize) {
-        return Status::BAD_BUFFER_SIZE;
+    if let Err(r) = range::blocks(lba, size as u64, d.block_size(), d.media.last_block) {
+        return refused(r);
     }
-    if lba > d.media.last_block || lba + (size / d.block_size() as usize) as u64 > d.blocks() {
-        return Status::INVALID_PARAMETER;
-    }
+    // SAFETY: non-null; the caller's word for `size` bytes.
     let b = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, size) };
     match d.read(lba, b) {
         Ok(()) => Status::SUCCESS,
@@ -217,21 +262,21 @@ unsafe extern "efiapi" fn write_blocks(
     if media_id != d.media.media_id {
         return Status::MEDIA_CHANGED;
     }
-    if d.media.read_only {
-        return Status::WRITE_PROTECTED;
-    }
+    // edk2's order: an empty write succeeds, the size and range are checked, and only a
+    // write that could happen is refused for write protection.
     if size == 0 {
         return Status::SUCCESS;
     }
     if buf.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    if !size.is_multiple_of(d.block_size() as usize) {
-        return Status::BAD_BUFFER_SIZE;
+    if let Err(r) = range::blocks(lba, size as u64, d.block_size(), d.media.last_block) {
+        return refused(r);
     }
-    if lba > d.media.last_block || lba + (size / d.block_size() as usize) as u64 > d.blocks() {
-        return Status::INVALID_PARAMETER;
+    if d.media.read_only {
+        return Status::WRITE_PROTECTED;
     }
+    // SAFETY: non-null; the caller's word for `size` bytes.
     let b = unsafe { core::slice::from_raw_parts(buf as *const u8, size) };
     match d.write(lba, b) {
         Ok(()) => Status::SUCCESS,
@@ -353,8 +398,14 @@ pub fn publish(backend: Backend, media: block_io::Media, path: DevicePath) -> *m
     dev
 }
 
-pub fn add_virtio(blk: VirtioBlk) -> *mut BlockDevice {
+/// Publish a virtio disk, or None (and reset it) for a capacity that is no whole number of
+/// blocks or whose byte count does not fit.
+pub fn add_virtio(mut blk: VirtioBlk) -> Option<*mut BlockDevice> {
     let bs = blk.block_size;
+    let Some(last_block) = range::last_block(blk.sectors, bs) else {
+        blk.shutdown();
+        return None;
+    };
     let media = block_io::Media {
         media_id: 0,
         removable_media: false,
@@ -364,13 +415,13 @@ pub fn add_virtio(blk: VirtioBlk) -> *mut BlockDevice {
         write_caching: false,
         block_size: bs,
         io_align: 0,
-        last_block: (blk.sectors * 512 / bs as u64).saturating_sub(1),
+        last_block,
         lowest_aligned_lba: 0,
         logical_blocks_per_physical_block: 1,
         optimal_transfer_length_granularity: 0,
     };
     let path = DevicePath::virtio_mmio(blk.base());
-    publish(Backend::Virtio(blk), media, path)
+    Some(publish(Backend::Virtio(blk), media, path))
 }
 
 /// Reset every virtio disk: the OS must find them as a fresh driver would.

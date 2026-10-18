@@ -44,6 +44,8 @@ dependencies = [
 name = "cardea"
 version = "0.1.0"
 dependencies = [
+ "cardea-acpi",
+ "cardea-bounds",
  "cardea-fat",
  "cardea-gfx",
  "cardea-partition",
@@ -56,6 +58,14 @@ dependencies = [
  "sha2",
  "talc",
 ]
+
+[[package]]
+name = "cardea-acpi"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-bounds"
+version = "0.1.0"
 
 [[package]]
 name = "cardea-fat"

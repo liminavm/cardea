@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/bounds",
     "crates/fat",
     "crates/gfx",
     "crates/partition",
@@ -13,6 +14,7 @@ members = [
 # The firmware only builds for aarch64-unknown-none (`scripts/build.sh`); everything else is a
 # no_std library whose tests run on the host.
 default-members = [
+    "crates/bounds",
     "crates/fat",
     "crates/gfx",
     "crates/partition",
@@ -31,6 +33,7 @@ repository = "https://github.com/liminavm/cardea"
 publish = false
 
 [workspace.dependencies]
+cardea-bounds = { path = "crates/bounds" }
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }
 cardea-partition = { path = "crates/partition" }

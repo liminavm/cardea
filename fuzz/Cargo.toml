@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+cardea-bounds = { path = "../crates/bounds" }
 cardea-pe = { path = "../crates/pe" }
 cardea-virtqueue = { path = "../crates/virtqueue" }
 sha2 = { version = "0.11.1", default-features = false }
@@ -29,6 +30,13 @@ bench = false
 [[bin]]
 name = "virtqueue_device"
 path = "fuzz_targets/virtqueue_device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bounds"
+path = "fuzz_targets/bounds.rs"
 test = false
 doc = false
 bench = false

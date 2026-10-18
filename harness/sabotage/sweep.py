@@ -90,6 +90,34 @@ SABOTAGES = [
         '        Ok(Some((id, len)))',
         'cardea-virtqueue:a_device_completing_the_same_buffer_twice_is_malformed',
     ),
+    (
+        'a Blt rectangle check may wrap past the display',
+        'crates/bounds/src/blt.rs',
+        '    x <= fw && w <= fw - x && y <= fh && h <= fh - y',
+        '    x + w <= fw && y + h <= fh',
+        'kani:cardea-bounds:blt::proofs::planned_pixels_are_inside_the_display_and_offsets_fit',
+    ),
+    (
+        'a Blt buffer offset may wrap',
+        'crates/bounds/src/blt.rs',
+        '        let last_row = buffer_y.checked_add(h - 1).ok_or(Invalid)?;',
+        '        let last_row = buffer_y.wrapping_add(h - 1);',
+        'kani:cardea-bounds:blt::proofs::planned_pixels_are_inside_the_display_and_offsets_fit',
+    ),
+    (
+        'a block range check may wrap past the disk',
+        'crates/bounds/src/block.rs',
+        '    if lba > last_block || count - 1 > last_block - lba {',
+        '    if lba.wrapping_add(count) > last_block.wrapping_add(1) {',
+        'kani:cardea-bounds:block::proofs::ranges_lie_on_the_disk_in_512_byte_blocks',
+    ),
+    (
+        'a disk capacity may wrap',
+        'crates/bounds/src/block.rs',
+        '    let bytes = sectors.checked_mul(512)?;',
+        '    let bytes = sectors.wrapping_mul(512);',
+        'cardea-bounds:capacity_is_whole_blocks_that_fit',
+    ),
 ]
 
 
