@@ -3,6 +3,8 @@
 
 //! The PL011 UART: the firmware's diagnostic log, and a terminal for the UEFI console.
 
+#![forbid(unsafe_code)]
+
 use crate::mmio;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};

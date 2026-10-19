@@ -45,7 +45,11 @@ An entry point is a translation, like an FFI shim. It checks what the specificat
 (null, alignment, sizes, flag combinations), turns raw pointers into references and slices once,
 and calls safe code that never sees a pointer or an `efi::Status`. Every `unsafe` block carries a
 `SAFETY:` comment naming the invariant and who upholds it. An `unsafe` block outside these places
-is a design failure: the types are wrong.
+is a design failure: the types are wrong. The lints hold this: `firmware/Cargo.toml` denies
+`clippy::undocumented_unsafe_blocks` and `unsafe_op_in_unsafe_fn`, and a module with no business
+holding `unsafe` says `#![forbid(unsafe_code)]`. A module still waiting for its shim carries an
+`#![expect(clippy::undocumented_unsafe_blocks)]`, which fails once the module is clean, so the
+list only shrinks.
 
 **Device registers are touched only through `mmio.rs`.** A volatile access leaves the instruction
 to the compiler. It has picked a sign-extending load (`ldrsb`), which a hypervisor emulating the

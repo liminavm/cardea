@@ -6,6 +6,8 @@
 //! Handles are kept in creation order, which is the order LocateHandle reports them in: boot
 //! loaders enumerate disks that way, so it must be stable.
 
+#![forbid(unsafe_code)]
+
 use alloc::vec::Vec;
 use core::ffi::c_void;
 

@@ -11,6 +11,11 @@
 //! The runtime services run here too, after ExitBootServices: nothing on these paths may use
 //! the heap, and both stores live in runtime-services memory.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use core::ffi::c_void;
 
 use cardea_varstore::{HeaderFormat, Phase, Request, VarStore, Volatility};

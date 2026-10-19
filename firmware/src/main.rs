@@ -118,6 +118,8 @@ extern "C" fn cardea_main(x0: u64) -> ! {
         0,
     )
     .expect("a stack for images");
+    // SAFETY: the stack is fresh, `STACK_SIZE` bytes and page-aligned, and the switch never
+    // returns, so nothing on the old stack is referenced again.
     unsafe { cardea_switch_stack(stack + STACK_SIZE, boot_services_phase) }
 }
 
@@ -276,6 +278,7 @@ extern "C" fn boot_services_phase() -> ! {
     if let Some(tpm) = m.tpm {
         let (start, _) = image_range();
         let end = core::ptr::addr_of!(__image_end) as u64;
+        // SAFETY: the firmware's own image, between linker symbols; it is never written.
         let image =
             unsafe { core::slice::from_raw_parts(start as *const u8, (end - start) as usize) };
         tcg::init(tpm, image);

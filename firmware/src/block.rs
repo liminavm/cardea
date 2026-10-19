@@ -3,6 +3,11 @@
 
 //! EFI_BLOCK_IO_PROTOCOL and EFI_DISK_IO_PROTOCOL over virtio-blk disks and their partitions.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;

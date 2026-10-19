@@ -3,6 +3,8 @@
 
 //! CRC-32 (IEEE 802.3, reflected), as UEFI table headers and CalculateCrc32 use.
 
+#![forbid(unsafe_code)]
+
 const fn table() -> [u32; 256] {
     let mut t = [0u32; 256];
     let mut i = 0;

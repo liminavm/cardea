@@ -4,6 +4,11 @@
 //! Device paths (UEFI 2.10 §10): building them for the firmware's devices, walking and comparing
 //! them for LocateDevicePath and the boot manager.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::vec::Vec;
 
 use r_efi::efi::Guid;

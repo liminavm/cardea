@@ -4,6 +4,11 @@
 //! The graphical text console on the GOP display: a [`TextSink`] that draws cells with
 //! cardea-gfx's font and palette, in the text modes cardea-gfx lays out for the screen size.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 

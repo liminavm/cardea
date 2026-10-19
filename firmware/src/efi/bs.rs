@@ -6,6 +6,11 @@
 //! module answers with its own error, and the tables at the top turn them into what the
 //! specification says.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;

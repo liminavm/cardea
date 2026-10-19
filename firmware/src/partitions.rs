@@ -5,6 +5,11 @@
 //! what order (GPT, then El Torito, then MBR, as edk2's PartitionDxe), is `cardea_partition`'s;
 //! this module publishes what it found.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::vec;
 use alloc::vec::Vec;
 

@@ -10,6 +10,11 @@
 //!
 //! It never sends GET_EDID: the host takes the first one as the OS driver having arrived.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;

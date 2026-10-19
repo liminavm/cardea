@@ -3,6 +3,8 @@
 
 //! Finding the machine's devices and binding the firmware's drivers to them.
 
+#![forbid(unsafe_code)]
+
 use core::ptr::null_mut;
 
 use r_efi::efi;

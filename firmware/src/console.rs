@@ -5,6 +5,11 @@
 //! terminal with VT100 sequences, and the graphics console when there is a display), and one
 //! EFI_SIMPLE_TEXT_INPUT(_EX)_PROTOCOL fed by every input (serial and virtio keyboards).
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;

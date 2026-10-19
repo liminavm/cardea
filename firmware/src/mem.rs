@@ -148,6 +148,8 @@ impl Memory {
         let b = pool.free[class];
         // SAFETY: `b` came off the free list, so it is a free block of this class.
         pool.free[class] = unsafe { (b as *const usize).read() };
+        // SAFETY: the block is now off the free list and ours alone; every class is at least
+        // `HEADER` bytes, so the header fits.
         unsafe {
             (b as *mut PoolHeader).write(PoolHeader {
                 magic: POOL_MAGIC,
@@ -170,6 +172,8 @@ impl Memory {
         if h.magic != POOL_MAGIC {
             return Err(Error::InvalidParameter);
         }
+        // SAFETY: the magic matched, so `b` is the header of a live block this allocator handed
+        // out; clearing the magic makes a second free of it fail the check above.
         unsafe { (b as *mut PoolHeader).write_volatile(PoolHeader { magic: 0, ..h }) };
         if h.class == u32::MAX {
             return self.map.free(b as u64, h.pages as u64, Origin::Firmware);
@@ -179,6 +183,8 @@ impl Memory {
         if class >= CLASSES {
             return Err(Error::InvalidParameter);
         }
+        // SAFETY: the block is being freed, so nothing else references it; its first word
+        // becomes the free-list link.
         unsafe { (b as *mut usize).write(pool.free[class]) };
         pool.free[class] = b;
         Ok(())
@@ -244,6 +250,9 @@ pub fn free_pool(p: *mut u8) -> Result<(), Error> {
 /// The firmware's own heap: boot-services pool memory. Runtime-services code must not use it.
 struct Allocator;
 
+// SAFETY: `alloc` returns blocks of at least `layout.size()` bytes at `layout.align()` (pool
+// blocks are `HEADER`-aligned, pages page-aligned, larger alignments are refused with null), each
+// handed out once until `dealloc` returns it; `dealloc` frees by the same rule `alloc` used.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.align() <= HEADER {

@@ -12,6 +12,8 @@ use core::arch::asm;
 macro_rules! read_sysreg {
     ($reg:literal) => {{
         let v: u64;
+        // SAFETY: reading a system register has no effect on memory; every register named
+        // at a call site is readable at the exception level the firmware runs at.
         unsafe { core::arch::asm!(concat!("mrs {}, ", $reg), out(reg) v, options(nomem, nostack)) };
         v
     }};
@@ -20,6 +22,8 @@ macro_rules! read_sysreg {
 macro_rules! write_sysreg {
     ($reg:literal, $v:expr) => {{
         let v: u64 = $v;
+        // SAFETY: the call sites write the timer and MMU registers this module owns, with the
+        // values the architecture defines for them; none of them moves memory Rust holds.
         unsafe { core::arch::asm!(concat!("msr ", $reg, ", {}"), in(reg) v, options(nomem, nostack)) };
     }};
 }
@@ -62,14 +66,17 @@ pub fn delay_us(us: u64) {
 }
 
 pub fn dsb() {
+    // SAFETY: a barrier; it orders accesses and changes no state.
     unsafe { asm!("dsb sy", options(nostack)) };
 }
 
 pub fn isb() {
+    // SAFETY: a barrier; it orders accesses and changes no state.
     unsafe { asm!("isb", options(nostack)) };
 }
 
 pub fn wfe() {
+    // SAFETY: waits for an event; it changes no state.
     unsafe { asm!("wfe", options(nomem, nostack)) };
 }
 
@@ -91,6 +98,7 @@ pub fn idle(us: u64) {
     write_sysreg!("cntv_cval_el0", deadline);
     write_sysreg!("cntv_ctl_el0", 1);
     isb();
+    // SAFETY: waits for an interrupt; with interrupts masked the timer only wakes the CPU.
     unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     write_sysreg!("cntv_ctl_el0", 0);
     isb();
@@ -104,12 +112,15 @@ pub fn sync_icache(start: u64, len: u64) {
     let end = start + len;
     let mut a = start & !(dline - 1);
     while a < end {
+        // SAFETY: cache maintenance by address over the image just written; it changes no
+        // data, only where it is visible.
         unsafe { asm!("dc cvau, {}", in(reg) a, options(nostack)) };
         a += dline;
     }
     dsb();
     let mut a = start & !(iline - 1);
     while a < end {
+        // SAFETY: as for `dc cvau`: it invalidates instruction-cache lines, no data.
         unsafe { asm!("ic ivau, {}", in(reg) a, options(nostack)) };
         a += iline;
     }
@@ -198,6 +209,8 @@ pub fn enable_mmu(ram_start: u64, ram_end: u64) {
         );
         write_sysreg!("ttbr0_el2", ttbr);
         isb();
+        // SAFETY: invalidates stale translations before the MMU is turned on; the identity map
+        // keeps every address Rust uses where it was.
         unsafe { asm!("tlbi alle2", "dsb sy", "isb", options(nostack)) };
         let sctlr = read_sysreg!("sctlr_el2");
         // M, C, I on; A (alignment check) and WXN off.
@@ -211,6 +224,7 @@ pub fn enable_mmu(ram_start: u64, ram_end: u64) {
         write_sysreg!("tcr_el1", t0 | (1 << 23) | (pa_range.min(5) << 32));
         write_sysreg!("ttbr0_el1", ttbr);
         isb();
+        // SAFETY: as for `tlbi alle2`, at EL1.
         unsafe { asm!("tlbi vmalle1", "dsb sy", "isb", options(nostack)) };
         let sctlr = read_sysreg!("sctlr_el1");
         write_sysreg!(
@@ -226,6 +240,8 @@ pub fn enable_mmu(ram_start: u64, ram_end: u64) {
 pub fn smccc(use_hvc: bool, fid: u32, a1: u64, a2: u64, a3: u64) -> u64 {
     let use_hvc = use_hvc && !at_el2();
     let mut x0 = fid as u64;
+    // SAFETY: an SMCCC call; the hypervisor or monitor clobbers only x0-x3, which are declared,
+    // and does not write memory the firmware owns (PSCI calls take no buffers).
     unsafe {
         if use_hvc {
             asm!("hvc #0", inout("x0") x0, inout("x1") a1 => _, inout("x2") a2 => _,

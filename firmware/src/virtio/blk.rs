@@ -3,6 +3,8 @@
 
 //! virtio-blk (virtio 1.2 §5.2).
 
+#![forbid(unsafe_code)]
+
 use super::{Buf, Queue, Transport};
 
 const F_RO: u64 = 1 << 5;

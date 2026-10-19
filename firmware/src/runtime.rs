@@ -9,6 +9,11 @@
 //! may touch the heap, which is boot-services memory the OS has reclaimed; the state lives in a
 //! `Global` in the firmware's data, which the map describes as runtime-services memory.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use cardea_time::Time;
 use r_efi::efi::{self, Boolean, Guid, Status};
 

@@ -4,6 +4,11 @@
 //! Simple file systems: FAT volumes on block devices, as EFI_SIMPLE_FILE_SYSTEM_PROTOCOL and
 //! EFI_FILE_PROTOCOL (UEFI 2.10 §13.4, §13.5), with cardea-fat.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;

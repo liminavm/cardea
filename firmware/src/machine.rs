@@ -38,10 +38,19 @@ pub struct Machine {
 
 pub fn looks_like_fdt(addr: u64) -> bool {
     // libkrun and QEMU place the tree in RAM, which starts at 1 GiB on both.
-    addr >= 0x4000_0000 && addr.is_multiple_of(8) && unsafe { be32(addr) } == FDT_MAGIC
+    addr >= 0x4000_0000
+        && addr.is_multiple_of(8)
+        // SAFETY: an aligned word in RAM (where both VMMs put the tree), read before anything
+        // Rust owns is placed there.
+        && unsafe { be32(addr) } == FDT_MAGIC
 }
 
+/// A big-endian word at `addr`.
+///
+/// # Safety
+/// `addr` must be 4-byte aligned and readable.
 unsafe fn be32(addr: u64) -> u32 {
+    // SAFETY: the caller's contract.
     u32::from_be(unsafe { core::ptr::read_volatile(addr as *const u32) })
 }
 

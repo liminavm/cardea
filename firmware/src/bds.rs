@@ -8,6 +8,11 @@
 //! device paths, and short-form paths (starting at a hard-drive or file node) are expanded the
 //! way edk2's BmExpandMediaDevicePath / BmExpandPartitionDevicePath do.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::null_mut;

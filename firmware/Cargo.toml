@@ -28,3 +28,12 @@ fdt.workspace = true
 r-efi.workspace = true
 sha2.workspace = true
 talc.workspace = true
+
+# The firmware is where `unsafe` lives, so it does not take the workspace's `forbid`: modules
+# outside the named ones forbid it themselves, and every block states why it is sound.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(fuzzing)"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

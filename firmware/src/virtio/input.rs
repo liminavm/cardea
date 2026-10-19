@@ -7,6 +7,8 @@
 //! HID gadget until the OS's virtio-input driver takes over, and a firmware still holding the
 //! device would keep the events.
 
+#![forbid(unsafe_code)]
+
 use alloc::vec::Vec;
 
 use super::{Buf, Queue, Transport};

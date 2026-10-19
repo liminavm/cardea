@@ -3,6 +3,11 @@
 
 //! The boot logo, centred on the display, and its copy for the OS's BGRT.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use cardea_gfx::{Bmp, LinearFramebuffer, Pixel, draw_bmp_centered};
 use r_efi::efi;
 

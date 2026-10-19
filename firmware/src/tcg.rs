@@ -10,6 +10,11 @@
 //! variable store, the protocol's entry points (pointers in, slices and an `EFI_STATUS` out) and
 //! the events that drive the phases.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null_mut};

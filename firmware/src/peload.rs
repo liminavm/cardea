@@ -3,6 +3,11 @@
 
 //! Placing a PE/COFF image in memory for LoadImage, with cardea-pe.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "the ABI shim gives every entry point one documented translation"
+)]
+
 use cardea_pe::{MACHINE_AARCH64, PeImage};
 use r_efi::efi::{self, Status};
 
