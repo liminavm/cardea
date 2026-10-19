@@ -92,7 +92,7 @@ fn expand(path: &[u8]) -> Vec<Vec<u8>> {
             .into_iter()
             .filter_map(|h| handles::interface(h, &dp::PROTOCOL_GUID))
             .map(|p| {
-                DevicePath(unsafe { devpath::raw(p as *const dp::Protocol) }.to_vec())
+                DevicePath(unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec())
                     .append(path)
                     .0
             })
@@ -116,7 +116,7 @@ fn device_defaults(path: &[u8]) -> Vec<Vec<u8>> {
         .into_iter()
         .filter_map(|h| {
             let p = handles::interface(h, &dp::PROTOCOL_GUID)?;
-            let fsp = unsafe { devpath::raw(p as *const dp::Protocol) };
+            let fsp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
             devpath::prefix_len(path, fsp)?;
             Some(
                 DevicePath(fsp.to_vec())
@@ -260,8 +260,9 @@ pub fn boot() -> ! {
             let Some(p) = handles::interface(h, &dp::PROTOCOL_GUID) else {
                 continue;
             };
-            let path = DevicePath(unsafe { devpath::raw(p as *const dp::Protocol) }.to_vec())
-                .file(&DEFAULT_LOADER.encode_utf16().collect::<Vec<_>>());
+            let path =
+                DevicePath(unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec())
+                    .file(&DEFAULT_LOADER.encode_utf16().collect::<Vec<_>>());
             if launch(&path.0, &[], "the default loader") == Status::SUCCESS {
                 break;
             }

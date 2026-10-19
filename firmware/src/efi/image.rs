@@ -3,11 +3,6 @@
 
 //! LoadImage, StartImage, Exit and UnloadImage (UEFI 2.10 §7.4), and the loaded-image protocols.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
-
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -19,6 +14,7 @@ use r_efi::efi::{self, Boolean, Handle, Status};
 use r_efi::protocols::{device_path as dp, loaded_image, loaded_image_device_path};
 
 use super::{bs, devpath, handles, tables};
+use crate::abi::{self, Out};
 use crate::sync::Global;
 use crate::{fs, mem, peload, println};
 
@@ -152,7 +148,8 @@ pub fn describe_address(addr: u64) {
             .map(|i| (i.base, i.path))
     });
     if let Some((base, path)) = found {
-        let p = unsafe { devpath::raw(path) };
+        // SAFETY: the path `load` built and leaked for this image, kept until it is unloaded.
+        let p = unsafe { abi::device_path(path) };
         let name = devpath::file_path_text(p);
         println!("  in image at {base:#x} (+{:#x}) {name}", addr - base);
     }
@@ -179,20 +176,25 @@ pub unsafe extern "efiapi" fn load_image(
 ) -> Status {
     // UEFI 2.10 §7.4.1: the parent must be an image handle, and one of the path and the
     // buffer must be given; a buffer with no size is not a loadable image (edk2's order).
-    if out.is_null()
-        || !handles::DB.with(|db| db.is_image(parent))
-        || (path.is_null() && source.is_null())
-    {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let out = unsafe { Out::new(out) };
+    let Some(mut out) = out.filter(|_| {
+        handles::DB.with(|db| db.is_image(parent)) && !(path.is_null() && source.is_null())
+    }) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     if !source.is_null() && size == 0 {
         return Status::LOAD_ERROR;
     }
-    let full = unsafe { devpath::raw(path) }.to_vec();
+    // SAFETY: the caller's optional device path (abi contract).
+    let full = unsafe { abi::device_path(path) }.to_vec();
     let (bytes, device, consumed): (Cow<[u8]>, Handle, usize) = if !source.is_null() {
         let device = bs::locate_device_path_in(&dp::PROTOCOL_GUID, &full);
-        // SAFETY: the caller's word on its own buffer; it is read in place, never copied.
-        let source = unsafe { core::slice::from_raw_parts(source as *const u8, size) };
+        // SAFETY: the caller's `size`-byte buffer (abi contract); it is read in place, never
+        // copied.
+        let Some(source) = (unsafe { abi::slice(source as *const u8, size) }) else {
+            return Status::INVALID_PARAMETER;
+        };
         (
             Cow::Borrowed(source),
             device.map(|d| d.0).unwrap_or(null_mut()),
@@ -209,7 +211,7 @@ pub unsafe extern "efiapi" fn load_image(
     };
     match load(&bytes, parent, device, &full, consumed) {
         Ok(h) => {
-            unsafe { *out = h };
+            out.set(h);
             Status::SUCCESS
         }
         Err(s) => s,
@@ -322,6 +324,9 @@ pub unsafe extern "efiapi" fn start_image(
     // An image that returns or exits at a raised TPL leaves the firmware at the TPL it started
     // the image at, as edk2 does.
     let tpl = super::events::current_tpl();
+    // SAFETY: `entry` is the entry point `peload` relocated into the image's pages, which stay
+    // until it is unloaded; `jump` lives in this frame, which outlives the call, and an `Exit`
+    // returns through it to here.
     let status = unsafe { cardea_call_image(entry, handle, tables::system_table(), jump_ptr) };
     RUNNING.with(|r| r.pop());
     if super::events::current_tpl() != tpl {
@@ -333,13 +338,13 @@ pub unsafe extern "efiapi" fn start_image(
             .map(|i| (i.exit_data, i.subsystem))
             .unwrap_or(((0, null_mut()), 10))
     });
-    unsafe {
-        if !exit_size.is_null() {
-            *exit_size = data.0;
-        }
-        if !exit_data.is_null() {
-            *exit_data = data.1;
-        }
+    // SAFETY: the caller's optional out-parameters (abi contract).
+    if let Some(mut s) = unsafe { Out::new(exit_size) } {
+        s.set(data.0);
+    }
+    // SAFETY: as above.
+    if let Some(mut d) = unsafe { Out::new(exit_data) } {
+        d.set(data.1);
     }
     // An application is unloaded when it returns; a driver that succeeded stays resident.
     if subsystem == 10 || status != Status::SUCCESS {
@@ -376,6 +381,8 @@ pub unsafe extern "efiapi" fn exit(
                     i.exit_data = (size, data);
                 }
             });
+            // SAFETY: the image is the innermost running one, so its `start_image` frame, which
+            // holds `jump`, is still on the stack; unwinding to it drops only the image's frames.
             unsafe { cardea_exit_image(jump, status) }
         }
         Some(State::Running(_)) | Some(State::Resident) => Status::INVALID_PARAMETER,
@@ -386,6 +393,7 @@ pub unsafe extern "efiapi" fn unload_image(handle: Handle) -> Status {
     let found = IMAGES.with(|v| {
         v.iter()
             .find(|i| i.handle == handle)
+            // SAFETY: `loaded` is the protocol `load` boxed for this image; it is never freed.
             .map(|i| (unsafe { (*i.loaded).unload }, i.state))
     });
     match found {
@@ -395,6 +403,8 @@ pub unsafe extern "efiapi" fn unload_image(handle: Handle) -> Status {
             Status::SUCCESS
         }
         Some((Some(f), _)) => {
+            // SAFETY: the Unload function the image set in its own loaded-image protocol, called
+            // while the image is still loaded.
             let s = unsafe { f(handle) };
             if s == Status::SUCCESS {
                 unload(handle);

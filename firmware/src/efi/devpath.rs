@@ -4,10 +4,7 @@
 //! Device paths (UEFI 2.10 §10): building them for the firmware's devices, walking and comparing
 //! them for LocateDevicePath and the boot manager.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
+#![forbid(unsafe_code)]
 
 use alloc::vec::Vec;
 
@@ -166,46 +163,6 @@ pub fn nodes(p: &[u8]) -> impl Iterator<Item = Node<'_>> {
         off += len;
         Some(n)
     })
-}
-
-/// The byte length of a device path in memory, including its end node, bounded by `max`.
-///
-/// # Safety
-/// `p` must point to a device path (or be null).
-pub unsafe fn raw_len(p: *const dp::Protocol, max: usize) -> usize {
-    if p.is_null() {
-        return 0;
-    }
-    let mut off = 0usize;
-    unsafe {
-        loop {
-            let b = (p as *const u8).add(off);
-            let ty = *b;
-            let sub = *b.add(1);
-            let len = u16::from_le_bytes([*b.add(2), *b.add(3)]) as usize;
-            if len < 4 || off + len > max {
-                return off;
-            }
-            off += len;
-            if ty == TYPE_END && sub == END_ENTIRE {
-                return off;
-            }
-        }
-    }
-}
-
-/// Borrow a device path from an image as a byte slice (64 KiB bound).
-///
-/// # Safety
-/// `p` must point to a device path or be null.
-pub unsafe fn raw<'a>(p: *const dp::Protocol) -> &'a [u8] {
-    if p.is_null() {
-        return &[];
-    }
-    unsafe {
-        let len = raw_len(p, 0x10000);
-        core::slice::from_raw_parts(p as *const u8, len)
-    }
 }
 
 /// If `prefix`'s nodes are a prefix of `path`'s, the byte offset in `path` just past them.

@@ -497,7 +497,7 @@ pub fn locate_device_path_in(guid: &Guid, path: &[u8]) -> Option<(Handle, usize)
         };
         // SAFETY: an installed device path interface, which its installer keeps valid until it
         // uninstalls it (UEFI 2.10 §7.3.2).
-        let hp = unsafe { devpath::raw(p as *const dp::Protocol) };
+        let hp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
         if let Some(n) = devpath::prefix_len(hp, path)
             && best.is_none_or(|(_, b)| n > b)
         {
@@ -522,7 +522,7 @@ unsafe extern "efiapi" fn locate_device_path(
         return Status::INVALID_PARAMETER;
     }
     // SAFETY: the caller's device path, ended by an end node (abi contract).
-    let p = unsafe { devpath::raw(start) };
+    let p = unsafe { crate::abi::device_path(start) };
     // SAFETY: the caller's optional out-parameter (abi contract).
     let device = unsafe { Out::new(device) };
     // A null Device is refused only once something matched (edk2's CoreLocateDevicePath).
@@ -978,7 +978,7 @@ unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
     for &(g, p) in &pairs {
         if g == dp::PROTOCOL_GUID {
             // SAFETY: the caller's device path interface, ended by an end node (abi contract).
-            let path = unsafe { devpath::raw(p as *const dp::Protocol) };
+            let path = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
             if let Some((_, n)) = locate_device_path_in(&dp::PROTOCOL_GUID, path)
                 && n + 4 == path.len()
             {

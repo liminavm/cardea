@@ -25,8 +25,13 @@
 use core::marker::PhantomData;
 
 use r_efi::efi::Status;
+use r_efi::protocols::device_path as dp;
 
+use crate::efi::devpath::{END_ENTIRE, TYPE_END};
 use crate::mem;
+
+/// How far a device path is followed: no path a loader passes comes near it.
+const DEVICE_PATH_MAX: usize = 0x10000;
 
 /// Whether `p` may be taken as pointing at a `T`: non-null and aligned for it.
 fn usable<T>(p: *const T) -> bool {
@@ -67,6 +72,37 @@ pub unsafe fn slice<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
 pub unsafe fn slice_mut<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [T]> {
     // SAFETY: the function's contract, for a pointer `usable` and a count `spannable` accept.
     (usable(p) && spannable::<T>(n)).then(|| unsafe { core::slice::from_raw_parts_mut(p, n) })
+}
+
+/// The bytes of the device path at `p`, through its end node, or none for a null `p`. A walk that
+/// meets a node shorter than its header, or passes `DEVICE_PATH_MAX`, stops there: the parsers
+/// refuse a path that lacks its end node.
+///
+/// # Safety
+/// A non-null `p` points at a device path (the caller's word): nodes whose length fields chain to
+/// an end node, readable for `'a`, and `'a` ends before the entry point returns unless the path
+/// is one the firmware itself keeps (an installed interface, an image's path).
+pub unsafe fn device_path<'a>(p: *const dp::Protocol) -> &'a [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    let base = p as *const u8;
+    let mut off = 0usize;
+    loop {
+        // SAFETY: the function's contract: the walk is inside the path up to its end node, and
+        // a node's four header bytes precede its length check.
+        let header = unsafe { base.add(off).cast::<[u8; 4]>().read_unaligned() };
+        let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if len < 4 || off + len > DEVICE_PATH_MAX {
+            break;
+        }
+        off += len;
+        if header[0] == TYPE_END && header[1] == END_ENTIRE {
+            break;
+        }
+    }
+    // SAFETY: the walk above read the path's bytes up to `off`.
+    unsafe { core::slice::from_raw_parts(base, off) }
 }
 
 /// An out-parameter: the firmware writes it and never reads it.
