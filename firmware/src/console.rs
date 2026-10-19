@@ -5,11 +5,6 @@
 //! terminal with VT100 sequences, and the graphics console when there is a display), and one
 //! EFI_SIMPLE_TEXT_INPUT(_EX)_PROTOCOL fed by every input (serial and virtio keyboards).
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
-
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -21,6 +16,7 @@ use r_efi::protocols::{
     simple_text_input as sti, simple_text_input_ex as stix, simple_text_output as sto,
 };
 
+use crate::abi::{self, status};
 use crate::efi::{events, handles, tables};
 use crate::sync::Global;
 use crate::{arch, serial};
@@ -35,6 +31,28 @@ pub trait TextSink {
     fn clear(&mut self, attr: u8);
     fn cursor(&mut self, col: usize, row: usize, visible: bool);
     fn flush(&mut self);
+}
+
+/// The longest string OutputString reads looking for its NUL: edk2's
+/// `PcdMaximumUnicodeStringLength`, which bounds its own string walks.
+const OUTPUT_STRING_MAX: usize = 1_000_000;
+
+/// Why a console service refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Error {
+    /// No such mode, a position outside the mode, or no console.
+    Unsupported,
+    /// No keystroke is waiting.
+    NotReady,
+}
+
+impl From<Error> for Status {
+    fn from(e: Error) -> Status {
+        match e {
+            Error::Unsupported => Status::UNSUPPORTED,
+            Error::NotReady => Status::NOT_READY,
+        }
+    }
 }
 
 /// How long a lone ESC waits for the rest of a sequence before it is the Escape key: a
@@ -196,30 +214,17 @@ fn output(s: &mut State, m: &mut sto::Mode, text: &[u16]) {
     }
 }
 
-/// A NUL-terminated string a caller passed, up to its terminator.
-///
-/// # Safety
-/// `p` is non-null and the caller's word that a NUL follows.
-unsafe fn ucs2<'a>(p: *const u16) -> &'a [u16] {
-    let mut n = 0;
-    unsafe {
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        core::slice::from_raw_parts(p, n)
-    }
-}
-
 unsafe extern "efiapi" fn reset(_this: *mut sto::Protocol, _ext: Boolean) -> Status {
-    unsafe { clear_screen(null_mut()) }
+    clear();
+    Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn output_string(_this: *mut sto::Protocol, s: *mut u16) -> Status {
-    if s.is_null() {
+    // SAFETY: the caller's NUL-terminated string (abi contract).
+    let Some(text) = (unsafe { abi::str16(s, OUTPUT_STRING_MAX) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: non-null, checked above.
-    let text = unsafe { ucs2(s) }.to_vec();
+    };
+    let text = text.to_vec();
     with(|st, m| output(st, m, &text));
     Status::SUCCESS
 }
@@ -234,23 +239,32 @@ unsafe extern "efiapi" fn query_mode(
     cols: *mut usize,
     rows: *mut usize,
 ) -> Status {
-    if cols.is_null() || rows.is_null() {
+    // SAFETY: the caller's out-parameters (abi contract).
+    let (Some(mut cols), Some(mut rows)) = (unsafe { abi::Out::new(cols) }, unsafe {
+        abi::Out::new(rows)
+    }) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
+    status(mode_size(mode).map(|(c, r)| {
+        cols.set(c);
+        rows.set(r);
+    }))
+}
+
+/// Columns and rows of text mode `mode`.
+fn mode_size(mode: usize) -> Result<(usize, usize), Error> {
     match with(|s, _| s.modes.get(mode).copied()).flatten() {
-        Some((c, r)) if c != 0 && r != 0 => {
-            // SAFETY: non-null, checked above.
-            unsafe {
-                *cols = c;
-                *rows = r;
-            }
-            Status::SUCCESS
-        }
-        _ => Status::UNSUPPORTED,
+        Some((c, r)) if c != 0 && r != 0 => Ok((c, r)),
+        _ => Err(Error::Unsupported),
     }
 }
 
 unsafe extern "efiapi" fn set_mode(_this: *mut sto::Protocol, mode: usize) -> Status {
+    status(select_mode(mode).map(|()| clear()))
+}
+
+/// Make `mode` the current text mode on every output.
+fn select_mode(mode: usize) -> Result<(), Error> {
     let ok = with(|s, m| {
         if s.modes.get(mode).is_none_or(|&(c, r)| c == 0 || r == 0) {
             return false;
@@ -262,10 +276,7 @@ unsafe extern "efiapi" fn set_mode(_this: *mut sto::Protocol, mode: usize) -> St
         true
     })
     .unwrap_or(false);
-    if !ok {
-        return Status::UNSUPPORTED;
-    }
-    unsafe { clear_screen(null_mut()) }
+    if ok { Ok(()) } else { Err(Error::Unsupported) }
 }
 
 unsafe extern "efiapi" fn set_attribute(_this: *mut sto::Protocol, attr: usize) -> Status {
@@ -282,6 +293,12 @@ unsafe extern "efiapi" fn set_attribute(_this: *mut sto::Protocol, attr: usize) 
 }
 
 unsafe extern "efiapi" fn clear_screen(_this: *mut sto::Protocol) -> Status {
+    clear();
+    Status::SUCCESS
+}
+
+/// Clear every output to the current background and home the cursor.
+fn clear() {
     with(|s, m| {
         let attr = m.attribute as u8;
         serial_attr(attr);
@@ -294,7 +311,6 @@ unsafe extern "efiapi" fn clear_screen(_this: *mut sto::Protocol) -> Status {
         m.cursor_column = 0;
         m.cursor_row = 0;
     });
-    Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn set_cursor_position(
@@ -302,6 +318,11 @@ unsafe extern "efiapi" fn set_cursor_position(
     col: usize,
     row: usize,
 ) -> Status {
+    status(move_cursor(col, row))
+}
+
+/// Put the cursor at (`col`, `row`) of the current mode.
+fn move_cursor(col: usize, row: usize) -> Result<(), Error> {
     let ok = with(|s, m| {
         let (cols, rows) = s.modes[m.mode as usize];
         if col >= cols || row >= rows {
@@ -317,11 +338,7 @@ unsafe extern "efiapi" fn set_cursor_position(
         true
     })
     .unwrap_or(false);
-    if ok {
-        Status::SUCCESS
-    } else {
-        Status::UNSUPPORTED
-    }
+    if ok { Ok(()) } else { Err(Error::Unsupported) }
 }
 
 unsafe extern "efiapi" fn enable_cursor(_this: *mut sto::Protocol, visible: Boolean) -> Status {
@@ -489,20 +506,21 @@ unsafe extern "efiapi" fn read_key_stroke(
     _this: *mut sti::Protocol,
     key: *mut sti::InputKey,
 ) -> Status {
-    if key.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut key) = (unsafe { abi::Out::new(key) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // A key with neither a character nor a scan code (a lone modifier) is not a keystroke for
-    // the simple protocol.
+    };
+    status(next_keystroke().map(|k| key.set(k)))
+}
+
+/// The next key with a character or a scan code: a lone modifier is not a keystroke for the
+/// simple protocol.
+fn next_keystroke() -> Result<sti::InputKey, Error> {
     loop {
         match pop_key() {
             Some(k) if k.key.scan_code == 0 && k.key.unicode_char == 0 => continue,
-            Some(k) => {
-                // SAFETY: non-null, checked above.
-                unsafe { *key = k.key };
-                return Status::SUCCESS;
-            }
-            None => return Status::NOT_READY,
+            Some(k) => return Ok(k.key),
+            None => return Err(Error::NotReady),
         }
     }
 }
@@ -516,28 +534,21 @@ unsafe extern "efiapi" fn read_key_stroke_ex(
     _this: *mut stix::Protocol,
     key: *mut stix::KeyData,
 ) -> Status {
-    if key.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut key) = (unsafe { abi::Out::new(key) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    match pop_key() {
-        Some(k) => {
-            // SAFETY: non-null, checked above.
-            unsafe { *key = k };
-            Status::SUCCESS
-        }
-        None => Status::NOT_READY,
-    }
+    };
+    status(pop_key().ok_or(Error::NotReady).map(|k| key.set(k)))
 }
 
 unsafe extern "efiapi" fn set_state(
     _this: *mut stix::Protocol,
     toggle: *mut stix::KeyToggleState,
 ) -> Status {
-    if toggle.is_null() {
+    // SAFETY: the caller's toggle state (abi contract).
+    let Some(t) = (unsafe { abi::read(toggle) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: non-null, checked above.
-    let t = unsafe { *toggle };
+    };
     with(|s, _| s.toggle_state = t & !stix::TOGGLE_STATE_VALID);
     Status::SUCCESS
 }
@@ -550,16 +561,16 @@ unsafe extern "efiapi" fn register_key_notify(
 ) -> Status {
     // Hot keys are an optional nicety no boot loader depends on; accept and never call. The
     // handle is a counter, unique and non-null, that nothing has to free.
-    if handle.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut handle) = (unsafe { abi::Out::new(handle) }) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let n = with(|s, _| {
         s.notify_registrations += 1;
         s.notify_registrations
     })
     .unwrap_or(1);
-    // SAFETY: non-null, checked above.
-    unsafe { *handle = n as *mut c_void };
+    handle.set(n as *mut c_void);
     Status::SUCCESS
 }
 
