@@ -6,12 +6,9 @@
 //! bound so a cyclic chain is an error rather than a hang, allocation and freeing with every
 //! FAT copy kept identical, and the FAT32 FSInfo hints (§5).
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::vec::Vec;
+
+use cardea_fallible::{OutOfMemory, TryVec};
 
 use crate::bpb::Layout;
 use crate::cache::Cache;
@@ -42,19 +39,22 @@ pub(crate) fn chain_len(extents: &[Extent]) -> u32 {
     extents.last().map_or(0, |e| e.index + e.len)
 }
 
-pub(crate) fn push_cluster(extents: &mut Vec<Extent>, cluster: u32) {
+pub(crate) fn push_cluster(
+    extents: &mut Vec<Extent>,
+    cluster: u32,
+) -> core::result::Result<(), OutOfMemory> {
     let index = chain_len(extents);
     if let Some(last) = extents.last_mut()
         && last.cluster.checked_add(last.len) == Some(cluster)
     {
         last.len += 1;
-        return;
+        return Ok(());
     }
-    extents.push(Extent {
+    extents.try_push(Extent {
         index,
         cluster,
         len: 1,
-    });
+    })
 }
 
 /// The most runs a chain may be split into before it is refused as corrupt: 12 MiB of
@@ -171,7 +171,7 @@ impl<D: BlockDevice> Volume<D> {
             let len = fat_end.saturating_sub(off).min(AHEAD);
             self.cache.prefetch(&mut self.dev, off, len)?;
         }
-        Ok(self.cache.read(&mut self.dev, off, buf)?)
+        self.cache.read(&mut self.dev, off, buf)
     }
 
     /// The raw FAT entry for cluster `c`.
@@ -199,9 +199,9 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Set the FAT entry for `c` in every FAT copy in use.
     pub(crate) fn fat_set(&mut self, c: u32, value: u32) -> Result<()> {
-        let fats: Vec<u8> = match self.layout.active_fat {
-            Some(a) => alloc::vec![a],
-            None => (0..self.layout.num_fats).collect(),
+        let fats = match self.layout.active_fat {
+            Some(a) => a..a + 1,
+            None => 0..self.layout.num_fats,
         };
         for fat in fats {
             let off = self.entry_offset(fat, c);
@@ -268,7 +268,7 @@ impl<D: BlockDevice> Volume<D> {
                 chain.complete = false;
                 return Ok(chain);
             }
-            push_cluster(&mut chain.extents, c);
+            push_cluster(&mut chain.extents, c)?;
             if chain.extents.len() > MAX_EXTENTS {
                 // Too fragmented to address with a bounded table.
                 return Err(Error::Corrupt);
@@ -348,7 +348,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Allocate `n` clusters as one chain and link it after `after` (the current last
     /// cluster of a chain), preferring the clusters right after it so files stay contiguous.
-    /// Nothing is changed if there are not enough free clusters.
+    /// Nothing is changed if there are not enough free clusters, or not enough memory to list
+    /// them: the table is written only once all are found.
     pub(crate) fn allocate(&mut self, n: u32, after: Option<u32>) -> Result<Vec<u32>> {
         if n == 0 {
             return Ok(Vec::new());
@@ -365,16 +366,20 @@ impl<D: BlockDevice> Volume<D> {
             _ => self.next_free.clamp(2, end - 1),
         };
         let want = n as usize;
+        let mut oom = false;
         for (from, to) in [(start, end), (2, start)] {
-            if found.len() == want {
+            if found.len() == want || oom {
                 break;
             }
             self.scan(from, to, |c, v| {
-                if v == 0 {
-                    found.push(c);
+                if v == 0 && found.try_push(c).is_err() {
+                    oom = true;
                 }
-                found.len() == want
+                oom || found.len() == want
             })?;
+        }
+        if oom {
+            return Err(Error::OutOfMemory);
         }
         if found.len() < want {
             return Err(Error::VolumeFull);
@@ -454,10 +459,10 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Read `buf.len()` bytes at a volume offset, through the cache.
     pub(crate) fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
-        Ok(self.cache.read(&mut self.dev, off, buf)?)
+        self.cache.read(&mut self.dev, off, buf)
     }
 
     pub(crate) fn write(&mut self, off: u64, data: &[u8]) -> Result<()> {
-        Ok(self.cache.write(&mut self.dev, off, data)?)
+        self.cache.write(&mut self.dev, off, data)
     }
 }

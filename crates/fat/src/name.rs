@@ -7,11 +7,10 @@
 //! of the PC; names are only ever created from ASCII, anything else becomes `_` plus a long
 //! name.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::vec::Vec;
+use core::ops::Deref;
+
+use cardea_fallible::{OutOfMemory, TryVec};
 
 /// Longest long name, in UTF-16 units.
 pub(crate) const MAX_LONG: usize = 255;
@@ -107,24 +106,19 @@ pub(crate) fn exact_short(name: &[u16]) -> Option<[u8; 11]> {
 /// The basis short name for a long name (FAT specification §7.4), and whether it lost
 /// information, in which case it needs a numeric tail.
 pub(crate) fn basis(name: &[u16]) -> ([u8; 11], bool) {
-    let mut lossy = false;
-    let mut chars: Vec<u16> = Vec::with_capacity(name.len());
-    for &u in name {
-        if u == b' ' as u16 {
-            lossy = true;
-        } else {
-            chars.push(u);
-        }
-    }
-    let lead = chars.iter().take_while(|&&u| u == b'.' as u16).count();
+    let is_dot = |u: u16| u == b'.' as u16;
+    let mut lossy = name.contains(&(b' ' as u16));
+    // The name without its spaces and leading dots.
+    let chars = || name.iter().copied().filter(|&u| u != b' ' as u16);
+    let lead = chars().take_while(|&u| is_dot(u)).count();
     if lead > 0 {
         lossy = true;
-        chars.drain(..lead);
     }
-    let dot = chars.iter().rposition(|&u| u == b'.' as u16);
-    let (base, ext) = match dot {
-        Some(d) => (&chars[..d], &chars[d + 1..]),
-        None => (&chars[..], &chars[..0]),
+    let body = || chars().skip(lead);
+    let len = body().count();
+    let (base_len, ext_start) = match body().enumerate().filter(|&(_, u)| is_dot(u)).last() {
+        Some((d, _)) => (d, d + 1),
+        None => (len, len),
     };
     let mut map = |u: u16| -> Option<u8> {
         if u == b'.' as u16 {
@@ -139,20 +133,26 @@ pub(crate) fn basis(name: &[u16]) -> ([u8; 11], bool) {
             b'_'
         }))
     };
-    let base: Vec<u8> = base.iter().filter_map(|&u| map(u)).collect();
-    let ext: Vec<u8> = ext.iter().filter_map(|&u| map(u)).collect();
-    if base.len() > 8 || ext.len() > 3 || base.is_empty() {
+    let mut out = [b' '; 11];
+    let mut base = 0;
+    for b in body().take(base_len).filter_map(&mut map) {
+        if let Some(o) = out[..8].get_mut(base) {
+            *o = b;
+        }
+        base += 1;
+    }
+    let mut ext = 0;
+    for b in body().skip(ext_start).filter_map(&mut map) {
+        if let Some(o) = out[8..].get_mut(ext) {
+            *o = b;
+        }
+        ext += 1;
+    }
+    if base > 8 || ext > 3 || base == 0 {
         lossy = true;
     }
-    let mut out = [b' '; 11];
-    if base.is_empty() {
+    if base == 0 {
         out[0] = b'_';
-    }
-    for (o, b) in out[..8].iter_mut().zip(&base) {
-        *o = *b;
-    }
-    for (o, b) in out[8..].iter_mut().zip(&ext) {
-        *o = *b;
     }
     (out, lossy)
 }
@@ -190,9 +190,36 @@ pub(crate) fn lfn_checksum(short: &[u8; 11]) -> u8 {
         .fold(0u8, |sum, &b| sum.rotate_right(1).wrapping_add(b))
 }
 
+/// A short name or volume label as UTF-16: at most twelve units, held without allocating.
+pub(crate) struct Short {
+    units: [u16; 12],
+    len: usize,
+}
+
+impl Short {
+    fn new() -> Self {
+        Short {
+            units: [0; 12],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, u: u16) {
+        self.units[self.len] = u;
+        self.len += 1;
+    }
+}
+
+impl Deref for Short {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        &self.units[..self.len]
+    }
+}
+
 /// The display form of a short name: `BASE.EXT`, with the NT lower-case flags applied.
-pub(crate) fn short_display(raw: &[u8; 11], nt: u8) -> Vec<u16> {
-    let mut out = Vec::with_capacity(12);
+pub(crate) fn short_display(raw: &[u8; 11], nt: u8) -> Short {
+    let mut out = Short::new();
     let base_len = raw[..8]
         .iter()
         .rposition(|&b| b != b' ')
@@ -223,15 +250,20 @@ pub(crate) fn short_display(raw: &[u8; 11], nt: u8) -> Vec<u16> {
 }
 
 /// A volume label: eleven characters, not split into base and extension.
-pub(crate) fn label_display(raw: &[u8; 11]) -> Vec<u16> {
+pub(crate) fn label_display(raw: &[u8; 11]) -> Short {
     let len = raw.iter().rposition(|&b| b != b' ').map_or(0, |p| p + 1);
-    raw[..len].iter().map(|&b| cp437(b)).collect()
+    let mut out = Short::new();
+    for &b in &raw[..len] {
+        out.push(cp437(b));
+    }
+    out
 }
 
 /// The LFN directory entries for `name`, in on-disk order (highest ordinal first).
-pub(crate) fn lfn_entries(name: &[u16], checksum: u8) -> Vec<[u8; 32]> {
+pub(crate) fn lfn_entries(name: &[u16], checksum: u8) -> Result<Vec<[u8; 32]>, OutOfMemory> {
     let n = name.len().div_ceil(13);
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| OutOfMemory)?;
     for ord in (1..=n).rev() {
         let mut e = [0u8; 32];
         e[0] = ord as u8 | if ord == n { 0x40 } else { 0 };
@@ -248,9 +280,9 @@ pub(crate) fn lfn_entries(name: &[u16], checksum: u8) -> Vec<[u8; 32]> {
             };
             e[p..p + 2].copy_from_slice(&u.to_le_bytes());
         }
-        out.push(e);
+        out.try_push(e)?;
     }
-    out
+    Ok(out)
 }
 
 /// The 13 name units of one LFN entry.
@@ -329,27 +361,24 @@ mod tests {
 
     #[test]
     fn display_and_case_flags() {
-        assert_eq!(short_display(b"README  TXT", 0), u("README.TXT"));
+        assert_eq!(*short_display(b"README  TXT", 0), u("README.TXT"));
         assert_eq!(
-            short_display(b"README  TXT", NT_LOWER_BASE),
+            *short_display(b"README  TXT", NT_LOWER_BASE),
             u("readme.TXT")
         );
         assert_eq!(
-            short_display(b"README  TXT", NT_LOWER_BASE | NT_LOWER_EXT),
+            *short_display(b"README  TXT", NT_LOWER_BASE | NT_LOWER_EXT),
             u("readme.txt")
         );
-        assert_eq!(short_display(b"EFI        ", 0), u("EFI"));
-        assert_eq!(
-            short_display(b"\x05BC        ", 0),
-            alloc::vec![0x3C3, 0x42, 0x43]
-        );
-        assert_eq!(short_display(b"\x80          ", 0), alloc::vec![0xC7]);
+        assert_eq!(*short_display(b"EFI        ", 0), u("EFI"));
+        assert_eq!(*short_display(b"\x05BC        ", 0), [0x3C3, 0x42, 0x43]);
+        assert_eq!(*short_display(b"\x80          ", 0), [0xC7]);
     }
 
     #[test]
     fn lfn_round_trip() {
         let name = u("A long file name.txt");
-        let es = lfn_entries(&name, 0x42);
+        let es = lfn_entries(&name, 0x42).unwrap();
         assert_eq!(es.len(), 2);
         assert_eq!(es[0][0], 0x42);
         assert_eq!(es[1][0], 0x01);

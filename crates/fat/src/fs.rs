@@ -11,14 +11,10 @@
 //! be re-pointed in one place. Metadata changes are written to the directory entry at once
 //! (through the cache), so the on-disk entry and the node never disagree for long.
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use cardea_fallible::{TryVec, try_to_vec};
 
 use crate::bpb::{self, Layout};
 use crate::cache::Cache;
@@ -154,11 +150,11 @@ struct Record {
 }
 
 impl Record {
-    fn display_name(&self) -> Vec<u16> {
-        match &self.long {
-            Some(l) => l.clone(),
-            None => name::short_display(&self.raw.name(), self.raw.nt()),
-        }
+    fn display_name(&self) -> Result<Vec<u16>> {
+        Ok(match &self.long {
+            Some(l) => try_to_vec(l)?,
+            None => try_to_vec(&name::short_display(&self.raw.name(), self.raw.nt()))?,
+        })
     }
 
     fn matches(&self, wanted: &[u16]) -> bool {
@@ -197,14 +193,16 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         let mut cache = Cache::new(bs, dev.num_blocks(), options.cache_bytes);
         let mut boot = [0u8; 512];
         cache.read(&mut dev, 0, &mut boot).map_err(|e| match e {
-            crate::IoError::OutOfRange => Error::NotFat,
-            e => Error::Io(e),
+            Error::Io(crate::IoError::OutOfRange) => Error::NotFat,
+            e => e,
         })?;
         let layout: Layout = bpb::parse(&boot, cache.device_bytes())?;
         let read_only = options.read_only || dev.is_read_only();
         let root_cluster = layout.root_cluster;
+        let mut nodes = Vec::new();
+        nodes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         let vol = Volume::new(dev, cache, layout)?;
-        let root = Node {
+        nodes.try_push(Some(Node {
             refs: 1,
             parent: ROOT,
             entry: 0,
@@ -214,12 +212,12 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             attr: ATTR_DIRECTORY,
             deleted: false,
             extents: None,
-        };
+        }))?;
         Ok(FileSystem {
             mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
             vol,
             clock,
-            nodes: vec![Some(root)],
+            nodes,
             read_only,
         })
     }
@@ -308,6 +306,14 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         }
     }
 
+    /// Make sure the next new node has a place in the table.
+    fn reserve_node(&mut self) -> Result<()> {
+        if !self.nodes.iter().any(Option::is_none) {
+            self.nodes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
     /// The node for `rec` in directory `dir`, with a new reference.
     fn acquire_child(&mut self, dir: usize, rec: &Record) -> Result<usize> {
         let found = self.nodes.iter().position(|n| {
@@ -340,6 +346,8 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             deleted: false,
             extents: None,
         };
+        // Reserved before the reference on `dir` is taken, so a failure leaves none behind.
+        self.reserve_node()?;
         self.acquire(dir);
         let i = match self.nodes.iter().position(Option::is_none) {
             Some(free) => {
@@ -347,7 +355,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 free
             }
             None => {
-                self.nodes.push(Some(node));
+                self.nodes.try_push(Some(node))?;
                 self.nodes.len() - 1
             }
         };
@@ -487,7 +495,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                     // allows is not a long name (the entry keeps its short one), so every
                     // name a listing reports is one `open` accepts.
                     if len > 0 && len <= name::MAX_LONG {
-                        long = Some(all[..len].to_vec());
+                        long = Some(try_to_vec(&all[..len])?);
                         first_slot = start;
                     }
                 }
@@ -521,7 +529,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 break;
             }
             if !raw.is_free() && !raw.is_lfn() {
-                out.push(raw.name());
+                out.try_push(raw.name())?;
             }
             index += 1;
         }
@@ -540,18 +548,36 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             table::cluster_at(ext, len - 1).map(|(c, _)| c)
         };
         let new = self.vol.allocate(n, last)?;
+        self.record_allocation(dir, last, &new)?;
         let cs = self.cluster_size();
         for &c in &new {
             let off = self.vol.layout.cluster_offset(c);
             self.vol.cache.fill(&mut self.vol.dev, off, cs, 0)?;
         }
-        let node = self.node_mut(dir)?;
-        if let Some(chain) = node.extents.as_mut() {
-            for c in new {
-                table::push_cluster(&mut chain.extents, c);
-            }
-        }
         Ok(())
+    }
+
+    /// Add `new`, just linked after `last` (or the start of a chain), to node `i`'s cached
+    /// runs. Without memory for them the clusters are unlinked and freed again, so a failure
+    /// leaves the chain as it was.
+    fn record_allocation(&mut self, i: usize, last: Option<u32>, new: &[u32]) -> Result<()> {
+        let Some(chain) = self.node_mut(i)?.extents.as_mut() else {
+            return Ok(());
+        };
+        let have = table::chain_len(&chain.extents);
+        if new
+            .iter()
+            .all(|&c| table::push_cluster(&mut chain.extents, c).is_ok())
+        {
+            return Ok(());
+        }
+        table::truncate_extents(&mut chain.extents, have);
+        match (last, new.first()) {
+            (Some(l), _) => self.vol.truncate_after(l)?,
+            (None, Some(&first)) => self.vol.free_chain(first)?,
+            (None, None) => {}
+        }
+        Err(Error::OutOfMemory)
     }
 
     /// How many entries directory `dir` can hold as it stands.
@@ -643,7 +669,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                         .find(|s| !is_taken(s))
                         .ok_or(Error::VolumeFull)?
                 };
-                (short, name::lfn_entries(long, name::lfn_checksum(&short)))
+                (short, name::lfn_entries(long, name::lfn_checksum(&short))?)
             }
         };
         raw.set_name(&short);
@@ -747,12 +773,13 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         let mut cur = if Self::is_absolute(path) { ROOT } else { start };
         self.live(cur)?;
         self.acquire(cur);
-        let comps: Vec<&[u16]> = Self::components(path).collect();
-        let Some((last, init)) = comps.split_last() else {
+        let mut comps = Self::components(path);
+        let Some(mut last) = comps.next() else {
             return Ok((cur, None));
         };
-        for c in init {
-            cur = self.step(cur, c)?;
+        for c in comps {
+            cur = self.step(cur, last)?;
+            last = c;
         }
         Ok((cur, Some(last)))
     }
@@ -823,6 +850,9 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             return Err(Error::NotADirectory);
         }
         let long = name::validate(comp).ok_or(Error::InvalidName)?;
+        // The node's place is reserved before anything is written, so the entry is not
+        // created only for its handle to fail.
+        self.reserve_node()?;
         let now = self.clock.now();
         let is_dir = attributes & ATTR_DIRECTORY != 0;
         let mut cluster = 0;
@@ -1020,14 +1050,14 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         if need <= have {
             return Ok(());
         }
+        self.node_mut(i)?
+            .extents
+            .get_or_insert_with(table::Chain::empty);
         let new = self.vol.allocate(need - have, last)?;
+        self.record_allocation(i, last, &new)?;
         let n = self.node_mut(i)?;
         if n.first_cluster == 0 {
             n.first_cluster = new[0];
-        }
-        let chain = n.extents.get_or_insert_with(table::Chain::empty);
-        for c in new {
-            table::push_cluster(&mut chain.extents, c);
         }
         let first = n.first_cluster;
         self.update_entry(i, |e| e.set_cluster(first))
@@ -1087,21 +1117,20 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     /// at the end. `.` and `..` are listed in subdirectories; volume labels and long-name
     /// fragments are not.
     pub fn read_dir(&mut self, file: &mut File) -> Result<Option<FileInfo>> {
-        let r = self.peek_dir_record(file)?;
-        Ok(match r {
-            Some(rec) => {
-                file.pos = (rec.entry as u64 + 1) * ENTRY_SIZE;
-                Some(self.record_info(&rec))
-            }
-            None => None,
-        })
+        let Some(rec) = self.peek_dir_record(file)? else {
+            return Ok(None);
+        };
+        // The position moves only once the entry can be reported.
+        let info = self.record_info(&rec)?;
+        file.pos = (rec.entry as u64 + 1) * ENTRY_SIZE;
+        Ok(Some(info))
     }
 
     /// The entry [`read_dir`](Self::read_dir) would return, without advancing: for
     /// `EFI_BUFFER_TOO_SMALL`, where the caller must be able to retry the same entry.
     pub fn peek_dir(&mut self, file: &File) -> Result<Option<FileInfo>> {
         let r = self.peek_dir_record(file)?;
-        Ok(r.map(|rec| self.record_info(&rec)))
+        r.map(|rec| self.record_info(&rec)).transpose()
     }
 
     fn peek_dir_record(&mut self, file: &File) -> Result<Option<Record>> {
@@ -1113,7 +1142,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         self.next_record(file.node, index)
     }
 
-    fn record_info(&mut self, rec: &Record) -> FileInfo {
+    fn record_info(&mut self, rec: &Record) -> Result<FileInfo> {
         let fat32 = self.vol.layout.fat_type == FatType::Fat32;
         let attr = rec.raw.attr();
         let cs = self.cluster_size();
@@ -1123,24 +1152,26 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
             let phys = if c == 0 {
                 0
             } else {
-                self.vol
-                    .extents(c, dir_chain_limit(cs))
-                    .map_or(0, |ch| table::chain_len(&ch.extents) as u64 * cs)
+                match self.vol.extents(c, dir_chain_limit(cs)) {
+                    Ok(ch) => table::chain_len(&ch.extents) as u64 * cs,
+                    Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                    Err(_) => 0,
+                }
             };
             (phys, phys)
         } else {
             let s = rec.raw.size() as u64;
             (s, s.div_ceil(cs) * cs)
         };
-        FileInfo {
-            name: rec.display_name(),
+        Ok(FileInfo {
+            name: rec.display_name()?,
             size,
             physical_size: physical,
             create_time: rec.raw.created(),
             last_access_time: rec.raw.accessed(),
             modification_time: rec.raw.modified(),
             attributes: attr & !dirent::ATTR_VOLUME_ID,
-        }
+        })
     }
 
     /// `GetInfo(EFI_FILE_INFO)` for an open handle.
@@ -1181,7 +1212,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
                 }
             }
         };
-        let mut info = self.record_info(&rec);
+        let mut info = self.record_info(&rec)?;
         if !info.is_directory() {
             // The node is authoritative for size; the entry is written with it, but this
             // keeps the two from ever being reported differently.
@@ -1330,6 +1361,10 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         let raw = self
             .read_raw(old_parent, old_entry)?
             .ok_or(Error::Corrupt)?;
+        if is_dir && target != old_parent {
+            // Its `..` is rewritten below: its chain is walked before anything is written.
+            self.extents(i)?;
+        }
         // The new entries go in before the old ones go, so a failure part-way leaves the file
         // reachable under at least one name.
         let (entry, first_slot) = self.insert_entry(target, long, raw)?;
@@ -1399,7 +1434,7 @@ impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
         if &raw == b"NO NAME    " {
             return Ok(Vec::new());
         }
-        Ok(name::label_display(&raw))
+        Ok(try_to_vec(&name::label_display(&raw))?)
     }
 
     /// Set the volume label (`SetInfo(EFI_FILE_SYSTEM_VOLUME_LABEL)`) in the root directory;

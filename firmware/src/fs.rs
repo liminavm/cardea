@@ -148,6 +148,7 @@ impl From<Error> for Status {
                 F::WriteProtected => Status::WRITE_PROTECTED,
                 F::VolumeFull | F::FileTooLarge => Status::VOLUME_FULL,
                 F::DirectoryNotEmpty => Status::WARN_DELETE_FAILURE,
+                F::OutOfMemory => Status::OUT_OF_RESOURCES,
             },
             Error::BadBuffer | Error::InvalidInfo => Status::INVALID_PARAMETER,
             Error::BufferTooSmall => Status::BUFFER_TOO_SMALL,

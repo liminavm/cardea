@@ -8,24 +8,27 @@
 //! go straight between the device and the caller's buffer in one request per contiguous run.
 //! The direct path stays coherent with the cache: a direct read is patched with any cached
 //! (possibly dirty) pages it covers, and a direct write refreshes the cached copies it covers.
+//!
+//! The cache grows a slot at a time up to its capacity; when memory for another slot is not
+//! there, it evicts one instead, so once one slot exists no access fails for want of memory.
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
-use alloc::collections::BTreeMap;
-use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{BlockDevice, IoError};
+use cardea_fallible::{TryVec, try_vec};
+
+use crate::{BlockDevice, Error, IoError};
 
 /// The cache unit when the device's blocks are smaller: amortises a round trip over a few
 /// neighbouring sectors, which for FAT and directory entries are usually needed next.
 const MIN_PAGE: usize = 4096;
 
+/// The page of a slot that holds none.
+const UNMAPPED: u64 = u64::MAX;
+
 struct Slot {
     page: u64,
+    /// Allocated for a whole page, so moving the slot to a page of another length (the
+    /// device's last) never allocates.
     data: Vec<u8>,
     dirty: bool,
     last_used: u64,
@@ -37,8 +40,6 @@ pub(crate) struct Cache {
     device_bytes: u64,
     capacity: usize,
     slots: Vec<Slot>,
-    /// page index → slot index
-    map: BTreeMap<u64, usize>,
     tick: u64,
     /// Blocks were written since the last device flush.
     unflushed: bool,
@@ -54,7 +55,6 @@ impl Cache {
             device_bytes: num_blocks.saturating_mul(block_size as u64),
             capacity: (cache_bytes / page_size).max(16),
             slots: Vec::new(),
-            map: BTreeMap::new(),
             tick: 0,
             unflushed: false,
         }
@@ -64,16 +64,37 @@ impl Cache {
         self.device_bytes
     }
 
-    fn check_range(&self, off: u64, len: usize) -> Result<(), IoError> {
+    fn check_range(&self, off: u64, len: usize) -> Result<(), Error> {
         match off.checked_add(len as u64) {
             Some(end) if end <= self.device_bytes => Ok(()),
-            _ => Err(IoError::OutOfRange),
+            _ => Err(IoError::OutOfRange.into()),
         }
     }
 
     fn page_len(&self, page: u64) -> usize {
         let start = page * self.page_size as u64;
         (self.device_bytes - start).min(self.page_size as u64) as usize
+    }
+
+    fn find(&self, page: u64) -> Option<usize> {
+        self.slots.iter().position(|s| s.page == page)
+    }
+
+    /// A new, unmapped slot, if the cache is below capacity and memory allows.
+    fn grow(&mut self) -> Option<usize> {
+        if self.slots.len() >= self.capacity {
+            return None;
+        }
+        let data = try_vec(0u8, self.page_size).ok()?;
+        self.slots
+            .try_push(Slot {
+                page: UNMAPPED,
+                data,
+                dirty: false,
+                last_used: 0,
+            })
+            .ok()?;
+        Some(self.slots.len() - 1)
     }
 
     /// The slot holding `page`, loading it unless `overwrite` says the caller is about to
@@ -83,58 +104,49 @@ impl Cache {
         dev: &mut D,
         page: u64,
         overwrite: bool,
-    ) -> Result<usize, IoError> {
+    ) -> Result<usize, Error> {
         self.tick += 1;
-        if let Some(&i) = self.map.get(&page) {
+        if let Some(i) = self.find(page) {
             self.slots[i].last_used = self.tick;
             return Ok(i);
         }
         let len = self.page_len(page);
-        let i = if self.slots.len() < self.capacity {
-            self.slots.push(Slot {
-                page,
-                data: vec![0; len],
-                dirty: false,
-                last_used: 0,
-            });
-            self.slots.len() - 1
-        } else {
-            let (i, _) = self
-                .slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_used)
-                .ok_or(IoError::Device)?;
-            if self.slots[i].dirty {
-                self.write_slot(dev, i)?;
+        let i = match self.grow() {
+            Some(i) => i,
+            None => {
+                // No slot at all only when not even the first could be allocated.
+                let (i, _) = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_used)
+                    .ok_or(Error::OutOfMemory)?;
+                if self.slots[i].dirty {
+                    self.write_slot(dev, i)?;
+                }
+                i
             }
-            let old = self.slots[i].page;
-            self.map.remove(&old);
-            let s = &mut self.slots[i];
-            s.page = page;
-            s.data.resize(len, 0);
-            s.dirty = false;
-            i
         };
+        let s = &mut self.slots[i];
+        s.page = UNMAPPED;
+        // Within the whole page the buffer was allocated for: this never allocates.
+        s.data.try_resize(len, 0)?;
+        s.page = page;
+        s.dirty = false;
         if !overwrite {
             let lba = page * self.page_size as u64 / self.block_size as u64;
             if let Err(e) = dev.read_blocks(lba, &mut self.slots[i].data) {
                 // Leave the slot unmapped so a later access retries the read.
                 self.slots[i].last_used = 0;
-                self.slots[i].page = u64::MAX;
-                return Err(e);
+                self.slots[i].page = UNMAPPED;
+                return Err(e.into());
             }
         }
         self.slots[i].last_used = self.tick;
-        self.map.insert(page, i);
         Ok(i)
     }
 
-    fn write_slot<D: BlockDevice + ?Sized>(
-        &mut self,
-        dev: &mut D,
-        i: usize,
-    ) -> Result<(), IoError> {
+    fn write_slot<D: BlockDevice + ?Sized>(&mut self, dev: &mut D, i: usize) -> Result<(), Error> {
         let s = &mut self.slots[i];
         let lba = s.page * self.page_size as u64 / self.block_size as u64;
         self.unflushed = true;
@@ -144,7 +156,7 @@ impl Cache {
     }
 
     pub(crate) fn contains(&self, off: u64) -> bool {
-        self.map.contains_key(&(off / self.page_size as u64))
+        self.find(off / self.page_size as u64).is_some()
     }
 
     /// Load the uncached pages of `[off, off + len)` with one device request per stretch of
@@ -155,7 +167,7 @@ impl Cache {
         dev: &mut D,
         off: u64,
         len: u64,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), Error> {
         let ps = self.page_size as u64;
         let end = off.saturating_add(len).min(self.device_bytes);
         if off >= end {
@@ -165,18 +177,21 @@ impl Cache {
         let mut budget = (self.capacity / 2) as u64;
         let mut page = off / ps;
         while page <= last && budget > 0 {
-            if self.map.contains_key(&page) {
+            if self.find(page).is_some() {
                 page += 1;
                 budget -= 1;
                 continue;
             }
             let mut run_end = page;
-            while run_end <= last && run_end - page < budget && !self.map.contains_key(&run_end) {
+            while run_end <= last && run_end - page < budget && self.find(run_end).is_none() {
                 run_end += 1;
             }
             let start = page * ps;
             let stop = (run_end * ps).min(self.device_bytes);
-            let mut buf = vec![0u8; (stop - start) as usize];
+            // Without memory for the run, its pages load one at a time as they are read.
+            let Ok(mut buf) = try_vec(0u8, (stop - start) as usize) else {
+                return Ok(());
+            };
             dev.read_blocks(start / self.block_size as u64, &mut buf)?;
             for p in page..run_end {
                 let i = self.slot(dev, p, true)?;
@@ -197,7 +212,7 @@ impl Cache {
         dev: &mut D,
         off: u64,
         buf: &mut [u8],
-    ) -> Result<(), IoError> {
+    ) -> Result<(), Error> {
         self.check_range(off, buf.len())?;
         let ps = self.page_size as u64;
         let mut done = 0;
@@ -220,7 +235,7 @@ impl Cache {
         dev: &mut D,
         off: u64,
         data: &[u8],
-    ) -> Result<(), IoError> {
+    ) -> Result<(), Error> {
         self.check_range(off, data.len())?;
         let ps = self.page_size as u64;
         let mut done = 0;
@@ -248,12 +263,16 @@ impl Cache {
         off: u64,
         len: u64,
         value: u8,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), Error> {
         const CHUNK: usize = 64 * 1024;
-        let chunk = vec![value; CHUNK];
+        // Without memory for a chunk, the range is filled a sector at a time through the
+        // cache: more requests, the same result.
+        let heap = try_vec(value, CHUNK).ok();
+        let sector = [value; 512];
+        let chunk: &[u8] = heap.as_deref().unwrap_or(&sector);
         let mut done = 0u64;
         while done < len {
-            let n = (len - done).min(CHUNK as u64) as usize;
+            let n = (len - done).min(chunk.len() as u64) as usize;
             self.write_bulk(dev, off + done, &chunk[..n])?;
             done += n as u64;
         }
@@ -284,7 +303,7 @@ impl Cache {
         dev: &mut D,
         off: u64,
         buf: &mut [u8],
-    ) -> Result<(), IoError> {
+    ) -> Result<(), Error> {
         self.check_range(off, buf.len())?;
         let Some((first, last, head, tail)) = self.split(off, buf.len()) else {
             return self.read(dev, off, buf);
@@ -295,10 +314,13 @@ impl Cache {
         {
             let mid = &mut buf[head..head + mid_len];
             dev.read_blocks(first * ps / self.block_size as u64, mid)?;
-            for (&page, &i) in self.map.range(first..last) {
-                let o = ((page - first) * ps) as usize;
-                let data = &self.slots[i].data;
-                mid[o..o + data.len()].copy_from_slice(data);
+            for s in self
+                .slots
+                .iter()
+                .filter(|s| (first..last).contains(&s.page))
+            {
+                let o = ((s.page - first) * ps) as usize;
+                mid[o..o + s.data.len()].copy_from_slice(&s.data);
             }
         }
         let tail_off = off + (head + mid_len) as u64;
@@ -311,7 +333,7 @@ impl Cache {
         dev: &mut D,
         off: u64,
         data: &[u8],
-    ) -> Result<(), IoError> {
+    ) -> Result<(), Error> {
         self.check_range(off, data.len())?;
         let Some((first, last, head, tail)) = self.split(off, data.len()) else {
             return self.write(dev, off, data);
@@ -323,9 +345,12 @@ impl Cache {
             let mid = &data[head..head + mid_len];
             self.unflushed = true;
             dev.write_blocks(first * ps / self.block_size as u64, mid)?;
-            for (&page, &i) in self.map.range(first..last) {
-                let o = ((page - first) * ps) as usize;
-                let s = &mut self.slots[i];
+            for s in self
+                .slots
+                .iter_mut()
+                .filter(|s| (first..last).contains(&s.page))
+            {
+                let o = ((s.page - first) * ps) as usize;
                 let n = s.data.len();
                 s.data.copy_from_slice(&mid[o..o + n]);
                 s.dirty = false;
@@ -336,15 +361,13 @@ impl Cache {
     }
 
     /// Write back every dirty page, in disk order, then flush the device.
-    pub(crate) fn flush<D: BlockDevice + ?Sized>(&mut self, dev: &mut D) -> Result<(), IoError> {
-        let dirty: Vec<usize> = self
-            .map
-            .values()
-            .copied()
-            .filter(|&i| self.slots[i].dirty)
-            .collect();
-        for i in dirty {
-            self.write_slot(dev, i)?;
+    pub(crate) fn flush<D: BlockDevice + ?Sized>(&mut self, dev: &mut D) -> Result<(), Error> {
+        // Sorting in place moves slots, whose indices no caller keeps across calls.
+        self.slots.sort_unstable_by_key(|s| s.page);
+        for i in 0..self.slots.len() {
+            if self.slots[i].dirty {
+                self.write_slot(dev, i)?;
+            }
         }
         if self.unflushed {
             dev.flush()?;
@@ -362,6 +385,7 @@ impl Cache {
 )]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     struct Dev {
         data: Vec<u8>,
@@ -454,6 +478,17 @@ mod tests {
         assert_eq!(b[0], 100);
         assert!(c.read(&mut d, 32 * 4096 - 1, &mut [0u8; 2]).is_err());
         assert!(c.read(&mut d, u64::MAX, &mut b).is_err());
+    }
+
+    #[test]
+    fn a_slot_that_cannot_be_allocated_is_out_of_memory() {
+        let mut d = dev();
+        let mut c = Cache::new(512, d.num_blocks(), 64 * 1024);
+        // A page no allocation can hold: the first slot is refused, and with none to evict
+        // the read reports it.
+        c.page_size = isize::MAX as usize + 1;
+        assert_eq!(c.read(&mut d, 0, &mut [0u8; 1]), Err(Error::OutOfMemory));
+        assert_eq!(d.reads, 0);
     }
 
     #[test]

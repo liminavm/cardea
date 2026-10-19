@@ -123,6 +123,14 @@ pub enum Error {
     Unsupported,
     /// The handle belongs to another mounted filesystem (`EFI_INVALID_PARAMETER`).
     ForeignHandle,
+    /// An allocation failed (`EFI_OUT_OF_RESOURCES`).
+    OutOfMemory,
+}
+
+impl From<cardea_fallible::OutOfMemory> for Error {
+    fn from(_: cardea_fallible::OutOfMemory) -> Self {
+        Error::OutOfMemory
+    }
 }
 
 impl From<IoError> for Error {
