@@ -48,8 +48,15 @@ name = "cardea-devpath"
 version = "0.1.0"
 
 [[package]]
+name = "cardea-fallible"
+version = "0.1.0"
+
+[[package]]
 name = "cardea-fat"
 version = "0.1.0"
+dependencies = [
+ "cardea-fallible",
+]
 
 [[package]]
 name = "cardea-fuzz"
@@ -88,6 +95,9 @@ dependencies = [
 [[package]]
 name = "cardea-gfx"
 version = "0.1.0"
+dependencies = [
+ "cardea-fallible",
+]
 
 [[package]]
 name = "cardea-handles"
@@ -119,6 +129,7 @@ version = "0.1.0"
 name = "cardea-tpm"
 version = "0.1.0"
 dependencies = [
+ "cardea-fallible",
  "cardea-pe",
  "sha1",
  "sha2",
