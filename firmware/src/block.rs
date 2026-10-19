@@ -152,6 +152,7 @@ unsafe extern "efiapi" fn read_blocks(
     size: usize,
     buf: *mut c_void,
 ) -> Status {
+    crate::virtio::gpu::present_due();
     let Some(k) = device(this) else {
         return Status::INVALID_PARAMETER;
     };
@@ -213,6 +214,7 @@ unsafe extern "efiapi" fn read_disk(
     size: usize,
     buf: *mut c_void,
 ) -> Status {
+    crate::virtio::gpu::present_due();
     let Some(k) = device(this) else {
         return Status::INVALID_PARAMETER;
     };

@@ -315,6 +315,13 @@ impl Gpu {
         }
     }
 
+    /// Show what has been held back for a frame or more.
+    fn show_due(&mut self) {
+        if let Some(r) = self.pending.due(crate::arch::micros()) {
+            self.send(r);
+        }
+    }
+
     /// Show everything drawn so far.
     fn show(&mut self) {
         if let Some(r) = self.pending.take(crate::arch::micros()) {
@@ -352,6 +359,12 @@ impl Gpu {
 /// Show whatever drawing is still held back: the loader is waiting, so this is the moment.
 pub fn present() {
     with_display(Gpu::show);
+}
+
+/// Show drawing held back for a frame or more: the loader is busy rather than waiting (reading
+/// its kernel after clearing the screen) and would otherwise leave the old picture up.
+pub fn present_due() {
+    with_display(Gpu::show_due);
 }
 
 /// Run `f` on the display, if there is one.

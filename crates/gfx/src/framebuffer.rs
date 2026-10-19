@@ -175,6 +175,12 @@ impl Coalescer {
     /// last show has passed (or nothing has been shown yet), and holds it back otherwise.
     pub fn add(&mut self, rect: Rect, now: u64) -> Option<Rect> {
         self.damage.add(rect);
+        self.due(now)
+    }
+
+    /// What is pending, if it has waited out the interval: for a caller that is busy rather
+    /// than waiting, such as a loader reading its kernel after clearing the screen.
+    pub fn due(&mut self, now: u64) -> Option<Rect> {
         let due = self
             .shown_at
             .is_none_or(|t| now.saturating_sub(t) >= self.interval);
@@ -505,6 +511,18 @@ mod tests {
         // The take at 5 was a show: the next draw waits for 5 + 16.
         assert_eq!(c.add(a, 20), None);
         assert_eq!(c.add(a, 21), Some(a));
+    }
+
+    #[test]
+    fn coalescer_due_shows_held_damage_only_once_the_interval_has_passed() {
+        let mut c = Coalescer::new(16);
+        let a = Rect::new(0, 0, 8, 16);
+        assert_eq!(c.due(0), None);
+        assert_eq!(c.add(a, 0), Some(a));
+        assert_eq!(c.add(a, 4), None);
+        assert_eq!(c.due(10), None);
+        assert_eq!(c.due(16), Some(a));
+        assert_eq!(c.due(40), None);
     }
 
     #[test]

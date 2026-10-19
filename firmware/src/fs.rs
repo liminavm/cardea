@@ -408,6 +408,7 @@ unsafe extern "efiapi" fn read(
     size: *mut usize,
     buf: *mut c_void,
 ) -> Status {
+    crate::virtio::gpu::present_due();
     // SAFETY: the caller's in/out size (abi contract).
     let Some(mut size) = (unsafe { InOut::new(size) }) else {
         return Status::INVALID_PARAMETER;
