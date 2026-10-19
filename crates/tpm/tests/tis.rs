@@ -4,6 +4,11 @@
 //! The TIS driver against a mock register file: bursts, the state the device is left in, and
 //! every way a transaction can fail without hanging or panicking.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod common;
 
 use cardea_tpm::tis::{Tis, TisError, timeout};

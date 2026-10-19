@@ -701,6 +701,11 @@ fn log_error<E>(e: LogError) -> Tcg2Error<E> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     use super::*;
     use crate::hash::HashAlg;

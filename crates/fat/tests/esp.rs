@@ -3,6 +3,11 @@
 
 //! Reading a real Fedora 44 aarch64 EFI System Partition (FAT16, 500 MB).
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod common;
 
 use cardea_fat::{Error, FatType, FileSystem, FixedClock, MountOptions, OpenMode};

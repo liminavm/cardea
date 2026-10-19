@@ -3,6 +3,11 @@
 
 //! LoadImage, StartImage, Exit and UnloadImage (UEFI 2.10 §7.4), and the loaded-image protocols.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::global_asm;

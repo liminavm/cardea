@@ -3,6 +3,10 @@
 
 //! Owned device paths, and what reading one produces.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::string::String;
 use alloc::vec::Vec;
 

@@ -13,6 +13,10 @@
 //! translated (`runtime.rs`); failures are the store's [`Error`], which `runtime.rs` answers as
 //! a status.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 pub use cardea_varstore::Status as Error;
 use cardea_varstore::{HeaderFormat, Phase, Stores, VarStore, VariableInfo, Volatility};
 use r_efi::efi::{self, Guid};

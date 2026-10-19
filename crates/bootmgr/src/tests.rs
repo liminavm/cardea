@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 extern crate std;
 
 use alloc::collections::BTreeMap;

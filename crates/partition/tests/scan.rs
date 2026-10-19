@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 use cardea_partition::{
     BlockRead, ESP_TYPE_GUID, Error, Guid, IoError, MBR_TYPE_GPT, MBR_TYPE_PCAT, MediaNode,
     MemoryDisk, PartitionKind, SIGNATURE_TYPE_GUID, SIGNATURE_TYPE_MBR, TableKind, crc32, scan,

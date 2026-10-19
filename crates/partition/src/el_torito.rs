@@ -6,6 +6,11 @@
 //! device paths match edk2's. The disk is hostile: every field is bounded before it is used,
 //! and a malformed catalog yields no entries rather than an error, as in edk2.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec;
 use alloc::vec::Vec;
 

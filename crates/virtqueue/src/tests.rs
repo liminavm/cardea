@@ -3,6 +3,11 @@
 
 //! A fake device over a `Vec<u8>` ring, scripted to answer well or badly.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 extern crate std;
 
 use core::cell::Cell;

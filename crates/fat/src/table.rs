@@ -6,6 +6,11 @@
 //! bound so a cyclic chain is an error rather than a hang, allocation and freeing with every
 //! FAT copy kept identical, and the FAT32 FSInfo hints (§5).
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 
 use crate::bpb::Layout;

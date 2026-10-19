@@ -138,6 +138,10 @@ pub fn encode(
 
 /// [`encode`] into a new vector; `None` on the same invalid input.
 #[cfg(any(test, feature = "alloc"))]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 pub fn build(
     attributes: u32,
     description: &[u16],

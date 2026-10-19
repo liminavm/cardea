@@ -6,6 +6,11 @@
 //! and every measurement asked for out of its place, or that cannot be made, is refused rather
 //! than made wrong.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod common;
 
 use cardea_tpm::eventlog::{self, Event, SpecIdParams};

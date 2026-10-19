@@ -6,6 +6,10 @@
 //! Handles are reported in creation order (LocateHandle, LocateProtocol): boot loaders
 //! enumerate disks that way, so it must be stable.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 use core::ffi::c_void;
 

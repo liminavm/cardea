@@ -4,6 +4,11 @@
 //! GUID Partition Tables (UEFI 2.10 §5.3): header and entry-array validation (§5.3.2) with
 //! fallback to the backup header in the last block.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec;
 use alloc::vec::Vec;
 

@@ -3,6 +3,11 @@
 
 //! Malformed and hostile images: every failure must be an error, never a panic or a hang.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod common;
 
 use cardea_fat::{Error, FatType, FileSystem, FixedClock, MountOptions, OpenMode};

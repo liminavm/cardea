@@ -3,6 +3,11 @@
 
 //! Writing on FAT12/16/32 volumes, checked by reading back and by `fsck_msdos -n`.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod common;
 
 use cardea_fat::{

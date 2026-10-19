@@ -6,6 +6,10 @@
 //! EBR) and whose second entry links to the next EBR (relative to the start of the outermost
 //! extended partition).
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 
 use crate::{

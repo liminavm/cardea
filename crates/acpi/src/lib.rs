@@ -145,6 +145,11 @@ pub fn bgrt(image: u64, x: u32, y: u32) -> [u8; BGRT_SIZE] {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     extern crate std;
 

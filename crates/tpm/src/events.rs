@@ -6,6 +6,10 @@
 //! builders cite the edk2 function whose output they reproduce). `UINTN` is 8 bytes: this is a
 //! 64-bit firmware.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 
 pub const EV_PREBOOT_CERT: u32 = 0x0000_0000;
@@ -314,6 +318,11 @@ pub fn startup_locality(locality: u8) -> [u8; 17] {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     use super::*;
 

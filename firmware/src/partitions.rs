@@ -5,6 +5,11 @@
 //! what order (GPT, then El Torito, then MBR, as edk2's PartitionDxe), is `cardea_partition`'s;
 //! this module publishes what it found.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;

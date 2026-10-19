@@ -6,6 +6,7 @@ members = [
     "crates/bootmgr",
     "crates/bounds",
     "crates/devpath",
+    "crates/fallible",
     "crates/fat",
     "crates/handles",
     "crates/gfx",
@@ -26,6 +27,7 @@ default-members = [
     "crates/bootmgr",
     "crates/bounds",
     "crates/devpath",
+    "crates/fallible",
     "crates/fat",
     "crates/handles",
     "crates/gfx",
@@ -52,6 +54,7 @@ cardea-blockdev = { path = "crates/blockdev" }
 cardea-bootmgr = { path = "crates/bootmgr" }
 cardea-bounds = { path = "crates/bounds" }
 cardea-devpath = { path = "crates/devpath" }
+cardea-fallible = { path = "crates/fallible" }
 cardea-handles = { path = "crates/handles" }
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }

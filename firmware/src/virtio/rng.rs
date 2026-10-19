@@ -4,6 +4,10 @@
 //! virtio-rng (virtio 1.2 §5.4) as EFI_RNG_PROTOCOL's raw algorithm: the kernel's EFI stub seeds
 //! KASLR and the RNG from it.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::ptr::null_mut;

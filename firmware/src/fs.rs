@@ -4,6 +4,11 @@
 //! Simple file systems: FAT volumes on block devices, as EFI_SIMPLE_FILE_SYSTEM_PROTOCOL and
 //! EFI_FILE_PROTOCOL (UEFI 2.10 §13.4, §13.5), with cardea-fat.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;

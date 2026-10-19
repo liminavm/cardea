@@ -4,6 +4,10 @@
 //! The graphical text console on the GOP display: a [`TextSink`] that draws cells with
 //! cardea-gfx's font and palette, in the text modes cardea-gfx lays out for the screen size.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 

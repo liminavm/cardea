@@ -14,6 +14,10 @@
 //! "superfloppy" boot sector is not misread as one); an unreadable EBR ends its chain and keeps
 //! the primaries.
 
+#![expect(
+    clippy::disallowed_macros,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 #![no_std]
 
 extern crate alloc;
@@ -456,6 +460,11 @@ mod proofs {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     use super::*;
     use alloc::format;

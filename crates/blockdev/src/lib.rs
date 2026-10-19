@@ -15,6 +15,11 @@
 //! looked up in the table's index of the addresses handed out ([`Devices::by_interface`]),
 //! never followed. Devices are never removed during a boot, so a key is a plain index.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 #![no_std]
 #![forbid(unsafe_code)]
 

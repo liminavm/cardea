@@ -11,6 +11,11 @@
 //! be re-pointed in one place. Metadata changes are written to the directory entry at once
 //! (through the cache), so the on-disk entry and the node never disagree for long.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};

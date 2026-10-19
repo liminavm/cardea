@@ -12,6 +12,11 @@
 //! The variables are the OS's to write, so every option is parsed as hostile bytes; the firmware
 //! is reached only through [`Platform`].
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 #![no_std]
 
 extern crate alloc;

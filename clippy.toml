@@ -1,0 +1,31 @@
+# A failed allocation through alloc's infallible API halts the firmware, and an image can make
+# any allocation fail. Code an image's calls reach allocates through cardea-fallible and answers
+# OUT_OF_RESOURCES; code that runs only before any image carries an `expect` saying so.
+disallowed-methods = [
+    { path = "alloc::vec::Vec::push", reason = "fallible: TryVec::try_push" },
+    { path = "alloc::vec::Vec::insert", reason = "fallible: TryVec::try_insert" },
+    { path = "alloc::vec::Vec::extend_from_slice", reason = "fallible: TryVec::try_extend_from_slice" },
+    { path = "alloc::vec::Vec::extend_from_within", reason = "fallible: reserve first" },
+    { path = "alloc::vec::Vec::resize", reason = "fallible: TryVec::try_resize" },
+    { path = "alloc::vec::Vec::append", reason = "fallible: reserve first" },
+    { path = "alloc::vec::Vec::reserve", reason = "fallible: try_reserve" },
+    { path = "alloc::vec::Vec::reserve_exact", reason = "fallible: try_reserve_exact" },
+    { path = "alloc::vec::Vec::with_capacity", reason = "fallible: try_reserve_exact" },
+    { path = "alloc::collections::VecDeque::push_back", reason = "fallible: try_push_back" },
+    { path = "alloc::collections::VecDeque::push_front", reason = "fallible: try_reserve first" },
+    { path = "alloc::collections::VecDeque::with_capacity", reason = "fallible: try_reserve" },
+    { path = "alloc::collections::BTreeMap::insert", reason = "allocates a node with no fallible form" },
+    { path = "alloc::string::String::push", reason = "fallible: try_reserve first" },
+    { path = "alloc::string::String::push_str", reason = "fallible: try_reserve first" },
+    { path = "alloc::string::String::with_capacity", reason = "fallible: try_reserve_exact" },
+    { path = "alloc::string::String::from_utf16_lossy", reason = "allocates with no fallible form" },
+    { path = "alloc::string::ToString::to_string", reason = "fallible: try_format!" },
+    { path = "alloc::borrow::ToOwned::to_owned", reason = "fallible: try_to_vec" },
+    { path = "slice::to_vec", reason = "fallible: try_to_vec" },
+    { path = "core::iter::Extend::extend", reason = "fallible: TryVec::try_extend" },
+    { path = "alloc::boxed::Box::new", reason = "fallible: mem::try_box" },
+]
+disallowed-macros = [
+    { path = "alloc::vec", reason = "fallible: try_vec / try_to_vec" },
+    { path = "alloc::format", reason = "fallible: try_format!" },
+]

@@ -5,6 +5,10 @@
 //! Platform TPM Profile's FIFO state machine) and a delay that only counts. The crate's own
 //! tests and the fuzz targets drive the TIS driver through them.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 
 use crate::tis::{Delay, Mmio, access, reg, sts};

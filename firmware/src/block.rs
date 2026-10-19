@@ -7,6 +7,10 @@
 //! An image's `This` is looked up in the table's index of the interfaces handed out, never
 //! followed; `BlockIo->Media` is a copy written when the device is installed, never read back.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::ptr::null_mut;

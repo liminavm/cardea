@@ -25,6 +25,11 @@
 //! skipped; OutputString still reports them through [`Output::UnknownGlyph`]
 //! (`EFI_WARN_UNKNOWN_GLYPH`).
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -524,6 +529,11 @@ impl TextConsole {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     use super::*;
     use crate::framebuffer::LinearFramebuffer;

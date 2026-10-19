@@ -462,6 +462,11 @@ fn parse_pcr_banks(p: &[u8]) -> Option<PcrBanks> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     use super::*;
     use alloc::vec;

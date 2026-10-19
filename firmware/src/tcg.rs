@@ -10,6 +10,10 @@
 //! variable store, the protocol's entry points (pointers in, slices and an `EFI_STATUS` out) and
 //! the events that drive the phases.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null_mut};

@@ -4,6 +4,11 @@
 //! Test support: in-memory and file-backed devices that count requests, a small FAT
 //! formatter, and the macOS `newfs_msdos` / `fsck_msdos` oracles when present.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 #![allow(dead_code)]
 
 use std::os::unix::fs::FileExt;

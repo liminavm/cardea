@@ -13,6 +13,10 @@
 //! so a stale key never names anything again. Interface pointers and notification contexts are
 //! the image's, stored and compared, never dereferenced.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 #![no_std]
 #![forbid(unsafe_code)]
 

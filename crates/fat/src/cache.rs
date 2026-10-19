@@ -9,6 +9,11 @@
 //! The direct path stays coherent with the cache: a direct read is patched with any cached
 //! (possibly dirty) pages it covers, and a direct write refreshes the cached copies it covers.
 
+#![expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -350,6 +355,11 @@ impl Cache {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     use super::*;
 

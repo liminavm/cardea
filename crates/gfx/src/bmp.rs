@@ -13,6 +13,10 @@
 //! firmware must also publish the untouched BMP through BGRT. Every offset and size is
 //! checked against the buffer before use, so a hostile file yields an error, not a panic.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 
 use crate::framebuffer::{Damage, Framebuffer, Pixel, Rect};
@@ -298,6 +302,11 @@ mod proofs {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "test code: allocation failure is not what it tests"
+)]
 pub(crate) mod tests {
     use super::*;
     use crate::framebuffer::LinearFramebuffer;

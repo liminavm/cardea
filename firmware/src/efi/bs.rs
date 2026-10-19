@@ -6,6 +6,10 @@
 //! module answers with its own error, and the tables at the top turn them into what the
 //! specification says.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;

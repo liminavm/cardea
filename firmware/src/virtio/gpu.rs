@@ -10,6 +10,10 @@
 //!
 //! It never sends GET_EDID: the host takes the first one as the OS driver having arrived.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;

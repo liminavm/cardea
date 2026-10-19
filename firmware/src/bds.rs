@@ -4,6 +4,10 @@
 //! The boot manager: `cardea-bootmgr`'s policy over the firmware's variables, devices, file
 //! systems and image services.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+)]
 use alloc::vec::Vec;
 use core::fmt;
 use core::ptr::null_mut;
