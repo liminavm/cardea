@@ -301,6 +301,13 @@ pub unsafe extern "efiapi" fn start_image(
     // and `cardea_exit_image` land here, and nothing is allocated to start an image.
     let mut jump = JumpBuffer([0; 21]);
     let jump_ptr: *mut JumpBuffer = &mut jump;
+    // SAFETY: the caller's optional out-parameters (abi contract), checked before the image
+    // runs and written after it returns.
+    let (Ok(exit_size), Ok(exit_data)) = (unsafe { Out::optional(exit_size) }, unsafe {
+        Out::optional(exit_data)
+    }) else {
+        return Status::INVALID_PARAMETER;
+    };
     let entry = IMAGES.with(|v| {
         let i = v.iter_mut().find(|i| i.handle == handle)?;
         if i.state != State::Loaded {
@@ -338,12 +345,10 @@ pub unsafe extern "efiapi" fn start_image(
             .map(|i| (i.exit_data, i.subsystem))
             .unwrap_or(((0, null_mut()), 10))
     });
-    // SAFETY: the caller's optional out-parameters (abi contract).
-    if let Some(mut s) = unsafe { Out::new(exit_size) } {
+    if let Some(mut s) = exit_size {
         s.set(data.0);
     }
-    // SAFETY: as above.
-    if let Some(mut d) = unsafe { Out::new(exit_data) } {
+    if let Some(mut d) = exit_data {
         d.set(data.1);
     }
     // An application is unloaded when it returns; a driver that succeeded stays resident.

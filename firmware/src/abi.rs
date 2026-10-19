@@ -148,10 +148,34 @@ impl<'a, T> Out<'a, T> {
         })
     }
 
+    /// An optional out-parameter: None when `p` is null, which the caller passes to say it does
+    /// not want the value. A misaligned `p` is not an absent one: it is refused, as a required
+    /// one is.
+    ///
+    /// # Safety
+    /// As for [`Out::new`].
+    pub unsafe fn optional(p: *mut T) -> Result<Option<Self>, Misaligned> {
+        if p.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: the function's contract.
+        unsafe { Out::new(p) }.map(Some).ok_or(Misaligned)
+    }
+
     pub fn set(&mut self, v: T) {
         // SAFETY: `new`'s contract: `p` is usable and writable for `'a`. The old value is not
         // dropped: it is the caller's, possibly uninitialised.
         unsafe { self.p.write(v) }
+    }
+}
+
+/// An optional pointer the caller passed misaligned for its type.
+#[derive(Debug)]
+pub struct Misaligned;
+
+impl From<Misaligned> for Status {
+    fn from(_: Misaligned) -> Status {
+        Status::INVALID_PARAMETER
     }
 }
 

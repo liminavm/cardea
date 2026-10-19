@@ -218,8 +218,9 @@ unsafe extern "efiapi" fn get_time(
     time: *mut efi::Time,
     caps: *mut efi::TimeCapabilities,
 ) -> Status {
-    // SAFETY: the caller's out-parameter (abi contract).
-    let Some(mut time) = (unsafe { Out::new(time) }) else {
+    // SAFETY: the caller's out-parameters, the second optional (abi contract).
+    let (Some(mut time), Ok(caps)) = (unsafe { Out::new(time) }, unsafe { Out::optional(caps) })
+    else {
         return Status::INVALID_PARAMETER;
     };
     let t = match clock() {
@@ -227,8 +228,7 @@ unsafe extern "efiapi" fn get_time(
         Err(e) => return e.into(),
     };
     time.set(to_efi(t));
-    // SAFETY: the caller's optional out-parameter (abi contract).
-    if let Some(mut caps) = unsafe { Out::new(caps) } {
+    if let Some(mut caps) = caps {
         caps.set(efi::TimeCapabilities {
             resolution: 1,
             accuracy: 50_000_000,
@@ -286,9 +286,12 @@ unsafe extern "efiapi" fn get_variable(
     let Some(name) = (unsafe { abi::str16(name, vars::MAX_NAME) }) else {
         return Status::INVALID_PARAMETER;
     };
-    // SAFETY: the caller's GUID and in/out size (abi contract).
-    let (Some(guid), Some(mut size)) = (unsafe { abi::read(guid) }, unsafe { InOut::new(size) })
-    else {
+    // SAFETY: the caller's GUID, in/out size and optional attributes (abi contract).
+    let (Some(guid), Some(mut size), Ok(attrs)) = (
+        unsafe { abi::read(guid) },
+        unsafe { InOut::new(size) },
+        unsafe { Out::optional(attrs) },
+    ) else {
         return Status::INVALID_PARAMETER;
     };
     if name.is_empty() {
@@ -304,8 +307,7 @@ unsafe extern "efiapi" fn get_variable(
     };
     size.set(len);
     // The attributes come back with BUFFER_TOO_SMALL too (UEFI 2.10 §8.2.1).
-    // SAFETY: the caller's optional out-parameter (abi contract).
-    if let Some(mut attrs) = unsafe { Out::new(attrs) } {
+    if let Some(mut attrs) = attrs {
         attrs.set(a);
     }
     if len > have {

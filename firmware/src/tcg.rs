@@ -108,19 +108,6 @@ impl From<Error> for Status {
     }
 }
 
-/// An optional out-parameter: None when the caller passed null, an error when it passed a
-/// pointer no `T` can be written through.
-///
-/// # Safety
-/// As [`Out::new`].
-unsafe fn optional_out<'a, T>(p: *mut T) -> Result<Option<Out<'a, T>>, ()> {
-    if p.is_null() {
-        return Ok(None);
-    }
-    // SAFETY: the function's contract.
-    unsafe { Out::new(p) }.map(Some).ok_or(())
-}
-
 /// The variable store, as the measurements read it.
 struct FirmwareVars;
 
@@ -336,9 +323,9 @@ unsafe extern "efiapi" fn get_event_log(
     // SAFETY: the caller's optional out-parameters (abi contract).
     let outs = unsafe {
         (
-            optional_out(location),
-            optional_out(last),
-            optional_out(truncated),
+            Out::optional(location),
+            Out::optional(last),
+            Out::optional(truncated),
         )
     };
     let (false, Ok(location), Ok(last), Ok(truncated)) = (this.is_null(), outs.0, outs.1, outs.2)

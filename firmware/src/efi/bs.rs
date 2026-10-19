@@ -110,16 +110,19 @@ unsafe extern "efiapi" fn get_memory_map(
     desc_size: *mut usize,
     desc_version: *mut u32,
 ) -> Status {
-    // SAFETY: the caller's in/out size (abi contract).
-    let Some(mut size) = (unsafe { InOut::new(size) }) else {
+    // SAFETY: the caller's in/out size and optional out-parameters (abi contract).
+    let (Some(mut size), Ok(key), Ok(desc_size), Ok(desc_version)) = (
+        unsafe { InOut::new(size) },
+        unsafe { Out::optional(key) },
+        unsafe { Out::optional(desc_size) },
+        unsafe { Out::optional(desc_version) },
+    ) else {
         return Status::INVALID_PARAMETER;
     };
-    // SAFETY: the caller's optional out-parameters (abi contract).
-    if let Some(mut d) = unsafe { Out::new(desc_size) } {
+    if let Some(mut d) = desc_size {
         d.set(DESCRIPTOR_SIZE);
     }
-    // SAFETY: as above.
-    if let Some(mut v) = unsafe { Out::new(desc_version) } {
+    if let Some(mut v) = desc_version {
         v.set(efi::MEMORY_DESCRIPTOR_VERSION);
     }
     mem::MEMORY.with(|m| {
@@ -143,8 +146,7 @@ unsafe extern "efiapi" fn get_memory_map(
         {
             write_descriptor(d, r);
         }
-        // SAFETY: the caller's optional out-parameter (abi contract).
-        if let Some(mut k) = unsafe { Out::new(key) } {
+        if let Some(mut k) = key {
             k.set(m.map.key);
         }
         Status::SUCCESS
@@ -232,11 +234,12 @@ unsafe extern "efiapi" fn wait_for_event(n: usize, list: *mut Event, index: *mut
     // The count is the caller's word, bounded only by what a slice can span; the events are
     // read in place, never copied.
     // SAFETY: the caller's event array of `n` entries (abi contract).
-    let (Some(evs), false) = (unsafe { abi::slice(list, n) }, n == 0) else {
+    // SAFETY: as above, for the optional index.
+    let (Some(evs), false, Ok(mut index)) = (unsafe { abi::slice(list, n) }, n == 0, unsafe {
+        Out::optional(index)
+    }) else {
         return Status::INVALID_PARAMETER;
     };
-    // SAFETY: the caller's optional out-parameter (abi contract).
-    let mut index = unsafe { Out::new(index) };
     let (i, s) = match events::wait(evs) {
         Ok(i) => (i, Status::SUCCESS),
         // The index names the event that could not be waited on (edk2's CoreWaitForEvent).
