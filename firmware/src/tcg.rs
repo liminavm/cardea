@@ -108,6 +108,7 @@ impl From<Error> for Status {
             tcg2::Status::VolumeFull => Status::VOLUME_FULL,
             tcg2::Status::Unsupported => Status::UNSUPPORTED,
             tcg2::Status::BufferTooSmall => Status::BUFFER_TOO_SMALL,
+            tcg2::Status::OutOfResources => Status::OUT_OF_RESOURCES,
         }
     }
 }

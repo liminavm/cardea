@@ -13,6 +13,7 @@
 
 use alloc::vec::Vec;
 
+use cardea_fallible::OutOfMemory;
 use cardea_pe::PeImage;
 
 use crate::command::Tpm;
@@ -47,6 +48,7 @@ pub enum Status {
     VolumeFull,
     Unsupported,
     BufferTooSmall,
+    OutOfResources,
 }
 
 /// Why a measurement or a service failed.
@@ -72,6 +74,8 @@ pub enum Tcg2Error<E> {
     Log(LogError),
     /// Boot services have ended: the TPM belongs to the OS.
     Exited,
+    /// An allocation failed (`EFI_OUT_OF_RESOURCES`): nothing was extended or logged.
+    OutOfMemory,
 }
 
 impl<E> Tcg2Error<E> {
@@ -82,6 +86,7 @@ impl<E> Tcg2Error<E> {
             Tcg2Error::Unsupported => Status::Unsupported,
             Tcg2Error::BufferTooSmall => Status::BufferTooSmall,
             Tcg2Error::LogFull => Status::VolumeFull,
+            Tcg2Error::OutOfMemory => Status::OutOfResources,
             Tcg2Error::OutOfOrder(_)
             | Tcg2Error::Tpm(_)
             | Tcg2Error::Log(_)
@@ -97,6 +102,12 @@ impl<E> From<MeasureError<TpmError<E>>> for Tcg2Error<E> {
             MeasureError::Log(LogError::Full) => Tcg2Error::LogFull,
             MeasureError::Log(e) => Tcg2Error::Log(e),
         }
+    }
+}
+
+impl<E> From<OutOfMemory> for Tcg2Error<E> {
+    fn from(_: OutOfMemory) -> Self {
+        Tcg2Error::OutOfMemory
     }
 }
 
@@ -324,6 +335,9 @@ impl<'a, T: Transport> MeasuredBoot<'a, T> {
         self.active_bitmap & !self.capability.active.bitmap()
     }
 
+    // The event data is built, and allocated, before `measure` or `measure_digests` is called;
+    // between the extend and the log nothing allocates (the log is the firmware's fixed
+    // buffer). An allocation failure therefore leaves both the PCR and the log as they were.
     fn measure(
         &mut self,
         pcr: PcrIndex,
@@ -369,7 +383,7 @@ impl<'a, T: Transport> MeasuredBoot<'a, T> {
         name: &[u16],
         data: &[u8],
     ) -> Result<(), Tcg2Error<T::Error>> {
-        let event = ev::uefi_variable_data(vendor, name, data);
+        let event = ev::uefi_variable_data(vendor, name, data)?;
         let hashed: &[u8] = if event_type == ev::EV_EFI_VARIABLE_BOOT {
             data
         } else {
@@ -396,7 +410,7 @@ impl<'a, T: Transport> MeasuredBoot<'a, T> {
         firmware_base: u64,
     ) -> Result<(), Tcg2Error<T::Error>> {
         self.expect(&[Phase::Platform])?;
-        let v = ev::crtm_version(version);
+        let v = ev::crtm_version(version)?;
         self.measure(PcrIndex::literal(0), ev::EV_S_CRTM_VERSION, &v, &v)?;
         let blob = ev::platform_firmware_blob(firmware_base, firmware.len() as u64);
         self.measure(
@@ -519,7 +533,10 @@ impl<'a, T: Transport> MeasuredBoot<'a, T> {
         if self.gpt_measured {
             return Ok(());
         }
-        let data = ev::gpt_event(header, entries).map_err(|_| Tcg2Error::Unsupported)?;
+        let data = ev::gpt_event(header, entries).map_err(|e| match e {
+            ev::GptError::OutOfMemory => Tcg2Error::OutOfMemory,
+            _ => Tcg2Error::Unsupported,
+        })?;
         self.measure(PcrIndex::literal(5), ev::EV_EFI_GPT_EVENT, &data, &data)?;
         self.gpt_measured = true;
         Ok(())
@@ -556,7 +573,7 @@ impl<'a, T: Transport> MeasuredBoot<'a, T> {
             file.len() as u64,
             pe.image_base(),
             path,
-        );
+        )?;
         self.measure_digests(pcr, event_type, &digests, &data)
     }
 

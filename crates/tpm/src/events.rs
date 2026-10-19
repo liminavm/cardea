@@ -6,11 +6,9 @@
 //! builders cite the edk2 function whose output they reproduce). `UINTN` is 8 bytes: this is a
 //! 64-bit firmware.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::vec::Vec;
+
+use cardea_fallible::{OutOfMemory, TryVec};
 
 pub const EV_PREBOOT_CERT: u32 = 0x0000_0000;
 pub const EV_POST_CODE: u32 = 0x0000_0001;
@@ -151,6 +149,13 @@ pub fn boot_option_name(n: u16) -> [u16; 8] {
     name
 }
 
+/// An empty buffer with room for `len` bytes, so that the event is built whole or not at all.
+fn buffer(len: usize) -> Result<Vec<u8>, OutOfMemory> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| OutOfMemory)?;
+    Ok(v)
+}
+
 /// `EV_SEPARATOR` data: a `u32` 0, or 1 for the error separator edk2 measures into PCRs 0-7
 /// when a resume from S3 had to fall back to `TPM2_Startup(CLEAR)`.
 pub const fn separator(error: bool) -> [u8; 4] {
@@ -160,14 +165,14 @@ pub const fn separator(error: bool) -> [u8; 4] {
 /// `EV_S_CRTM_VERSION` data: the firmware version string as UTF-16LE with its NUL
 /// (Tcg2Pei's `MeasureCRTMVersion` logs `StrSize (PcdFirmwareVersionString)`). An empty
 /// version is the two bytes of a NUL. A version that already ends in NUL is not given a second.
-pub fn crtm_version(version: &[u16]) -> Vec<u8> {
+pub fn crtm_version(version: &[u16]) -> Result<Vec<u8>, OutOfMemory> {
     let body = version.strip_suffix(&[0]).unwrap_or(version);
-    let mut v = Vec::with_capacity(2 * body.len() + 2);
+    let mut v = buffer(body.len().saturating_mul(2).saturating_add(2))?;
     for c in body {
-        v.extend_from_slice(&c.to_le_bytes());
+        v.try_extend_from_slice(&c.to_le_bytes())?;
     }
-    v.extend_from_slice(&[0, 0]);
-    v
+    v.try_extend_from_slice(&[0, 0])?;
+    Ok(v)
 }
 
 /// `UEFI_PLATFORM_FIRMWARE_BLOB`, for `EV_EFI_PLATFORM_FIRMWARE_BLOB` (Tcg2Pei's
@@ -183,14 +188,20 @@ pub fn platform_firmware_blob(base: u64, length: u64) -> [u8; 16] {
 /// description size, the description, base, length. edk2 describes a firmware volume as
 /// `"Fv(<FvName GUID>)"` with its NUL in a 41-byte field. `None` for a description over 255
 /// bytes.
-pub fn platform_firmware_blob2(description: &[u8], base: u64, length: u64) -> Option<Vec<u8>> {
-    let n = u8::try_from(description.len()).ok()?;
-    let mut v = Vec::with_capacity(1 + description.len() + 16);
-    v.push(n);
-    v.extend_from_slice(description);
-    v.extend_from_slice(&base.to_le_bytes());
-    v.extend_from_slice(&length.to_le_bytes());
-    Some(v)
+pub fn platform_firmware_blob2(
+    description: &[u8],
+    base: u64,
+    length: u64,
+) -> Result<Option<Vec<u8>>, OutOfMemory> {
+    let Ok(n) = u8::try_from(description.len()) else {
+        return Ok(None);
+    };
+    let mut v = buffer(1 + description.len() + 16)?;
+    v.try_push(n)?;
+    v.try_extend_from_slice(description)?;
+    v.try_extend_from_slice(&base.to_le_bytes())?;
+    v.try_extend_from_slice(&length.to_le_bytes())?;
+    Ok(Some(v))
 }
 
 /// `UEFI_VARIABLE_DATA` (Tcg2Dxe's `MeasureVariable`): vendor GUID, `u64` name length in
@@ -203,17 +214,26 @@ pub fn platform_firmware_blob2(description: &[u8], base: u64, length: u64) -> Op
 /// - `EV_EFI_VARIABLE_AUTHORITY` (PCR 7): the data is the `EFI_SIGNATURE_DATA` that
 ///   authorized an image, named after the database it came from (`db`), digest of the whole
 ///   structure (edk2's `DxeImageVerificationLib`, `MeasureVariable` with the certificate).
-pub fn uefi_variable_data(vendor: &Guid, name: &[u16], data: &[u8]) -> Vec<u8> {
+pub fn uefi_variable_data(
+    vendor: &Guid,
+    name: &[u16],
+    data: &[u8],
+) -> Result<Vec<u8>, OutOfMemory> {
     let name = name.strip_suffix(&[0]).unwrap_or(name);
-    let mut v = Vec::with_capacity(32 + 2 * name.len() + data.len());
-    v.extend_from_slice(&vendor.0);
-    v.extend_from_slice(&(name.len() as u64).to_le_bytes());
-    v.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    let mut v = buffer(
+        name.len()
+            .saturating_mul(2)
+            .saturating_add(data.len())
+            .saturating_add(32),
+    )?;
+    v.try_extend_from_slice(&vendor.0)?;
+    v.try_extend_from_slice(&(name.len() as u64).to_le_bytes())?;
+    v.try_extend_from_slice(&(data.len() as u64).to_le_bytes())?;
     for c in name {
-        v.extend_from_slice(&c.to_le_bytes());
+        v.try_extend_from_slice(&c.to_le_bytes())?;
     }
-    v.extend_from_slice(data);
-    v
+    v.try_extend_from_slice(data)?;
+    Ok(v)
 }
 
 /// `UEFI_IMAGE_LOAD_EVENT`, for `EV_EFI_BOOT_SERVICES_APPLICATION` (PCR 4),
@@ -231,14 +251,14 @@ pub fn image_load_event(
     length: u64,
     link_time_address: u64,
     device_path: &[u8],
-) -> Vec<u8> {
-    let mut v = Vec::with_capacity(32 + device_path.len());
-    v.extend_from_slice(&location.to_le_bytes());
-    v.extend_from_slice(&length.to_le_bytes());
-    v.extend_from_slice(&link_time_address.to_le_bytes());
-    v.extend_from_slice(&(device_path.len() as u64).to_le_bytes());
-    v.extend_from_slice(device_path);
-    v
+) -> Result<Vec<u8>, OutOfMemory> {
+    let mut v = buffer(device_path.len().saturating_add(32))?;
+    v.try_extend_from_slice(&location.to_le_bytes())?;
+    v.try_extend_from_slice(&length.to_le_bytes())?;
+    v.try_extend_from_slice(&link_time_address.to_le_bytes())?;
+    v.try_extend_from_slice(&(device_path.len() as u64).to_le_bytes())?;
+    v.try_extend_from_slice(device_path)?;
+    Ok(v)
 }
 
 /// The size of `EFI_PARTITION_TABLE_HEADER` (packed), which is what a GPT event copies.
@@ -253,6 +273,14 @@ pub enum GptError {
     BadEntrySize,
     /// The entry array is shorter than `NumberOfPartitionEntries * SizeOfPartitionEntry`.
     ShortEntries,
+    /// The event could not be allocated.
+    OutOfMemory,
+}
+
+impl From<OutOfMemory> for GptError {
+    fn from(_: OutOfMemory) -> GptError {
+        GptError::OutOfMemory
+    }
 }
 
 /// `UEFI_GPT_DATA`, for `EV_EFI_GPT_EVENT` (PCR 5; edk2's `Tcg2MeasureGptTable`): the first
@@ -269,15 +297,14 @@ pub fn gpt_event(header: &[u8], entries: &[u8]) -> Result<Vec<u8>, GptError> {
     }
     let total = count.checked_mul(size).ok_or(GptError::ShortEntries)?;
     let table = entries.get(..total).ok_or(GptError::ShortEntries)?;
-    let used: Vec<&[u8]> = table
-        .chunks_exact(size)
-        .filter(|e| e[..16] != Guid::ZERO.0)
-        .collect();
-    let mut v = Vec::with_capacity(GPT_HEADER_SIZE + 8 + used.len() * size);
-    v.extend_from_slice(header);
-    v.extend_from_slice(&(used.len() as u64).to_le_bytes());
-    for e in used {
-        v.extend_from_slice(e);
+    let used = || table.chunks_exact(size).filter(|e| e[..16] != Guid::ZERO.0);
+    let n = used().count();
+    // n * size is at most `total`, which fits.
+    let mut v = buffer(GPT_HEADER_SIZE + 8 + n * size)?;
+    v.try_extend_from_slice(header)?;
+    v.try_extend_from_slice(&(n as u64).to_le_bytes())?;
+    for e in used() {
+        v.try_extend_from_slice(e)?;
     }
     Ok(v)
 }
@@ -286,25 +313,39 @@ pub fn gpt_event(header: &[u8], entries: &[u8]) -> Result<Vec<u8>, GptError> {
 /// each table as an `EFI_CONFIGURATION_TABLE` (GUID, 8-byte pointer). edk2 logs one only on a
 /// server-class platform (the MP services' CPU locations) and when SMBIOS is measured; the
 /// digest is of the tables' contents, not of this structure.
-pub fn handoff_tables(tables: &[(Guid, u64)]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(8 + 24 * tables.len());
-    v.extend_from_slice(&(tables.len() as u64).to_le_bytes());
+pub fn handoff_tables(tables: &[(Guid, u64)]) -> Result<Vec<u8>, OutOfMemory> {
+    let mut v = buffer(handoff_tables_size(tables))?;
+    write_handoff_tables(&mut v, tables)?;
+    Ok(v)
+}
+
+fn handoff_tables_size(tables: &[(Guid, u64)]) -> usize {
+    tables.len().saturating_mul(24).saturating_add(8)
+}
+
+fn write_handoff_tables(v: &mut Vec<u8>, tables: &[(Guid, u64)]) -> Result<(), OutOfMemory> {
+    v.try_extend_from_slice(&(tables.len() as u64).to_le_bytes())?;
     for (g, p) in tables {
-        v.extend_from_slice(&g.0);
-        v.extend_from_slice(&p.to_le_bytes());
+        v.try_extend_from_slice(&g.0)?;
+        v.try_extend_from_slice(&p.to_le_bytes())?;
     }
-    v
+    Ok(())
 }
 
 /// `UEFI_HANDOFF_TABLE_POINTERS2`, for `EV_EFI_HANDOFF_TABLES2`: a one-byte description size,
 /// the description, then [`handoff_tables`]. `None` for a description over 255 bytes.
-pub fn handoff_tables2(description: &[u8], tables: &[(Guid, u64)]) -> Option<Vec<u8>> {
-    let n = u8::try_from(description.len()).ok()?;
-    let mut v = Vec::with_capacity(1 + description.len() + 8 + 24 * tables.len());
-    v.push(n);
-    v.extend_from_slice(description);
-    v.extend_from_slice(&handoff_tables(tables));
-    Some(v)
+pub fn handoff_tables2(
+    description: &[u8],
+    tables: &[(Guid, u64)],
+) -> Result<Option<Vec<u8>>, OutOfMemory> {
+    let Ok(n) = u8::try_from(description.len()) else {
+        return Ok(None);
+    };
+    let mut v = buffer(handoff_tables_size(tables).saturating_add(1 + description.len()))?;
+    v.try_push(n)?;
+    v.try_extend_from_slice(description)?;
+    write_handoff_tables(&mut v, tables)?;
+    Ok(Some(v))
 }
 
 /// The `EV_NO_ACTION` StartupLocality event's data (PFP §10.4.5.3), logged right after the
@@ -346,7 +387,7 @@ mod tests {
     #[test]
     fn variable_data_matches_tcg2dxe() {
         // SecureBoot absent: GUID, name length 10, data length 0, "SecureBoot", no data.
-        let v = uefi_variable_data(&EFI_GLOBAL_VARIABLE, &var::SECURE_BOOT, &[]);
+        let v = uefi_variable_data(&EFI_GLOBAL_VARIABLE, &var::SECURE_BOOT, &[]).unwrap();
         assert_eq!(v.len(), 16 + 8 + 8 + 20);
         assert_eq!(v[16..24], 10u64.to_le_bytes());
         assert_eq!(v[24..32], 0u64.to_le_bytes());
@@ -354,7 +395,7 @@ mod tests {
         // A trailing NUL in the name is not part of it.
         let mut with_nul = var::DB.to_vec();
         with_nul.push(0);
-        let v2 = uefi_variable_data(&EFI_IMAGE_SECURITY_DATABASE, &with_nul, &[1, 2]);
+        let v2 = uefi_variable_data(&EFI_IMAGE_SECURITY_DATABASE, &with_nul, &[1, 2]).unwrap();
         assert_eq!(v2.len(), 16 + 8 + 8 + 4 + 2);
         assert_eq!(v2[16..24], 2u64.to_le_bytes());
         assert_eq!(v2[36..], [1, 2]);
@@ -362,18 +403,18 @@ mod tests {
 
     #[test]
     fn crtm_version_carries_its_nul() {
-        assert_eq!(crtm_version(&[]), [0, 0]);
+        assert_eq!(crtm_version(&[]).unwrap(), [0, 0]);
         assert_eq!(
-            crtm_version(&utf16(b"1.0")),
+            crtm_version(&utf16(b"1.0")).unwrap(),
             [b'1', 0, b'.', 0, b'0', 0, 0, 0]
         );
-        assert_eq!(crtm_version(&[b'1' as u16, 0]), [b'1', 0, 0, 0]);
+        assert_eq!(crtm_version(&[b'1' as u16, 0]).unwrap(), [b'1', 0, 0, 0]);
     }
 
     #[test]
     fn image_load_event_layout() {
         let dp = [0x7F, 0xFF, 4, 0];
-        let v = image_load_event(0x1000, 0x2000, 0x1_0000_0000, &dp);
+        let v = image_load_event(0x1000, 0x2000, 0x1_0000_0000, &dp).unwrap();
         assert_eq!(v.len(), 36);
         assert_eq!(v[..8], 0x1000u64.to_le_bytes());
         assert_eq!(v[8..16], 0x2000u64.to_le_bytes());
@@ -412,21 +453,30 @@ mod tests {
         assert!(gpt_event(&header, &entries).is_err());
     }
 
+    /// An event too large to allocate is an error, both when its size cannot be a layout and
+    /// when the allocator returns null, as the firmware's does once memory is exhausted.
+    #[test]
+    fn an_allocation_failure_is_an_error() {
+        assert_eq!(buffer(usize::MAX), Err(OutOfMemory));
+        assert_eq!(buffer(isize::MAX as usize), Err(OutOfMemory));
+        assert_eq!(buffer(16).unwrap().capacity(), 16);
+    }
+
     #[test]
     fn firmware_blobs_and_handoff_tables() {
         let b = platform_firmware_blob(0x1000, 0x20_0000);
         assert_eq!(b[..8], 0x1000u64.to_le_bytes());
         assert_eq!(b[8..], 0x20_0000u64.to_le_bytes());
-        let b2 = platform_firmware_blob2(b"Fv(x)\0", 1, 2).unwrap();
+        let b2 = platform_firmware_blob2(b"Fv(x)\0", 1, 2).unwrap().unwrap();
         assert_eq!(b2[0], 6);
         assert_eq!(b2.len(), 1 + 6 + 16);
-        assert!(platform_firmware_blob2(&[0; 256], 0, 0).is_none());
-        let h = handoff_tables(&[(EFI_GLOBAL_VARIABLE, 0x1234)]);
+        assert!(platform_firmware_blob2(&[0; 256], 0, 0).unwrap().is_none());
+        let h = handoff_tables(&[(EFI_GLOBAL_VARIABLE, 0x1234)]).unwrap();
         assert_eq!(h.len(), 8 + 24);
         assert_eq!(h[..8], 1u64.to_le_bytes());
         assert_eq!(h[24..], 0x1234u64.to_le_bytes());
         assert_eq!(
-            handoff_tables2(b"SMBIOS", &[]).unwrap()[..7],
+            handoff_tables2(b"SMBIOS", &[]).unwrap().unwrap()[..7],
             *b"\x06SMBIOS"
         );
     }

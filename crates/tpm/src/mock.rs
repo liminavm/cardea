@@ -7,7 +7,7 @@
 
 #![expect(
     clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+    reason = "test support: a mock TPM behind the `mock` feature, never in the firmware"
 )]
 use alloc::vec::Vec;
 
