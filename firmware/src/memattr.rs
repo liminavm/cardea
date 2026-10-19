@@ -8,6 +8,10 @@
 //! keeps them until its owner changes them or frees it: freed pages lose theirs, so the firmware
 //! never hands out memory that faults. Statuses follow edk2's `ArmPkg` CpuDxe: anything but RAM
 //! is UNSUPPORTED, and a Get over pages that differ is NO_MAPPING.
+//!
+//! The firmware's own runtime memory is described to the OS in the EFI_MEMORY_ATTRIBUTES_TABLE
+//! (UEFI 2.10 §4.6.4), from which Linux maps runtime code read-only and runtime data
+//! execute-never (`drivers/firmware/efi/memattr.c`).
 
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -17,7 +21,8 @@ use r_efi::efi::{self, Handle, PhysicalAddress, Status};
 use r_efi::protocols::memory_attribute as ma;
 
 use crate::abi::Out;
-use crate::efi::handles;
+use crate::efi::bs::DESCRIPTOR_SIZE;
+use crate::efi::{handles, tables};
 use crate::sync::Global;
 use crate::{arch, mem};
 
@@ -193,5 +198,75 @@ pub fn released(start: u64, pages: u64) {
     {
         crate::debug!("cardea: keeping {pages} freed page(s) at {start:#x}: their attributes stay");
         let _ = mem::allocate_pages(efi::ALLOCATE_ADDRESS, efi::BOOT_SERVICES_DATA, pages, start);
+    }
+}
+
+/// The table installed last, freed when a later one replaces it.
+static TABLE: Global<Option<*mut u8>> = Global::new(None);
+
+const HEADER: usize = 16;
+
+/// The attributes the table gives a region of the memory map, if it describes it: every runtime
+/// region, code read-only (and so executable), data execute-never.
+fn table_attributes(r: &cardea_memmap::Region) -> Option<u64> {
+    if r.attrs & efi::MEMORY_RUNTIME == 0 {
+        return None;
+    }
+    match r.kind {
+        efi::RUNTIME_SERVICES_CODE => Some(efi::MEMORY_RUNTIME | efi::MEMORY_RO),
+        efi::RUNTIME_SERVICES_DATA => Some(efi::MEMORY_RUNTIME | efi::MEMORY_XP),
+        _ => None,
+    }
+}
+
+/// Install a memory attributes table describing the map as it is now: at ReadyToBoot, after the
+/// firmware's own runtime memory is laid out. Without memory for it the OS gets the previous
+/// one, or none; it then maps runtime memory by type alone.
+pub fn install_table() {
+    let count = mem::MEMORY.with(|m| {
+        m.map
+            .regions()
+            .iter()
+            .filter(|r| table_attributes(r).is_some())
+            .count()
+    });
+    let size = HEADER + count * DESCRIPTOR_SIZE;
+    let Ok(p) = mem::allocate_pool(efi::BOOT_SERVICES_DATA, size) else {
+        crate::debug!("cardea: no memory for the memory attributes table");
+        return;
+    };
+    // SAFETY: `size` bytes just allocated from the pool, owned here until installed.
+    let buf = unsafe { core::slice::from_raw_parts_mut(p, size) };
+    buf.fill(0);
+    // A pool allocation adds no runtime region, so the count still holds; `take` keeps it so.
+    let n = mem::MEMORY.with(|m| {
+        let mut n = 0;
+        for (r, a) in m
+            .map
+            .regions()
+            .iter()
+            .filter_map(|r| table_attributes(r).map(|a| (r, a)))
+            .take(count)
+        {
+            let d = &mut buf[HEADER + n * DESCRIPTOR_SIZE..][..DESCRIPTOR_SIZE];
+            d[0..4].copy_from_slice(&r.kind.to_le_bytes());
+            d[8..16].copy_from_slice(&r.start().to_le_bytes());
+            d[24..32].copy_from_slice(&r.pages().to_le_bytes());
+            d[32..40].copy_from_slice(&a.to_le_bytes());
+            n += 1;
+        }
+        n
+    });
+    buf[0..4].copy_from_slice(&efi::MEMORY_ATTRIBUTES_TABLE_VERSION.to_le_bytes());
+    buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+    buf[8..12].copy_from_slice(&(DESCRIPTOR_SIZE as u32).to_le_bytes());
+    if tables::install_config_table(efi::MEMORY_ATTRIBUTES_TABLE_GUID, p as *mut c_void)
+        != Status::SUCCESS
+    {
+        let _ = mem::free_pool(p);
+        return;
+    }
+    if let Some(old) = TABLE.with(|t| t.replace(p)) {
+        let _ = mem::free_pool(old);
     }
 }

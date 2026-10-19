@@ -71,6 +71,7 @@ fn launch(path: &DevicePath, options: &[u8], description: &str) -> Status {
     // ReadyToBoot comes before the image is loaded (edk2's EfiBootManagerBoot): its
     // measurements precede the image's in PCR 4, and the GPT's in PCR 5.
     tcg::ready_to_boot();
+    crate::memattr::install_table();
     events::signal_group(&efi::EVENT_GROUP_READY_TO_BOOT);
     events::signal_group(&efi::EVENT_GROUP_AFTER_READY_TO_BOOT);
     let handle = match image::load_from_path(image::firmware_handle(), path.as_bytes()) {

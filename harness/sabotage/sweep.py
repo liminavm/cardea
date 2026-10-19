@@ -37,6 +37,13 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'the memory attributes table may leave runtime code writable',
+        'firmware/src/memattr.rs',
+        'efi::RUNTIME_SERVICES_CODE => Some(efi::MEMORY_RUNTIME | efi::MEMORY_RO),',
+        'efi::RUNTIME_SERVICES_CODE => Some(efi::MEMORY_RUNTIME),',
+        'hostile:the_memory_attributes_table_describes_runtime_memory',
+    ),
+    (
         'a memory attribute change may leave the entries as they were',
         'crates/mmu/src/lib.rs',
         '                t.table(leaf.table)[leaf.index] = new;\n',

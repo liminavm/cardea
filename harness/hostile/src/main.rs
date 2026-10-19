@@ -832,6 +832,99 @@ fn starved_memory_attributes_survive() -> Result<(), &'static str> {
     }
 }
 
+/// A descriptor of the memory map or the memory attributes table: (type, start, pages,
+/// attributes), read from its bytes.
+fn descriptor(bytes: &[u8]) -> (u32, u64, u64, u64) {
+    let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap_or([0; 8]));
+    (
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])),
+        u64_at(8),
+        u64_at(24),
+        u64_at(32),
+    )
+}
+
+fn runtime(kind: u32, attrs: u64) -> bool {
+    attrs & efi::MEMORY_RUNTIME != 0
+        && (kind == efi::RUNTIME_SERVICES_CODE || kind == efi::RUNTIME_SERVICES_DATA)
+}
+
+/// The EFI_MEMORY_ATTRIBUTES_TABLE describes every runtime region of the memory map, each
+/// exactly, code read-only and data execute-never, in descriptors the OS accepts
+/// (Linux's `efi_memattr_init` and `entry_is_valid`).
+fn the_memory_attributes_table_describes_runtime_memory() -> Result<(), &'static str> {
+    let st = st();
+    // SAFETY: the firmware's configuration table, `number_of_table_entries` long.
+    let tables =
+        unsafe { core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries) };
+    let table = tables
+        .iter()
+        .find(|t| t.vendor_guid == efi::MEMORY_ATTRIBUTES_TABLE_GUID)
+        .ok_or("no memory attributes table")?
+        .vendor_table as *const u8;
+    // SAFETY: the table's 16-byte header.
+    let header = unsafe { core::slice::from_raw_parts(table, 16) };
+    let word = |o: usize| u32::from_le_bytes(header[o..o + 4].try_into().unwrap_or([0; 4]));
+    let (version, count, desc) = (word(0), word(4) as usize, word(8) as usize);
+
+    let mut map = [0u8; 32 * 1024];
+    let mut size = map.len();
+    let (mut key, mut map_desc, mut map_version) = (0usize, 0usize, 0u32);
+    // SAFETY: GetMemoryMap into a buffer of `size` bytes, with out-parameters.
+    let s = unsafe {
+        (bs().get_memory_map)(
+            &mut size,
+            map.as_mut_ptr().cast(),
+            &mut key,
+            &mut map_desc,
+            &mut map_version,
+        )
+    };
+    if s != Status::SUCCESS || map_desc < 40 {
+        return Err("GetMemoryMap failed");
+    }
+    if version != efi::MEMORY_ATTRIBUTES_TABLE_VERSION {
+        return Err("the table's version is not 2");
+    }
+    if desc < 40 || desc > map_desc {
+        return Err("the table's descriptors are not the map's size");
+    }
+    // SAFETY: the table's descriptors, `count` of `desc` bytes after the header.
+    let entries = unsafe { core::slice::from_raw_parts(table.add(16), count * desc) };
+    let regions = &map[..size];
+    let mut described = 0;
+    for e in entries.chunks_exact(desc) {
+        let (kind, start, pages, attrs) = descriptor(e);
+        let want = if kind == efi::RUNTIME_SERVICES_CODE {
+            efi::MEMORY_RUNTIME | efi::MEMORY_RO
+        } else {
+            efi::MEMORY_RUNTIME | efi::MEMORY_XP
+        };
+        if !runtime(kind, attrs) || attrs != want {
+            return Err("an entry is not runtime code read-only or runtime data execute-never");
+        }
+        let exact = regions.chunks_exact(map_desc).any(|r| {
+            let (rk, rs, rp, ra) = descriptor(r);
+            runtime(rk, ra) && rk == kind && rs == start && rp == pages
+        });
+        if !exact {
+            return Err("an entry is not exactly a runtime region of the memory map");
+        }
+        described += 1;
+    }
+    let runtime_regions = regions
+        .chunks_exact(map_desc)
+        .filter(|r| {
+            let (k, _, _, a) = descriptor(r);
+            runtime(k, a)
+        })
+        .count();
+    if described != runtime_regions {
+        return Err("a runtime region of the memory map is missing from the table");
+    }
+    Ok(())
+}
+
 const CASES: &[(&str, Case)] = &[
     (
         "a_closed_file_reaches_nothing",
@@ -886,6 +979,10 @@ const CASES: &[(&str, Case)] = &[
     (
         "starved_memory_attributes_survive",
         starved_memory_attributes_survive,
+    ),
+    (
+        "the_memory_attributes_table_describes_runtime_memory",
+        the_memory_attributes_table_describes_runtime_memory,
     ),
     // Last: a firmware that dies here leaves the cases before it reported.
     (
