@@ -23,6 +23,7 @@ boot manager → OS loader → runtime services.
 | `crates/tpm` | TPM 2.0 over TIS, and the TCG crypto-agile event log |
 | `crates/gfx` | Framebuffer text console, font, BMP decoding |
 | `harness/hostile` | A UEFI application that calls the firmware's services as a hostile image would |
+| `harness/fat-oom` | The FAT driver under an allocator that refuses the k-th and every later allocation |
 
 The libraries are `no_std` with `alloc` and are tested on the host: `cargo test`.
 

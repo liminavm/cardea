@@ -1,0 +1,13 @@
+[package]
+name = "cardea-fat-oom"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Its own workspace: it replaces the global allocator, which takes the unsafe code the main
+# workspace forbids.
+[workspace]
+
+[dependencies]
+cardea-fat = { path = "../../crates/fat" }
