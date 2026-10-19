@@ -10,11 +10,6 @@
 //! variable store, the protocol's entry points (pointers in, slices and an `EFI_STATUS` out) and
 //! the events that drive the phases.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
-
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null_mut};
@@ -25,6 +20,7 @@ use cardea_tpm::tis::{Delay, Mmio};
 use cardea_tpm::{MeasuredBoot, SpecIdParams, Tis, TisError, Tpm};
 use r_efi::efi::{self, Boolean, Guid, Handle, Status};
 
+use crate::abi::{self, InOut, Out};
 use crate::efi::{events, handles, tables};
 use crate::sync::Global;
 use crate::{arch, mem, mmio, println, vars};
@@ -96,15 +92,33 @@ fn with<R>(f: impl FnOnce(&mut Boot) -> R) -> Option<R> {
     TCG.with(|t| t.as_mut().map(f))
 }
 
+/// A refusal of the measured boot, as the firmware passes it on.
+pub struct Error(Tcg2Error<TisError>);
+
 /// The one place a refusal becomes an `EFI_STATUS`.
-fn status(e: &Tcg2Error<TisError>) -> Status {
-    match e.status() {
-        tcg2::Status::InvalidParameter => Status::INVALID_PARAMETER,
-        tcg2::Status::DeviceError => Status::DEVICE_ERROR,
-        tcg2::Status::VolumeFull => Status::VOLUME_FULL,
-        tcg2::Status::Unsupported => Status::UNSUPPORTED,
-        tcg2::Status::BufferTooSmall => Status::BUFFER_TOO_SMALL,
+impl From<Error> for Status {
+    fn from(Error(e): Error) -> Status {
+        match e.status() {
+            tcg2::Status::InvalidParameter => Status::INVALID_PARAMETER,
+            tcg2::Status::DeviceError => Status::DEVICE_ERROR,
+            tcg2::Status::VolumeFull => Status::VOLUME_FULL,
+            tcg2::Status::Unsupported => Status::UNSUPPORTED,
+            tcg2::Status::BufferTooSmall => Status::BUFFER_TOO_SMALL,
+        }
     }
+}
+
+/// An optional out-parameter: None when the caller passed null, an error when it passed a
+/// pointer no `T` can be written through.
+///
+/// # Safety
+/// As [`Out::new`].
+unsafe fn optional_out<'a, T>(p: *mut T) -> Result<Option<Out<'a, T>>, ()> {
+    if p.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the function's contract.
+    unsafe { Out::new(p) }.map(Some).ok_or(())
 }
 
 /// The variable store, as the measurements read it.
@@ -233,12 +247,12 @@ pub fn measure_gpt(header: &[u8], entries: &[u8]) {
 
 /// An image LoadImage is about to load: `file` as read and its full device path. An image that
 /// cannot be measured must not be loaded: the status LoadImage then fails with.
-pub fn measure_image(file: &[u8], path: &[u8]) -> Result<(), Status> {
+pub fn measure_image(file: &[u8], path: &[u8]) -> Result<(), Error> {
     match with(|t| t.measure_image(file, path)) {
         None | Some(Ok(())) => Ok(()),
         Some(Err(e)) => {
             println!("cardea: image not loaded, its measurement failed: {e}");
-            Err(status(&e))
+            Err(Error(e))
         }
     }
 }
@@ -289,22 +303,24 @@ static mut PROTOCOL: Protocol = Protocol {
 };
 
 unsafe extern "efiapi" fn get_capability(this: *mut Protocol, cap: *mut u8) -> Status {
-    if this.is_null() || cap.is_null() {
+    // SAFETY: the caller's EFI_TCG2_BOOT_SERVICE_CAPABILITY, whose first byte is its size
+    // (abi contract).
+    let (false, Some(mut size)) = (this.is_null(), unsafe { InOut::new(cap) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: `cap` is non-null and the caller's word for an EFI_TCG2_BOOT_SERVICE_CAPABILITY,
-    // whose first byte is its size.
-    let given = unsafe { *cap };
-    match with(|t| t.capability().to_bytes(given)) {
+    };
+    match with(|t| t.capability().to_bytes(size.get())) {
         None => Status::DEVICE_ERROR,
         Some(Err(needed)) => {
-            // SAFETY: as above.
-            unsafe { *cap = needed };
+            size.set(needed);
             Status::BUFFER_TOO_SMALL
         }
         Some(Ok((bytes, n))) => {
-            // SAFETY: the caller said its structure holds `given` bytes, and `n <= given`.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), cap, n) };
+            // SAFETY: the caller's structure, which its size byte says holds at least `n` bytes
+            // (abi contract).
+            let Some(out) = (unsafe { abi::slice_mut(cap, n) }) else {
+                return Status::INVALID_PARAMETER;
+            };
+            out.copy_from_slice(&bytes[..n]);
             Status::SUCCESS
         }
     }
@@ -317,9 +333,18 @@ unsafe extern "efiapi" fn get_event_log(
     last: *mut u64,
     truncated: *mut Boolean,
 ) -> Status {
-    if this.is_null() {
+    // SAFETY: the caller's optional out-parameters (abi contract).
+    let outs = unsafe {
+        (
+            optional_out(location),
+            optional_out(last),
+            optional_out(truncated),
+        )
+    };
+    let (false, Ok(location), Ok(last), Ok(truncated)) = (this.is_null(), outs.0, outs.1, outs.2)
+    else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let r = with(|t| {
         t.event_log(format).map(|i| {
             (
@@ -331,21 +356,17 @@ unsafe extern "efiapi" fn get_event_log(
     });
     let (base, last_off, trunc) = match r {
         None => return Status::DEVICE_ERROR,
-        Some(Err(e)) => return status(&e),
+        Some(Err(e)) => return Error(e).into(),
         Some(Ok(v)) => v,
     };
-    // SAFETY: each out pointer is written only when the caller gave one; they are the
-    // caller's word.
-    unsafe {
-        if !location.is_null() {
-            *location = base;
-        }
-        if !last.is_null() {
-            *last = base + last_off;
-        }
-        if !truncated.is_null() {
-            *truncated = trunc.into();
-        }
+    if let Some(mut o) = location {
+        o.set(base);
+    }
+    if let Some(mut o) = last {
+        o.set(base + last_off);
+    }
+    if let Some(mut o) = truncated {
+        o.set(trunc.into());
     }
     Status::SUCCESS
 }
@@ -357,26 +378,32 @@ unsafe extern "efiapi" fn hash_log_extend_event(
     len: u64,
     event: *const u8,
 ) -> Status {
-    if this.is_null() || event.is_null() {
+    // SAFETY: the caller's EFI_TCG2_EVENT, which starts with its size (abi contract).
+    let (false, Some(size)) = (this.is_null(), unsafe { abi::read(event as *const u32) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: `event` is non-null and the caller's word for an EFI_TCG2_EVENT, which starts
-    // with its size. Its header is read whatever that size says, as edk2 reads it, so the
-    // slice covers at least the header.
-    let size = unsafe { core::ptr::read_unaligned(event as *const u32) } as usize;
-    let event = unsafe { core::slice::from_raw_parts(event, size.max(tcg2::EVENT_HEADER_SIZE)) };
-    // SAFETY: a zero DataToHash is "no data", never a slice; otherwise the address and length
-    // are the caller's word.
+    };
+    // SAFETY: the caller's event, `Size` bytes (abi contract). Its header is read whatever
+    // `Size` says, as edk2 reads it, so the slice covers at least the header; the parser
+    // reconciles `Size` with the rest.
+    let Some(event) = (unsafe { abi::slice(event, (size as usize).max(tcg2::EVENT_HEADER_SIZE)) })
+    else {
+        return Status::INVALID_PARAMETER;
+    };
+    // A zero DataToHash is "no data", never a slice.
     let data = if data == 0 {
         None
     } else {
-        Some(unsafe { core::slice::from_raw_parts(data as *const u8, len as usize) })
+        // SAFETY: the caller's `len` bytes to hash (abi contract).
+        match unsafe { abi::slice(data as *const u8, len as usize) } {
+            Some(d) => Some(d),
+            None => return Status::INVALID_PARAMETER,
+        }
     };
     match with(|t| t.hash_log_extend_event(flags, data, event)) {
         None => Status::DEVICE_ERROR,
         Some(Err(e)) => {
             println!("cardea: HashLogExtendEvent failed: {e}");
-            status(&e)
+            Error(e).into()
         }
         Some(Ok(())) => Status::SUCCESS,
     }
@@ -392,28 +419,53 @@ unsafe extern "efiapi" fn submit_command(
     if this.is_null() || input.is_null() || output.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    // SAFETY: both pointers are non-null and, with their sizes, the caller's word.
-    let (cmd, rsp) = unsafe {
-        (
-            core::slice::from_raw_parts(input, in_size as usize),
-            core::slice::from_raw_parts_mut(output, out_size as usize),
-        )
+    let (in_size, out_size) = (in_size as usize, out_size as usize);
+    // Nothing makes the two blocks disjoint: a caller may build its response over its command.
+    // Overlapping blocks cannot be a shared and a mutable slice at once, so an overlapping
+    // command is copied before the response is borrowed.
+    let (a, b) = (input as usize, output as usize);
+    let overlap = a < b.saturating_add(out_size) && b < a.saturating_add(in_size);
+    let copy: Vec<u8>;
+    let cmd = if overlap {
+        // A command longer than the TPM takes is refused before it is copied, and nothing is
+        // copied without a TPM, with the statuses the measured boot would answer.
+        match with(|t| usize::from(t.capability().max_command)) {
+            None => return Status::DEVICE_ERROR,
+            Some(max) if in_size > max => return Status::INVALID_PARAMETER,
+            Some(_) => {}
+        }
+        // SAFETY: the caller's `in_size`-byte command (abi contract), read here and released
+        // before the response is borrowed.
+        copy = match unsafe { abi::slice(input, in_size) } {
+            Some(c) => c.to_vec(),
+            None => return Status::INVALID_PARAMETER,
+        };
+        Some(&copy[..])
+    } else {
+        // SAFETY: the caller's `in_size`-byte command (abi contract), disjoint from the
+        // response.
+        unsafe { abi::slice(input, in_size) }
+    };
+    // SAFETY: the caller's `out_size`-byte response buffer (abi contract); `cmd` does not alias
+    // it.
+    let (Some(cmd), Some(rsp)) = (cmd, unsafe { abi::slice_mut(output, out_size) }) else {
+        return Status::INVALID_PARAMETER;
     };
     match with(|t| t.submit_command(cmd, rsp)) {
         None => Status::DEVICE_ERROR,
-        Some(Err(e)) => status(&e),
+        Some(Err(e)) => Error(e).into(),
         Some(Ok(_)) => Status::SUCCESS,
     }
 }
 
 unsafe extern "efiapi" fn get_active_pcr_banks(this: *mut Protocol, banks: *mut u32) -> Status {
-    if this.is_null() || banks.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let (false, Some(mut banks)) = (this.is_null(), unsafe { Out::new(banks) }) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     match with(|t| t.active_pcr_banks()) {
         Some(b) => {
-            // SAFETY: `banks` is non-null and the caller's word.
-            unsafe { *banks = b };
+            banks.set(b);
             Status::SUCCESS
         }
         None => Status::DEVICE_ERROR,
@@ -425,7 +477,7 @@ unsafe extern "efiapi" fn set_active_pcr_banks(this: *mut Protocol, banks: u32) 
         return Status::INVALID_PARAMETER;
     }
     match with(|t| t.set_active_pcr_banks(banks)) {
-        Some(e) => status(&e),
+        Some(e) => Error(e).into(),
         None => Status::DEVICE_ERROR,
     }
 }
