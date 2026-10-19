@@ -164,7 +164,7 @@ impl TextSink for GfxSink {
 
     fn flush(&mut self) {
         if let Some(r) = self.damage.take() {
-            gpu::with_display(|g| g.flush(r.x, r.y, r.width, r.height));
+            gpu::with_display(|g| g.damage(r.x, r.y, r.width, r.height));
         }
     }
 }

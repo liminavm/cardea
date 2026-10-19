@@ -29,7 +29,7 @@ pub fn show() -> Option<(u64, u32, u32)> {
         Some(r)
     })
     .flatten()?;
-    gpu::with_display(|g| g.flush(rect.x, rect.y, rect.width, rect.height));
+    gpu::with_display(|g| g.damage(rect.x, rect.y, rect.width, rect.height));
     let mut copy =
         mem::Pages::lowest(efi::BOOT_SERVICES_DATA, mem::pages_for(LOGO.len() as u64)).ok()?;
     copy.as_mut_slice::<u8>()[..LOGO.len()].copy_from_slice(LOGO);

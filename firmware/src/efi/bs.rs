@@ -224,6 +224,7 @@ unsafe extern "efiapi" fn wait_for_event(n: usize, list: *mut Event, index: *mut
     }) else {
         return Status::INVALID_PARAMETER;
     };
+    crate::virtio::gpu::present();
     let (i, s) = match events::wait(evs) {
         Ok(i) => (i, Status::SUCCESS),
         // The index names the event that could not be waited on (edk2's CoreWaitForEvent).
@@ -244,6 +245,7 @@ unsafe extern "efiapi" fn close_event(event: Event) -> Status {
 }
 
 unsafe extern "efiapi" fn check_event(event: Event) -> Status {
+    crate::virtio::gpu::present();
     status(events::check(event))
 }
 
@@ -542,6 +544,7 @@ unsafe extern "efiapi" fn get_next_monotonic_count(count: *mut u64) -> Status {
 }
 
 unsafe extern "efiapi" fn stall(us: usize) -> Status {
+    crate::virtio::gpu::present();
     let end = crate::arch::micros().saturating_add(us as u64);
     loop {
         events::poll();

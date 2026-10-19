@@ -149,6 +149,48 @@ impl Damage {
     }
 }
 
+/// Damage held back until it is worth a trip to the host.
+///
+/// A loader may draw a character per call (GRUB's console does, a cell at a time), and every
+/// flush costs the host a frame. Drawing is shown at most once per interval; whatever is still
+/// pending is shown when the caller [`take`](Coalescer::take)s it, which the firmware does
+/// whenever the loader waits. Times are in any monotonic unit, the interval in the same one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Coalescer {
+    damage: Damage,
+    shown_at: Option<u64>,
+    interval: u64,
+}
+
+impl Coalescer {
+    pub const fn new(interval: u64) -> Self {
+        Coalescer {
+            damage: Damage::new(),
+            shown_at: None,
+            interval,
+        }
+    }
+
+    /// Records `rect`, drawn at `now`. Returns the area to show when the interval since the
+    /// last show has passed (or nothing has been shown yet), and holds it back otherwise.
+    pub fn add(&mut self, rect: Rect, now: u64) -> Option<Rect> {
+        self.damage.add(rect);
+        let due = self
+            .shown_at
+            .is_none_or(|t| now.saturating_sub(t) >= self.interval);
+        if due { self.take(now) } else { None }
+    }
+
+    /// Everything pending, to be shown at `now`.
+    pub fn take(&mut self, now: u64) -> Option<Rect> {
+        let r = self.damage.take();
+        if r.is_some() {
+            self.shown_at = Some(now);
+        }
+        r
+    }
+}
+
 /// A drawable surface, implemented by the firmware over GOP / virtio-gpu.
 ///
 /// The drawing primitives must clip to the surface: this crate only ever passes in-bounds
@@ -437,6 +479,42 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn coalescer_shows_the_first_draw_and_holds_the_rest_for_the_interval() {
+        let mut c = Coalescer::new(16);
+        let a = Rect::new(0, 0, 8, 16);
+        let b = Rect::new(8, 0, 8, 16);
+        let far = Rect::new(100, 100, 8, 16);
+        assert_eq!(c.add(a, 1000), Some(a));
+        assert_eq!(c.add(b, 1005), None);
+        assert_eq!(c.add(far, 1010), None);
+        // Due again: everything held back goes in one rectangle.
+        assert_eq!(c.add(a, 1016), Some(Rect::new(0, 0, 108, 116)));
+    }
+
+    #[test]
+    fn coalescer_take_shows_what_is_pending_and_restarts_the_interval() {
+        let mut c = Coalescer::new(16);
+        let a = Rect::new(0, 0, 8, 16);
+        assert_eq!(c.take(0), None);
+        assert_eq!(c.add(a, 0), Some(a));
+        assert_eq!(c.add(a, 4), None);
+        assert_eq!(c.take(5), Some(a));
+        assert_eq!(c.take(6), None);
+        // The take at 5 was a show: the next draw waits for 5 + 16.
+        assert_eq!(c.add(a, 20), None);
+        assert_eq!(c.add(a, 21), Some(a));
+    }
+
+    #[test]
+    fn coalescer_survives_a_clock_that_goes_backwards() {
+        let mut c = Coalescer::new(16);
+        let a = Rect::new(0, 0, 8, 16);
+        assert_eq!(c.add(a, 100), Some(a));
+        assert_eq!(c.add(a, 50), None);
+        assert_eq!(c.take(60), Some(a));
+    }
 
     #[test]
     fn rect_ops() {

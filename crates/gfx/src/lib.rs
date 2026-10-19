@@ -27,4 +27,4 @@ pub mod framebuffer;
 
 pub use bmp::{Bmp, BmpError, center_position, draw_bmp, draw_bmp_centered};
 pub use console::{ConsoleError, ModeState, Output, TextConsole, TextMode};
-pub use framebuffer::{Damage, Framebuffer, LinearFramebuffer, Pixel, Rect};
+pub use framebuffer::{Coalescer, Damage, Framebuffer, LinearFramebuffer, Pixel, Rect};

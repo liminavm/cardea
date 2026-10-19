@@ -582,6 +582,8 @@ fn poll_inputs() {
 }
 
 fn pop_key() -> Option<stix::KeyData> {
+    // A loader polling for a key has finished drawing for now.
+    crate::virtio::gpu::present();
     poll_inputs();
     with(|s, _| s.keys.pop_front()).flatten()
 }

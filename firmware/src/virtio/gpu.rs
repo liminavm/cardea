@@ -8,6 +8,10 @@
 //! and RESOURCE_FLUSH. Writes to that memory are invisible until flushed, so GOP is Blt-only and
 //! offers no linear framebuffer to the OS, as edk2's VirtioGpuDxe does.
 //!
+//! Each flush costs the host a frame, and a loader may draw a character per Blt, so damage is
+//! coalesced: shown at most every [`SHOW_INTERVAL_US`], and whatever is pending is shown when
+//! the loader waits ([`present`]) and before the OS takes the device.
+//!
 //! It never sends GET_EDID: the host takes the first one as the OS driver having arrived.
 
 use alloc::boxed::Box;
@@ -15,7 +19,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
-use cardea_gfx::Pixel;
+use cardea_gfx::{Coalescer, Pixel, Rect as Area};
 use r_efi::efi::{self, Handle, Status};
 use r_efi::protocols::{device_path as dp, graphics_output as gop};
 
@@ -48,6 +52,8 @@ const DEFAULT_MODE: (u32, u32) = (1280, 800);
 /// it, and its byte count must fit the backing's 32-bit length.
 const MAX_EDGE: u32 = 16384;
 const STANDARD_MODES: [(u32, u32); 3] = [(1024, 768), (1280, 800), (1920, 1080)];
+/// How long drawing may stay unshown while the loader keeps drawing: about a frame.
+pub const SHOW_INTERVAL_US: u64 = 16_000;
 
 /// Bytes per pixel of a Blt buffer.
 const PIXEL: usize = core::mem::size_of::<gop::BltPixel>();
@@ -176,6 +182,8 @@ pub struct Gpu {
     pub height: u32,
     /// The framebuffer, while the scanout shows it.
     fb: Option<mem::Pages>,
+    /// Drawing not shown yet.
+    pending: Coalescer,
 }
 
 #[repr(C)]
@@ -286,20 +294,44 @@ impl Gpu {
         self.width = width;
         self.height = height;
         self.fb = Some(fb);
-        self.flush(0, 0, width, height);
+        self.pending = Coalescer::new(SHOW_INTERVAL_US);
+        self.send(Area::new(0, 0, width, height));
         true
     }
 
-    /// Show the rectangle on the host.
-    pub fn flush(&mut self, x: u32, y: u32, w: u32, h: u32) {
+    /// The rectangle changed: it reaches the host with the next show.
+    pub fn damage(&mut self, x: u32, y: u32, w: u32, h: u32) {
         if self.fb.is_none() || w == 0 || h == 0 {
             return;
         }
+        let area = Area::new(
+            x,
+            y,
+            w.min(self.width - x.min(self.width)),
+            h.min(self.height - y.min(self.height)),
+        );
+        if let Some(r) = self.pending.add(area, crate::arch::micros()) {
+            self.send(r);
+        }
+    }
+
+    /// Show everything drawn so far.
+    fn show(&mut self) {
+        if let Some(r) = self.pending.take(crate::arch::micros()) {
+            self.send(r);
+        }
+    }
+
+    fn send(&mut self, area: Area) {
+        if self.fb.is_none() || area.is_empty() {
+            return;
+        }
+        let (x, y) = (area.x, area.y);
         let rect = Rect {
             x,
             y,
-            width: w.min(self.width - x.min(self.width)),
-            height: h.min(self.height - y.min(self.height)),
+            width: area.width,
+            height: area.height,
         };
         self.command(&Transfer {
             hdr: Header::cmd(CMD_TRANSFER_TO_HOST_2D),
@@ -315,6 +347,11 @@ impl Gpu {
             padding: 0,
         });
     }
+}
+
+/// Show whatever drawing is still held back: the loader is waiting, so this is the moment.
+pub fn present() {
+    with_display(Gpu::show);
 }
 
 /// Run `f` on the display, if there is one.
@@ -489,7 +526,7 @@ unsafe extern "efiapi" fn blt(
             }
         }
         if op != Op::VideoToBuffer {
-            g.flush(v.x as u32, v.y as u32, w as u32, h as u32);
+            g.damage(v.x as u32, v.y as u32, w as u32, h as u32);
         }
         Ok(())
     });
@@ -519,6 +556,7 @@ pub fn add(t: Transport) {
         width: 0,
         height: 0,
         fb: None,
+        pending: Coalescer::new(SHOW_INTERVAL_US),
     };
     let preferred = g.display_size().unwrap_or(DEFAULT_MODE);
     g.modes.push(preferred);
@@ -576,7 +614,9 @@ pub fn add(t: Transport) {
 /// Reset the device so the OS driver finds it fresh.
 pub fn shutdown() {
     GPU.with(|g| {
-        if let Some(g) = g.take() {
+        if let Some(mut g) = g.take() {
+            // The OS driver resets the device but the host keeps the last frame until then.
+            g.show();
             g.queue.shutdown();
             // Freeing them would change the memory map inside an ExitBootServices
             // notification; they are boot-services data, which the OS takes back anyway.
