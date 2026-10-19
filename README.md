@@ -46,6 +46,15 @@ Cardea reads the machine from the device tree the VMM passes in `x0` (or finds a
 
 SMBIOS tables written by the VMM at `0x4000_F000` are passed through.
 
+Devices are held to their specifications, and one that answers outside them is reset and left
+off for the boot. Two such answers come from VMMs in use:
+
+- a virtio used length larger than the buffers the device could write (virtio 1.2 §2.7.8.1).
+  libkrun's virtio-blk reported the bytes a request moved; fixed in liminavm/libkrun `fc39c24f`.
+- an MMIO load the VMM emulates without the sign extension its instruction asks for. Cardea
+  issues only zero-extending loads (`firmware/src/mmio.rs`); libkrun's handling is fixed in
+  liminavm/libkrun `8475caff`.
+
 ## License
 
 MIT, see `LICENSE`.
