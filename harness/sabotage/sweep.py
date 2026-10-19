@@ -249,8 +249,8 @@ SABOTAGES = [
     (
         'handles may be reported out of creation order',
         'crates/handles/src/lib.rs',
-        '        self.order.push(key);',
-        '        self.order.insert(0, key);',
+        '        let _ = self.order.try_push(key);',
+        '        let _ = self.order.try_insert(0, key);',
         'cardea-handles:handles_are_reported_in_creation_order_even_when_slots_are_reused',
     ),
     (
@@ -347,8 +347,8 @@ SABOTAGES = [
     (
         'the default loaders may keep running after one booted',
         'crates/bootmgr/src/lib.rs',
-        '        if p.launch(&default_loader_on(&fs), &[], "the default loader") {\n            break;\n        }',
-        '        p.launch(&default_loader_on(&fs), &[], "the default loader");',
+        '            && p.launch(&path, &[], "the default loader")\n        {\n            break;\n        }',
+        '            && p.launch(&path, &[], "the default loader")\n        {\n        }',
         'cardea-bootmgr:without_options_each_file_systems_default_loader_runs_until_one_boots',
     ),
     (
@@ -382,14 +382,14 @@ SABOTAGES = [
     (
         'an appended device path may be left without its end node',
         'crates/devpath/src/owned.rs',
-        '            self.0.extend_from_slice(n.bytes());\n        }\n        self.0.extend_from_slice(&END);',
-        '            self.0.extend_from_slice(n.bytes());\n        }',
+        '            self.0.try_extend_from_slice(part)?;\n        }\n        self.0.try_extend_from_slice(&END)?;',
+        '            self.0.try_extend_from_slice(part)?;\n        }',
         'cardea-devpath:appending_bytes_always_gives_an_ended_path',
     ),
     (
         'a file path may skip a node that names no file',
         'crates/devpath/src/owned.rs',
-        '        if !n.is(TYPE_MEDIA, MEDIA_FILEPATH) {\n            return None;\n        }',
+        '        if !n.is(TYPE_MEDIA, MEDIA_FILEPATH) {\n            return Ok(None);\n        }',
         '        if !n.is(TYPE_MEDIA, MEDIA_FILEPATH) {\n            continue;\n        }',
         'cardea-devpath:a_file_path_joins_its_nodes_with_one_separator',
     ),
@@ -599,8 +599,8 @@ SABOTAGES = [
     (
         'a listing may walk a whole volume per subdirectory',
         'crates/fat/src/fs.rs',
-        '                    .extents(c, dir_chain_limit(cs))',
-        '                    .extents(c, u32::MAX)',
+        '                match self.vol.extents(c, dir_chain_limit(cs)) {',
+        '                match self.vol.extents(c, u32::MAX) {',
         'cardea-fat:long_chains_cost_what_the_entry_addresses',
     ),
     (
