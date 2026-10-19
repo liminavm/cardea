@@ -10,10 +10,6 @@
 //! variable store, the protocol's entry points (pointers in, slices and an `EFI_STATUS` out) and
 //! the events that drive the phases.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null_mut};
@@ -127,7 +123,7 @@ impl Variables for FirmwareVars {
             b[9],
             &[b[10], b[11], b[12], b[13], b[14], b[15]],
         );
-        vars::read(&alloc::string::String::from_utf16_lossy(name), &guid)
+        vars::read16(name, &guid)
     }
 }
 
@@ -428,8 +424,9 @@ unsafe extern "efiapi" fn submit_command(
         }
         // SAFETY: the caller's `in_size`-byte command (abi contract), read here and released
         // before the response is borrowed.
-        copy = match unsafe { abi::slice(input, in_size) } {
-            Some(c) => c.to_vec(),
+        copy = match unsafe { abi::slice(input, in_size) }.map(cardea_fallible::try_to_vec) {
+            Some(Ok(c)) => c,
+            Some(Err(_)) => return Status::OUT_OF_RESOURCES,
             None => return Status::INVALID_PARAMETER,
         };
         Some(&copy[..])
@@ -487,5 +484,5 @@ unsafe extern "efiapi" fn get_result_of_set_active_pcr_banks(
 
 /// Collected for the debug dump: the log as written.
 pub fn log_bytes() -> Option<Vec<u8>> {
-    with(|t| t.log().as_bytes().to_vec())
+    with(|t| cardea_fallible::try_to_vec(t.log().as_bytes()).ok()).flatten()
 }

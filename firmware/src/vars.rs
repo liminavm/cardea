@@ -163,12 +163,14 @@ fn units(name: &str, out: &mut [u16; 64]) -> Option<usize> {
 pub fn read(name: &str, guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
     let mut buf = [0u16; 64];
     let n = units(name, &mut buf)?;
+    read16(&buf[..n], guid)
+}
+
+/// [`read`] for a name in UTF-16, without its NUL.
+pub fn read16(name: &[u16], guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
     let g = guid_bytes(guid);
     STORES.with(|s| {
-        let v = s
-            .as_ref()?
-            .variable(&buf[..n], &g, Phase::BootServices)
-            .ok()?;
+        let v = s.as_ref()?.variable(name, &g, Phase::BootServices).ok()?;
         cardea_fallible::try_to_vec(v.data).ok()
     })
 }
