@@ -6,6 +6,7 @@ members = [
     "crates/bounds",
     "crates/devpath",
     "crates/fat",
+    "crates/handles",
     "crates/gfx",
     "crates/memmap",
     "crates/partition",
@@ -24,6 +25,7 @@ default-members = [
     "crates/bounds",
     "crates/devpath",
     "crates/fat",
+    "crates/handles",
     "crates/gfx",
     "crates/memmap",
     "crates/partition",
@@ -47,6 +49,7 @@ cardea-acpi = { path = "crates/acpi" }
 cardea-bootmgr = { path = "crates/bootmgr" }
 cardea-bounds = { path = "crates/bounds" }
 cardea-devpath = { path = "crates/devpath" }
+cardea-handles = { path = "crates/handles" }
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }
 cardea-memmap = { path = "crates/memmap" }

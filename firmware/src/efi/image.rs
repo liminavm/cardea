@@ -178,7 +178,8 @@ pub unsafe extern "efiapi" fn load_image(
     // SAFETY: the caller's out-parameter (abi contract).
     let out = unsafe { Out::new(out) };
     let Some(mut out) = out.filter(|_| {
-        handles::DB.with(|db| db.is_image(parent)) && !(path.is_null() && source.is_null())
+        handles::key(parent).is_some_and(|k| handles::DB.with(|db| db.is_image(k)))
+            && !(path.is_null() && source.is_null())
     }) else {
         return Status::INVALID_PARAMETER;
     };

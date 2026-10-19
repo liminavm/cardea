@@ -50,6 +50,7 @@ dependencies = [
  "cardea-devpath",
  "cardea-fat",
  "cardea-gfx",
+ "cardea-handles",
  "cardea-memmap",
  "cardea-partition",
  "cardea-pe",
@@ -90,6 +91,13 @@ version = "0.1.0"
 [[package]]
 name = "cardea-gfx"
 version = "0.1.0"
+
+[[package]]
+name = "cardea-handles"
+version = "0.1.0"
+dependencies = [
+ "r-efi",
+]
 
 [[package]]
 name = "cardea-memmap"

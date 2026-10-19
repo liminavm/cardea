@@ -9,6 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+r-efi = "7.1.0"
 libfuzzer-sys = "0.4.13"
 cardea-pe = { path = "../crates/pe" }
 sha2 = { version = "0.11.1", default-features = false }
@@ -25,6 +26,7 @@ cardea-acpi = { path = "../crates/acpi" }
 cardea-bootmgr = { path = "../crates/bootmgr" }
 cardea-bounds = { path = "../crates/bounds" }
 cardea-devpath = { path = "../crates/devpath", features = ["alloc"] }
+cardea-handles = { path = "../crates/handles" }
 cardea-virtqueue = { path = "../crates/virtqueue" }
 
 # Its own workspace, so `cargo fuzz` builds it with its own flags and the firmware's build never
@@ -196,6 +198,13 @@ bench = false
 [[bin]]
 name = "bootmgr"
 path = "fuzz_targets/bootmgr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handles"
+path = "fuzz_targets/handles.rs"
 test = false
 doc = false
 bench = false

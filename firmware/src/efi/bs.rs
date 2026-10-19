@@ -13,6 +13,7 @@ use core::ptr::null_mut;
 use r_efi::efi::{self, Boolean, Event, Guid, Handle, Status, Tpl};
 use r_efi::protocols::device_path as dp;
 
+use super::handles::{Key, OpenAttributes};
 use super::{devpath, events, handles, image, tables};
 use crate::abi::{self, InOut, Out, status};
 use crate::mem;
@@ -29,30 +30,6 @@ fn mem_status(e: mem::Error) -> Status {
         mem::Error::OutOfResources => Status::OUT_OF_RESOURCES,
         mem::Error::NotFound => Status::NOT_FOUND,
         mem::Error::InvalidParameter => Status::INVALID_PARAMETER,
-    }
-}
-
-impl From<handles::Error> for Status {
-    fn from(e: handles::Error) -> Status {
-        match e {
-            handles::Error::NoSuchHandle | handles::Error::Duplicate => Status::INVALID_PARAMETER,
-            handles::Error::NotInstalled => Status::NOT_FOUND,
-            handles::Error::InUse => Status::ACCESS_DENIED,
-            handles::Error::OutOfResources => Status::OUT_OF_RESOURCES,
-        }
-    }
-}
-
-impl From<events::Error> for Status {
-    fn from(e: events::Error) -> Status {
-        match e {
-            events::Error::NoSuchEvent | events::Error::Invalid | events::Error::NotWaitable => {
-                Status::INVALID_PARAMETER
-            }
-            events::Error::WrongTpl => Status::UNSUPPORTED,
-            events::Error::NotReady => Status::NOT_READY,
-            events::Error::OutOfResources => Status::OUT_OF_RESOURCES,
-        }
     }
 }
 
@@ -256,11 +233,7 @@ unsafe extern "efiapi" fn signal_event(event: Event) -> Status {
 }
 
 unsafe extern "efiapi" fn close_event(event: Event) -> Status {
-    let s = status(events::close(event));
-    if s == Status::SUCCESS {
-        handles::DB.with(|db| db.notifies.retain(|n| n.event != event));
-    }
-    s
+    status(events::close(event))
 }
 
 unsafe extern "efiapi" fn check_event(event: Event) -> Status {
@@ -289,7 +262,7 @@ unsafe extern "efiapi" fn install_protocol_interface(
         return Status::INVALID_PARAMETER;
     }
     let mut h = handle.get();
-    if !h.is_null() && !handles::DB.with(|db| db.is_handle(h)) {
+    if !h.is_null() && !handles::is_handle(h) {
         return Status::INVALID_PARAMETER;
     }
     match handles::install(&mut h, guid, iface) {
@@ -358,30 +331,17 @@ unsafe extern "efiapi" fn register_protocol_notify(
     registration: *mut *mut c_void,
 ) -> Status {
     // SAFETY: the caller's GUID and out-parameter (abi contract).
-    let (Some(guid), Some(mut registration), true) = (
+    let (Some(guid), Some(mut registration), Some(event)) = (
         unsafe { abi::read(guid) },
         unsafe { Out::new(registration) },
-        events::exists(event),
+        events::existing(event),
     ) else {
         return Status::INVALID_PARAMETER;
     };
-    let key = handles::DB.with(|db| {
-        // The registration token is a value that was never one before; it is not an address.
-        let key = db.new_key();
-        handles::push(
-            &mut db.notifies,
-            handles::Notify {
-                guid,
-                event,
-                key,
-                pending: Vec::new(),
-            },
-        )
-        .map(|()| key)
-    });
-    match key {
+    match handles::DB.with(|db| db.register_notify(guid, event)) {
         Ok(key) => {
-            registration.set(key);
+            // A key, not an address: nothing dereferences it.
+            registration.set(core::ptr::without_provenance_mut(key.raw()));
             Status::SUCCESS
         }
         Err(e) => e.into(),
@@ -394,13 +354,7 @@ fn locate(
     key: *mut c_void,
 ) -> Result<Vec<Handle>, Status> {
     let list = match search {
-        efi::ALL_HANDLES => handles::DB.with(|db| -> Result<Vec<Handle>, handles::Error> {
-            let mut out = Vec::new();
-            for e in &db.handles {
-                handles::push(&mut out, e.handle)?;
-            }
-            Ok(out)
-        })?,
+        efi::ALL_HANDLES => handles::DB.with(|db| db.handles())?,
         efi::BY_PROTOCOL => {
             let guid = guid.ok_or(Status::INVALID_PARAMETER)?;
             handles::DB.with(|db| db.handles_with(&guid))?
@@ -410,21 +364,17 @@ fn locate(
                 return Err(Status::INVALID_PARAMETER);
             }
             // One handle per call, oldest first.
-            handles::DB.with(|db| {
-                db.notifies
-                    .iter_mut()
-                    .find(|n| n.key == key)
-                    .and_then(|n| (!n.pending.is_empty()).then(|| n.pending.remove(0)))
-                    .into_iter()
-                    .collect::<Vec<Handle>>()
-            })
+            handles::DB
+                .with(|db| db.next_notified(key.addr()))
+                .into_iter()
+                .collect()
         }
         _ => return Err(Status::INVALID_PARAMETER),
     };
     if list.is_empty() {
         Err(Status::NOT_FOUND)
     } else {
-        Ok(list)
+        Ok(list.into_iter().map(handles::handle).collect())
     }
 }
 
@@ -623,7 +573,7 @@ unsafe extern "efiapi" fn connect_controller(
 ) -> Status {
     // The firmware binds its own drivers when it finds the devices; there are no UEFI driver
     // images to connect.
-    if handles::DB.with(|db| db.is_handle(handle)) {
+    if handles::is_handle(handle) {
         Status::SUCCESS
     } else {
         Status::INVALID_PARAMETER
@@ -635,64 +585,10 @@ unsafe extern "efiapi" fn disconnect_controller(
     _driver: Handle,
     _child: Handle,
 ) -> Status {
-    if handles::DB.with(|db| db.is_handle(handle)) {
+    if handles::is_handle(handle) {
         Status::SUCCESS
     } else {
         Status::INVALID_PARAMETER
-    }
-}
-
-/// The ways a protocol may be opened (UEFI 2.10 §7.3.9), one of the combinations the
-/// specification lists; any other value is refused at the boundary.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenAttributes {
-    ByHandleProtocol,
-    GetProtocol,
-    TestProtocol,
-    ByChildController,
-    ByDriver,
-    ByDriverExclusive,
-    Exclusive,
-}
-
-impl OpenAttributes {
-    fn parse(attributes: u32) -> Option<Self> {
-        Some(match attributes {
-            efi::OPEN_PROTOCOL_BY_HANDLE_PROTOCOL => Self::ByHandleProtocol,
-            efi::OPEN_PROTOCOL_GET_PROTOCOL => Self::GetProtocol,
-            efi::OPEN_PROTOCOL_TEST_PROTOCOL => Self::TestProtocol,
-            efi::OPEN_PROTOCOL_BY_CHILD_CONTROLLER => Self::ByChildController,
-            efi::OPEN_PROTOCOL_BY_DRIVER => Self::ByDriver,
-            a if a == efi::OPEN_PROTOCOL_BY_DRIVER | efi::OPEN_PROTOCOL_EXCLUSIVE => {
-                Self::ByDriverExclusive
-            }
-            efi::OPEN_PROTOCOL_EXCLUSIVE => Self::Exclusive,
-            _ => return None,
-        })
-    }
-
-    /// Whether the open names an agent that must be a handle.
-    fn needs_agent(self) -> bool {
-        matches!(
-            self,
-            Self::ByChildController | Self::ByDriver | Self::ByDriverExclusive | Self::Exclusive
-        )
-    }
-
-    /// Whether the open names a controller that must be a handle.
-    fn needs_controller(self) -> bool {
-        matches!(
-            self,
-            Self::ByChildController | Self::ByDriver | Self::ByDriverExclusive
-        )
-    }
-
-    /// Whether the open keeps others out (BY_DRIVER or EXCLUSIVE).
-    fn exclusive(self) -> bool {
-        matches!(
-            self,
-            Self::ByDriver | Self::ByDriverExclusive | Self::Exclusive
-        )
     }
 }
 
@@ -719,51 +615,12 @@ pub unsafe extern "efiapi" fn open_protocol(
     if how != OpenAttributes::TestProtocol && iface.is_none() {
         return Status::INVALID_PARAMETER;
     }
-    let r = handles::DB.with(|db| {
-        // The agent and controller an open names must be handles (edk2's CoreValidateHandle
-        // on each; §7.3.9 asks for a valid EFI_HANDLE, not an image), and a child controller
-        // is never its own parent.
-        if (how.needs_agent() && !db.is_handle(agent))
-            || (how.needs_controller() && !db.is_handle(controller))
-            || (how == OpenAttributes::ByChildController && controller == handle)
-        {
-            return Err(Status::INVALID_PARAMETER);
-        }
-        let entry = db.find_mut(handle).ok_or(Status::INVALID_PARAMETER)?;
-        let i = entry
-            .protocols
-            .iter_mut()
-            .find(|i| i.guid == guid)
-            .ok_or(Status::UNSUPPORTED)?;
-        let exclusive = efi::OPEN_PROTOCOL_BY_DRIVER | efi::OPEN_PROTOCOL_EXCLUSIVE;
-        if how.exclusive()
-            && let Some(o) = i.opens.iter().find(|o| o.attributes & exclusive != 0)
-        {
-            return Err(if o.agent == agent {
-                Status::ALREADY_STARTED
-            } else {
-                Status::ACCESS_DENIED
-            });
-        }
-        if how != OpenAttributes::TestProtocol {
-            match i.opens.iter_mut().find(|o| {
-                o.agent == agent && o.controller == controller && o.attributes == attributes
-            }) {
-                Some(o) => o.count += 1,
-                None => handles::push(
-                    &mut i.opens,
-                    handles::Open {
-                        agent,
-                        controller,
-                        attributes,
-                        count: 1,
-                    },
-                )
-                .map_err(Status::from)?,
-            }
-        }
-        Ok(i.ptr)
-    });
+    let r = match handles::key(handle) {
+        Some(h) => handles::DB
+            .with(|db| db.open(h, &guid, agent.addr(), controller.addr(), how))
+            .map_err(Status::from),
+        None => Err(Status::INVALID_PARAMETER),
+    };
     let (p, s) = match r {
         Ok(p) => (p, Status::SUCCESS),
         Err(s) => (null_mut(), s),
@@ -784,25 +641,10 @@ unsafe extern "efiapi" fn close_protocol(
     let Some(guid) = (unsafe { abi::read(guid) }) else {
         return Status::INVALID_PARAMETER;
     };
-    handles::DB.with(|db| {
-        if !db.is_handle(agent) || !(controller.is_null() || db.is_handle(controller)) {
-            return Status::INVALID_PARAMETER;
-        }
-        let Some(entry) = db.find_mut(handle) else {
-            return Status::INVALID_PARAMETER;
-        };
-        let Some(i) = entry.protocols.iter_mut().find(|i| i.guid == guid) else {
-            return Status::NOT_FOUND;
-        };
-        let before = i.opens.len();
-        i.opens
-            .retain(|o| !(o.agent == agent && o.controller == controller));
-        if i.opens.len() == before {
-            Status::NOT_FOUND
-        } else {
-            Status::SUCCESS
-        }
-    })
+    let Some(h) = handles::key(handle) else {
+        return Status::INVALID_PARAMETER;
+    };
+    status(handles::DB.with(|db| db.close(h, &guid, agent.addr(), controller.addr())))
 }
 
 unsafe extern "efiapi" fn open_protocol_information(
@@ -819,24 +661,25 @@ unsafe extern "efiapi" fn open_protocol_information(
     ) else {
         return Status::INVALID_PARAMETER;
     };
-    let opens: Result<Vec<efi::OpenProtocolInformationEntry>, Status> = handles::DB.with(|db| {
-        let entry = db.find(handle).ok_or(Status::INVALID_PARAMETER)?;
-        let i = entry
-            .protocols
-            .iter()
-            .find(|i| i.guid == guid)
-            .ok_or(Status::NOT_FOUND)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(i.opens.len())
-            .map_err(|_| Status::OUT_OF_RESOURCES)?;
-        out.extend(i.opens.iter().map(|o| efi::OpenProtocolInformationEntry {
-            agent_handle: o.agent,
-            controller_handle: o.controller,
-            attributes: o.attributes,
-            open_count: o.count,
-        }));
-        Ok(out)
-    });
+    let opens = handles::key(handle)
+        .ok_or(Status::INVALID_PARAMETER)
+        .and_then(|h| {
+            handles::DB
+                .with(|db| db.opens(h, &guid))
+                .map_err(Status::from)
+        })
+        .and_then(|opens| {
+            let mut out = Vec::new();
+            out.try_reserve_exact(opens.len())
+                .map_err(|_| Status::OUT_OF_RESOURCES)?;
+            out.extend(opens.iter().map(|o| efi::OpenProtocolInformationEntry {
+                agent_handle: core::ptr::without_provenance_mut(o.agent),
+                controller_handle: core::ptr::without_provenance_mut(o.controller),
+                attributes: o.attributes,
+                open_count: o.count,
+            }));
+            Ok(out)
+        });
     let opens = match opens {
         Ok(o) => o,
         Err(s) => return s,
@@ -859,14 +702,9 @@ unsafe extern "efiapi" fn protocols_per_handle(
     else {
         return Status::INVALID_PARAMETER;
     };
-    let guids: Result<Vec<Guid>, Status> = handles::DB.with(|db| {
-        let e = db.find(handle).ok_or(Status::INVALID_PARAMETER)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(e.protocols.len())
-            .map_err(|_| Status::OUT_OF_RESOURCES)?;
-        out.extend(e.protocols.iter().map(|i| i.guid));
-        Ok(out)
-    });
+    let guids = handles::key(handle)
+        .ok_or(Status::INVALID_PARAMETER)
+        .and_then(|h| handles::DB.with(|db| db.protocols(h)).map_err(Status::from));
     let guids = match guids {
         Ok(g) => g,
         Err(s) => return s,
@@ -903,11 +741,7 @@ unsafe extern "efiapi" fn locate_protocol(
         return Status::INVALID_PARAMETER;
     };
     let found = if key.is_null() {
-        handles::DB.with(|db| {
-            db.handles
-                .iter()
-                .find_map(|e| e.protocols.iter().find(|i| i.guid == guid).map(|i| i.ptr))
-        })
+        handles::DB.with(|db| db.first_interface(&guid))
     } else {
         match locate(efi::BY_REGISTER_NOTIFY, Some(guid), key) {
             Ok(l) => handles::interface(l[0], &guid),
