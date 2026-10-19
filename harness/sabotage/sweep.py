@@ -35,6 +35,41 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a device path node shorter than its header may be walked',
+        'crates/devpath/src/lib.rs',
+        '        if len < 4 || len > self.rest.len() {',
+        '        if len > self.rest.len() {',
+        'kani:cardea-devpath:proofs::a_walk_stays_inside_the_bytes',
+    ),
+    (
+        'a device path node may run past its bytes',
+        'crates/devpath/src/lib.rs',
+        '        if len < 4 || len > self.rest.len() {',
+        '        if len < 4 {',
+        'cardea-devpath:a_walk_reports_a_node_that_cannot_be_right_once',
+    ),
+    (
+        'a device path prefix may match a different node',
+        'crates/devpath/src/lib.rs',
+        '        if mine.bytes != other.bytes {\n            return None;\n        }\n',
+        '',
+        'cardea-devpath:a_prefix_matches_whole_nodes_only',
+    ),
+    (
+        'an appended device path may be left without its end node',
+        'crates/devpath/src/owned.rs',
+        '            self.0.extend_from_slice(n.bytes());\n        }\n        self.0.extend_from_slice(&END);',
+        '            self.0.extend_from_slice(n.bytes());\n        }',
+        'cardea-devpath:appending_bytes_always_gives_an_ended_path',
+    ),
+    (
+        'a file path may skip a node that names no file',
+        'crates/devpath/src/owned.rs',
+        '        if !n.is(TYPE_MEDIA, MEDIA_FILEPATH) {\n            return None;\n        }',
+        '        if !n.is(TYPE_MEDIA, MEDIA_FILEPATH) {\n            continue;\n        }',
+        'cardea-devpath:a_file_path_joins_its_nodes_with_one_separator',
+    ),
+    (
         'a section may extend past SizeOfImage',
         'crates/pe/src/lib.rs',
         '            if end > size_of_image {',

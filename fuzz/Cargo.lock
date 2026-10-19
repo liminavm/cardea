@@ -29,6 +29,10 @@ name = "cardea-bounds"
 version = "0.1.0"
 
 [[package]]
+name = "cardea-devpath"
+version = "0.1.0"
+
+[[package]]
 name = "cardea-fat"
 version = "0.1.0"
 
@@ -39,6 +43,7 @@ dependencies = [
  "arbitrary",
  "cardea-acpi",
  "cardea-bounds",
+ "cardea-devpath",
  "cardea-fat",
  "cardea-fuzz-storage",
  "cardea-gfx",
@@ -96,6 +101,9 @@ dependencies = [
 [[package]]
 name = "cardea-varstore"
 version = "0.1.0"
+dependencies = [
+ "cardea-devpath",
+]
 
 [[package]]
 name = "cardea-virtqueue"

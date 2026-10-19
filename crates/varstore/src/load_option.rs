@@ -24,10 +24,6 @@ pub const LOAD_OPTION_CATEGORY: u32 = 0x0000_1F00;
 pub const LOAD_OPTION_CATEGORY_BOOT: u32 = 0x0000_0000;
 pub const LOAD_OPTION_CATEGORY_APP: u32 = 0x0000_0100;
 
-/// Device path node type `END_DEVICE_PATH_TYPE` and subtype `END_ENTIRE_DEVICE_PATH_SUBTYPE`.
-pub const END_DEVICE_PATH_TYPE: u8 = 0x7F;
-pub const END_ENTIRE_DEVICE_PATH_SUBTYPE: u8 = 0xFF;
-
 /// Why a load option did not parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadOptionError {
@@ -91,66 +87,8 @@ impl<'a> LoadOption<'a> {
     }
 
     /// The nodes of the first device path in [`file_path_list`](Self::file_path_list).
-    pub fn device_path(&self) -> DevicePathNodes<'a> {
-        DevicePathNodes {
-            rest: self.file_path_list,
-        }
-    }
-}
-
-/// One `EFI_DEVICE_PATH_PROTOCOL` node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DevicePathNode<'a> {
-    pub node_type: u8,
-    pub sub_type: u8,
-    /// The node's bytes after its 4-byte header.
-    pub data: &'a [u8],
-}
-
-/// Why a device path stopped parsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DevicePathError {
-    /// Fewer than a node header's 4 bytes remain.
-    Truncated,
-    /// A node's `Length` is below its header or runs past the path.
-    BadNodeLength,
-}
-
-/// Iterator over device path nodes, ending before the End Entire node. Yields the error once
-/// and stops when a node is impossible.
-#[derive(Clone)]
-pub struct DevicePathNodes<'a> {
-    rest: &'a [u8],
-}
-
-impl<'a> Iterator for DevicePathNodes<'a> {
-    type Item = Result<DevicePathNode<'a>, DevicePathError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        if self.rest.len() < 4 {
-            self.rest = &[];
-            return Some(Err(DevicePathError::Truncated));
-        }
-        let (node_type, sub_type) = (self.rest[0], self.rest[1]);
-        let len = usize::from(u16::from_le_bytes([self.rest[2], self.rest[3]]));
-        if len < 4 || len > self.rest.len() {
-            self.rest = &[];
-            return Some(Err(DevicePathError::BadNodeLength));
-        }
-        if node_type == END_DEVICE_PATH_TYPE && sub_type == END_ENTIRE_DEVICE_PATH_SUBTYPE {
-            self.rest = &[];
-            return None;
-        }
-        let node = DevicePathNode {
-            node_type,
-            sub_type,
-            data: &self.rest[4..len],
-        };
-        self.rest = &self.rest[len..];
-        Some(Ok(node))
+    pub fn device_path(&self) -> cardea_devpath::Nodes<'a> {
+        cardea_devpath::nodes(self.file_path_list)
     }
 }
 

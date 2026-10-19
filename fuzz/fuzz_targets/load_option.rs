@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = (lo.is_active(), lo.is_hidden(), lo.category());
     for node in lo.device_path() {
         if let Ok(n) = node {
-            let _ = (n.node_type, n.sub_type, n.data.len());
+            let _ = (n.kind, n.sub, n.data().len());
         }
     }
     let description: Vec<u16> = lo.description.iter().collect();

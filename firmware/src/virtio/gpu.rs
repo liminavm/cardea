@@ -22,7 +22,7 @@ use cardea_bounds::blt::{self, Op};
 
 use super::{Buf, Queue, Transport};
 use crate::abi::{self, Out, status};
-use crate::efi::devpath::DevicePath;
+use crate::efi::devpath::{self, DevicePath};
 use crate::efi::handles;
 use crate::mem;
 use crate::sync::Global;
@@ -559,7 +559,10 @@ pub fn add(t: Transport) {
         let _ = handles::install_many(
             &mut h,
             &[
-                (dp::PROTOCOL_GUID, (*gp).path.as_ptr() as *mut c_void),
+                (
+                    dp::PROTOCOL_GUID,
+                    devpath::as_interface(&(*gp).path) as *mut c_void,
+                ),
                 (gop::PROTOCOL_GUID, gp as *mut c_void),
             ],
         );

@@ -1337,7 +1337,7 @@ fn load_option_round_trip() {
     assert_eq!(lo.optional_data, b"opt");
     let nodes: Vec<_> = lo.device_path().map(Result::unwrap).collect();
     assert_eq!(nodes.len(), 1);
-    assert_eq!((nodes[0].node_type, nodes[0].sub_type), (4, 4));
+    assert_eq!((nodes[0].kind, nodes[0].sub), (4, 4));
 
     assert_eq!(
         LoadOption::parse(&opt[..5]),
@@ -1361,14 +1361,14 @@ fn load_option_round_trip() {
     let lo = LoadOption::parse(&cut).unwrap();
     assert_eq!(
         lo.device_path().next(),
-        Some(Err(load_option::DevicePathError::Truncated))
+        Some(Err(cardea_devpath::Error::Truncated))
     );
     let mut bad = opt.clone();
     bad[20 + 2..20 + 4].copy_from_slice(&2u16.to_le_bytes()); // node length below its header
     let lo = LoadOption::parse(&bad).unwrap();
     assert_eq!(
         lo.device_path().next(),
-        Some(Err(load_option::DevicePathError::BadNodeLength))
+        Some(Err(cardea_devpath::Error::BadNodeLength))
     );
     for len in 0..opt.len() {
         let _ = LoadOption::parse(&opt[..len]).map(|o| o.device_path().count());
@@ -1439,8 +1439,8 @@ fn fixture_lists_variables() {
             lo.description,
             lo.file_path_list.len(),
             nodes.len(),
-            nodes[0].unwrap().node_type,
-            nodes[0].unwrap().sub_type,
+            nodes[0].unwrap().kind,
+            nodes[0].unwrap().sub,
             lo.optional_data.len()
         );
         assert!(nodes.iter().all(Result::is_ok));

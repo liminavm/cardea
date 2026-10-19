@@ -13,7 +13,7 @@ use r_efi::protocols::{device_path as dp, rng};
 
 use super::{Buf, Queue, Transport};
 use crate::abi::{self, InOut, status};
-use crate::efi::devpath::DevicePath;
+use crate::efi::devpath::{self, DevicePath};
 use crate::efi::handles;
 use crate::sync::Global;
 
@@ -123,7 +123,10 @@ pub fn add(t: Transport) {
         let _ = handles::install_many(
             &mut h,
             &[
-                (dp::PROTOCOL_GUID, (*r).path.as_ptr() as *mut c_void),
+                (
+                    dp::PROTOCOL_GUID,
+                    devpath::as_interface(&(*r).path) as *mut c_void,
+                ),
                 (rng::PROTOCOL_GUID, r as *mut c_void),
             ],
         );

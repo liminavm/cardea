@@ -60,14 +60,14 @@ fn child(p: &Partition) -> Child {
             mbr_type,
             signature_type,
             signature,
-        } => DevicePath::new().hard_drive(
-            p.number(),
-            p.start_lba(),
-            p.num_blocks(),
-            &signature,
+        } => DevicePath::new().hard_drive(&devpath::HardDrive {
+            number: p.number(),
+            start: p.start_lba(),
+            size: p.num_blocks(),
+            signature,
             mbr_type,
             signature_type,
-        ),
+        }),
         MediaNode::CdRom { boot_entry } => {
             let mut data = Vec::with_capacity(20);
             data.extend_from_slice(&boot_entry.to_le_bytes());
@@ -141,7 +141,7 @@ pub fn publish(parent: *mut BlockDevice, child: Child) -> *mut BlockDevice {
         logical_blocks_per_physical_block: 1,
         optimal_transfer_length_granularity: 0,
     };
-    let path = DevicePath(p.path.0.clone()).append(&child.node.0);
+    let path = p.path.clone().append(child.node.as_bytes());
     block::publish(
         Backend::Partition {
             parent,

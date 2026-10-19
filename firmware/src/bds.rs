@@ -65,29 +65,28 @@ fn boot_var_name(n: u16) -> String {
 
 /// Every full device path a boot option's path may stand for.
 fn expand(path: &[u8]) -> Vec<Vec<u8>> {
-    let Some(first) = devpath::nodes(path).next() else {
+    let Some(first) = devpath::valid_nodes(path).next() else {
         return Vec::new();
     };
-    if first.ty == devpath::TYPE_MEDIA && first.sub == devpath::MEDIA_HARDDRIVE {
-        // Short form: find the partition whose node matches, as edk2's
-        // BmMatchPartitionDevicePathNode does: number, MBR type, signature type and signature.
-        let Some(want) = hard_drive_identity(&first) else {
+    if first.is(devpath::TYPE_MEDIA, devpath::MEDIA_HARDDRIVE) {
+        // Short form: find the partition whose node matches (`HardDrive::identity`).
+        let Some(want) = devpath::HardDrive::parse(&first).map(|h| h.identity()) else {
             return Vec::new();
         };
-        let rest = &path[first.bytes.len()..];
+        let rest = &path[first.bytes().len()..];
         return block::DEVICES.with(|v| {
             v.iter()
                 .filter_map(|&d| {
                     // SAFETY: every pointer in DEVICES is a leaked Box that lives for the boot.
                     let d = unsafe { &*d };
-                    let last = devpath::nodes(&d.path.0).last()?;
-                    (hard_drive_identity(&last)? == want)
-                        .then(|| DevicePath(d.path.0.clone()).append(rest).0)
+                    let last = devpath::valid_nodes(d.path.as_bytes()).last()?;
+                    (devpath::HardDrive::parse(&last)?.identity() == want)
+                        .then(|| d.path.clone().append(rest).into_bytes())
                 })
                 .collect()
         });
     }
-    if first.ty == devpath::TYPE_MEDIA && first.sub == devpath::MEDIA_FILEPATH {
+    if first.is(devpath::TYPE_MEDIA, devpath::MEDIA_FILEPATH) {
         // Short form: the file on every file system.
         return fs::file_systems()
             .into_iter()
@@ -95,21 +94,12 @@ fn expand(path: &[u8]) -> Vec<Vec<u8>> {
             .map(|p| {
                 // SAFETY: an installed device path interface, which its installer keeps valid
                 // until it uninstalls it (UEFI 2.10 §7.3.2); it is copied before anything runs.
-                DevicePath(unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec())
-                    .append(path)
-                    .0
+                let fsp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
+                DevicePath::new().append(fsp).append(path).into_bytes()
             })
             .collect();
     }
     alloc::vec![path.to_vec()]
-}
-
-/// What identifies a partition in a hard-drive node: (number, MBR type, signature type,
-/// signature).
-fn hard_drive_identity(n: &devpath::Node) -> Option<(u32, u8, u8, [u8; 16])> {
-    let (number, sig, sig_type) = devpath::hard_drive_signature(n)?;
-    let mbr_type = *n.data().get(36)?;
-    Some((number, mbr_type, sig_type, sig))
 }
 
 /// A path that names a device but no file means "boot that device": its file systems' default
@@ -124,16 +114,17 @@ fn device_defaults(path: &[u8]) -> Vec<Vec<u8>> {
             let fsp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
             devpath::prefix_len(path, fsp)?;
             Some(
-                DevicePath(fsp.to_vec())
+                DevicePath::new()
+                    .append(fsp)
                     .file(&DEFAULT_LOADER.encode_utf16().collect::<Vec<_>>())
-                    .0,
+                    .into_bytes(),
             )
         })
         .collect()
 }
 
 fn names_a_file(path: &[u8]) -> bool {
-    devpath::nodes(path).any(|n| n.ty == devpath::TYPE_MEDIA && n.sub == devpath::MEDIA_FILEPATH)
+    devpath::names_a_file(path)
 }
 
 /// Load and start one image. Returns only if the image could not be loaded or returned.
@@ -145,7 +136,7 @@ fn launch(path: &[u8], options: &[u8], description: &str) -> Status {
     events::signal_group(&efi::EVENT_GROUP_AFTER_READY_TO_BOOT);
     // A boot option's path is the OS's bytes: rebuilt node by node and ended, it is the path
     // an image is loaded from and measured with, whatever the option held after its nodes.
-    let path = DevicePath::new().append(path).0;
+    let path = DevicePath::new().append(path).into_bytes();
     let handle = match image::load_from_path(image::firmware_handle(), &path) {
         Ok(h) => h,
         Err(s) => {
@@ -264,10 +255,11 @@ pub fn boot() -> ! {
             };
             // SAFETY: an installed device path interface, which its installer keeps valid until
             // it uninstalls it (UEFI 2.10 §7.3.2); it is copied before anything runs.
-            let path =
-                DevicePath(unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec())
-                    .file(&DEFAULT_LOADER.encode_utf16().collect::<Vec<_>>());
-            if launch(&path.0, &[], "the default loader") == Status::SUCCESS {
+            let fsp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
+            let path = DevicePath::new()
+                .append(fsp)
+                .file(&DEFAULT_LOADER.encode_utf16().collect::<Vec<_>>());
+            if launch(path.as_bytes(), &[], "the default loader") == Status::SUCCESS {
                 break;
             }
         }

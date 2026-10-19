@@ -20,7 +20,7 @@ use r_efi::efi::{self, Boolean, Handle, Status};
 use r_efi::protocols::{block_io, device_path as dp, disk_io};
 
 use crate::abi;
-use crate::efi::devpath::DevicePath;
+use crate::efi::devpath::{self, DevicePath};
 use crate::efi::handles;
 use crate::sync::Global;
 use crate::virtio::blk::VirtioBlk;
@@ -404,7 +404,10 @@ pub fn publish(backend: Backend, media: block_io::Media, path: DevicePath) -> *m
         let _ = handles::install_many(
             &mut h,
             &[
-                (dp::PROTOCOL_GUID, d.path.as_ptr() as *mut c_void),
+                (
+                    dp::PROTOCOL_GUID,
+                    devpath::as_interface(&d.path) as *mut c_void,
+                ),
                 (block_io::PROTOCOL_GUID, dev as *mut c_void),
                 (
                     disk_io::PROTOCOL_GUID,

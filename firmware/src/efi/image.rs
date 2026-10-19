@@ -240,11 +240,11 @@ pub fn load(
     } else {
         devpath::DevicePath::new().append(&full[consumed.min(full.len())..])
     };
-    let file_path = rest.leak();
+    let file_path = devpath::leak(rest);
     let full_path = if full.is_empty() {
         null_mut()
     } else {
-        devpath::DevicePath::new().append(full).leak()
+        devpath::leak(devpath::DevicePath::new().append(full))
     };
     let (code_type, data_type) = match loaded.subsystem {
         11 => (efi::BOOT_SERVICES_CODE, efi::BOOT_SERVICES_DATA),

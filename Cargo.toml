@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/acpi",
     "crates/bounds",
+    "crates/devpath",
     "crates/fat",
     "crates/gfx",
     "crates/memmap",
@@ -19,6 +20,7 @@ members = [
 default-members = [
     "crates/acpi",
     "crates/bounds",
+    "crates/devpath",
     "crates/fat",
     "crates/gfx",
     "crates/memmap",
@@ -41,6 +43,7 @@ publish = false
 [workspace.dependencies]
 cardea-acpi = { path = "crates/acpi" }
 cardea-bounds = { path = "crates/bounds" }
+cardea-devpath = { path = "crates/devpath" }
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }
 cardea-memmap = { path = "crates/memmap" }
