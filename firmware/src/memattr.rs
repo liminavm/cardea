@@ -182,10 +182,12 @@ static PROTOCOL: Global<ma::Protocol> = Global::new(ma::Protocol {
 
 pub fn install() {
     let mut h: Handle = null_mut();
-    let _ = handles::install_many(
+    if let Err(e) = handles::install_many(
         &mut h,
         &[(ma::PROTOCOL_GUID, PROTOCOL.as_ptr() as *mut c_void)],
-    );
+    ) {
+        crate::debug!("cardea: the memory attribute protocol is not installed: {e:?}");
+    }
 }
 
 /// Pages just returned to the free memory lose their attributes. When that would split a block
@@ -201,8 +203,9 @@ pub fn released(start: u64, pages: u64) {
     }
 }
 
-/// The table installed last, freed when a later one replaces it.
-static TABLE: Global<Option<*mut u8>> = Global::new(None);
+/// The table installed last, freed when a later one replaces it, and the runtime regions it
+/// describes.
+static TABLE: Global<Option<(*mut u8, u64)>> = Global::new(None);
 
 const HEADER: usize = 16;
 
@@ -223,6 +226,7 @@ fn table_attributes(r: &cardea_memmap::Region) -> Option<u64> {
 /// firmware's own runtime memory is laid out. Without memory for it the OS gets the previous
 /// one, or none; it then maps runtime memory by type alone.
 pub fn install_table() {
+    let described = runtime_regions();
     let count = mem::MEMORY.with(|m| {
         m.map
             .regions()
@@ -266,7 +270,30 @@ pub fn install_table() {
         let _ = mem::free_pool(p);
         return;
     }
-    if let Some(old) = TABLE.with(|t| t.replace(p)) {
+    if let Some((old, _)) = TABLE.with(|t| t.replace((p, described))) {
         let _ = mem::free_pool(old);
+    }
+}
+
+/// The runtime regions of the map, as a fingerprint of their types and extents.
+fn runtime_regions() -> u64 {
+    mem::MEMORY.with(|m| {
+        m.map
+            .regions()
+            .iter()
+            .filter(|r| table_attributes(r).is_some())
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, r| {
+                [u64::from(r.kind), r.start(), r.pages()]
+                    .into_iter()
+                    .fold(h, |h, v| (h ^ v).wrapping_mul(0x0000_0100_0000_01b3))
+            })
+    })
+}
+
+/// An image allocated or freed memory: once a table is installed, it must keep describing
+/// every runtime region (as edk2 reinstalls it on runtime allocations after ReadyToBoot).
+pub fn refresh() {
+    if TABLE.with(|t| t.is_some_and(|(_, d)| d != runtime_regions())) {
+        install_table();
     }
 }

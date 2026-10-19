@@ -71,6 +71,7 @@ unsafe extern "efiapi" fn allocate_pages(
     match mem::allocate_image_pages(how, kind, pages as u64, addr.get()) {
         Ok(a) => {
             addr.set(a);
+            crate::memattr::refresh();
             Status::SUCCESS
         }
         Err(e) => mem_status(e),
@@ -78,7 +79,9 @@ unsafe extern "efiapi" fn allocate_pages(
 }
 
 unsafe extern "efiapi" fn free_pages(addr: efi::PhysicalAddress, pages: usize) -> Status {
-    status(mem::free_image_pages(addr, pages as u64).map_err(mem_status))
+    let s = status(mem::free_image_pages(addr, pages as u64).map_err(mem_status));
+    crate::memattr::refresh();
+    s
 }
 
 unsafe extern "efiapi" fn get_memory_map(
@@ -154,6 +157,7 @@ unsafe extern "efiapi" fn allocate_pool(
     match mem::allocate_pool(kind, size) {
         Ok(p) => {
             buf.set(p as *mut c_void);
+            crate::memattr::refresh();
             Status::SUCCESS
         }
         Err(e) => mem_status(e),
@@ -161,7 +165,9 @@ unsafe extern "efiapi" fn allocate_pool(
 }
 
 unsafe extern "efiapi" fn free_pool(buf: *mut c_void) -> Status {
-    status(mem::free_pool(buf as *mut u8).map_err(mem_status))
+    let s = status(mem::free_pool(buf as *mut u8).map_err(mem_status));
+    crate::memattr::refresh();
+    s
 }
 
 unsafe extern "efiapi" fn create_event(

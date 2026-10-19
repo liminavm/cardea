@@ -851,8 +851,32 @@ fn runtime(kind: u32, attrs: u64) -> bool {
 
 /// The EFI_MEMORY_ATTRIBUTES_TABLE describes every runtime region of the memory map, each
 /// exactly, code read-only and data execute-never, in descriptors the OS accepts
-/// (Linux's `efi_memattr_init` and `entry_is_valid`).
+/// (Linux's `efi_memattr_init` and `entry_is_valid`) — also after an image allocates runtime
+/// memory past ReadyToBoot, and after it frees it.
 fn the_memory_attributes_table_describes_runtime_memory() -> Result<(), &'static str> {
+    table_describes_runtime_memory()?;
+    let mut a: efi::PhysicalAddress = 0;
+    // SAFETY: AllocatePages with an out-parameter.
+    let s = unsafe {
+        (bs().allocate_pages)(
+            efi::ALLOCATE_ANY_PAGES,
+            efi::RUNTIME_SERVICES_DATA,
+            2,
+            &mut a,
+        )
+    };
+    if s != Status::SUCCESS {
+        return Err("AllocatePages of runtime data failed");
+    }
+    let grown = table_describes_runtime_memory();
+    // SAFETY: the pages just allocated.
+    unsafe { (bs().free_pages)(a, 2) };
+    grown.map_err(|_| "the table misses runtime memory allocated after ReadyToBoot")?;
+    table_describes_runtime_memory()
+        .map_err(|_| "the table still describes runtime memory that was freed")
+}
+
+fn table_describes_runtime_memory() -> Result<(), &'static str> {
     let st = st();
     // SAFETY: the firmware's configuration table, `number_of_table_entries` long.
     let tables =

@@ -37,6 +37,13 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'the memory attributes table may go stale after ReadyToBoot',
+        'firmware/src/memattr.rs',
+        '    if TABLE.with(|t| t.is_some_and(|(_, d)| d != runtime_regions())) {\n',
+        '    if false {\n',
+        'hostile:the_memory_attributes_table_describes_runtime_memory',
+    ),
+    (
         'a runtime service may return with the caller\'s x18 changed',
         'firmware/src/runtime.rs',
         '                    "ldp x18, x30, [sp], #16",\n',
