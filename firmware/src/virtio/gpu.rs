@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
+use cardea_gfx::Pixel;
 use r_efi::efi::{self, Handle, Status};
 use r_efi::protocols::{device_path as dp, graphics_output as gop};
 
@@ -173,9 +174,8 @@ pub struct Gpu {
     modes: Vec<(u32, u32)>,
     pub width: u32,
     pub height: u32,
-    pub fb: *mut u32,
-    fb_pages: u64,
-    live: bool,
+    /// The framebuffer, while the scanout shows it.
+    fb: Option<mem::Pages>,
 }
 
 #[repr(C)]
@@ -216,7 +216,7 @@ impl Gpu {
     }
 
     fn release(&mut self) {
-        if !self.live {
+        if self.fb.is_none() {
             return;
         }
         let off = SetScanout {
@@ -236,8 +236,8 @@ impl Gpu {
             resource_id: RESOURCE_ID,
             padding: 0,
         });
-        let _ = mem::free_pages(self.fb as u64, self.fb_pages);
-        self.live = false;
+        // Only now that the device has let go of them.
+        self.fb = None;
     }
 
     fn set_mode(&mut self, width: u32, height: u32) -> bool {
@@ -249,14 +249,9 @@ impl Gpu {
         let Ok(length) = u32::try_from(bytes) else {
             return false;
         };
-        let pages = mem::pages_for(bytes);
-        let Ok(fb) =
-            mem::allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, pages, 0)
-        else {
+        let Ok(fb) = mem::Pages::any(efi::BOOT_SERVICES_DATA, mem::pages_for(bytes)) else {
             return false;
         };
-        // SAFETY: `pages` fresh pages at `fb`, ours until `free_pages`.
-        unsafe { core::ptr::write_bytes(fb as *mut u8, 0, bytes as usize) };
         let ok = self.command(&Create2d {
             hdr: Header::cmd(CMD_RESOURCE_CREATE_2D),
             resource_id: RESOURCE_ID,
@@ -267,7 +262,7 @@ impl Gpu {
             hdr: Header::cmd(CMD_RESOURCE_ATTACH_BACKING),
             resource_id: RESOURCE_ID,
             nr_entries: 1,
-            addr: fb,
+            addr: fb.addr(),
             length,
             padding: 0,
         }) && self.command(&SetScanout {
@@ -282,21 +277,22 @@ impl Gpu {
             resource_id: RESOURCE_ID,
         });
         if !ok {
-            let _ = mem::free_pages(fb, pages);
+            // The device may have been given the pages: they are taken back from it before
+            // they are freed.
+            self.fb = Some(fb);
+            self.release();
             return false;
         }
         self.width = width;
         self.height = height;
-        self.fb = fb as *mut u32;
-        self.fb_pages = pages;
-        self.live = true;
+        self.fb = Some(fb);
         self.flush(0, 0, width, height);
         true
     }
 
     /// Show the rectangle on the host.
     pub fn flush(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        if !self.live || w == 0 || h == 0 {
+        if self.fb.is_none() || w == 0 || h == 0 {
             return;
         }
         let rect = Rect {
@@ -323,7 +319,7 @@ impl Gpu {
 
 /// Run `f` on the display, if there is one.
 pub fn with_display<R>(f: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
-    GPU.with(|g| g.as_mut().filter(|g| g.live).map(f))
+    GPU.with(|g| g.as_mut().filter(|g| g.fb.is_some()).map(f))
 }
 
 /// What QueryMode and the mode structure say about a `width`×`height` mode: Blt-only.
@@ -398,12 +394,16 @@ unsafe extern "efiapi" fn set_mode(this: *mut gop::Protocol, mode: u32) -> Statu
     Status::SUCCESS
 }
 
-/// Framebuffer pixels in the display's own order, while it is live.
-fn pixels(g: &mut Gpu) -> &mut [u32] {
-    let len = g.width as usize * g.height as usize;
-    // SAFETY: `fb` is `len` pixels of pages the Gpu owns while `live`; `set_mode` bounded the
-    // mode so the product fits.
-    unsafe { core::slice::from_raw_parts_mut(g.fb, len) }
+impl Gpu {
+    /// The framebuffer's pixels in the display's own order; empty when there is none.
+    pub fn pixels(&mut self) -> &mut [Pixel] {
+        let len = self.width as usize * self.height as usize;
+        match &mut self.fb {
+            // `set_mode` sized the pages for the mode.
+            Some(p) => &mut p.as_mut_slice()[..len],
+            None => &mut [],
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,7 +432,7 @@ unsafe extern "efiapi" fn blt(
     let buf = buf as *mut u8;
     let r: Result<(), Error> = GPU.with(|g| {
         // No framebuffer to blit to: the device's failure, not the caller's arguments.
-        let g = g.as_mut().filter(|g| g.live).ok_or(Error::Device)?;
+        let g = g.as_mut().filter(|g| g.fb.is_some()).ok_or(Error::Device)?;
         let fw = g.width as usize;
         // Every index below comes from the plan: inside the display, and no offset wraps.
         let p = blt::plan(op, sx, sy, dx, dy, w, h, delta, fw, g.height as usize)
@@ -441,14 +441,14 @@ unsafe extern "efiapi" fn blt(
         // The bytes of the caller's buffer a buffer operation's window reaches, through its last
         // pixel: `plan` showed that sum does not wrap.
         let span = || p.buffer_offset(h - 1, w - 1) + PIXEL;
-        let fb = pixels(g);
+        let fb = g.pixels();
         match op {
             Op::VideoFill => {
                 // SAFETY: the caller's fill pixel (abi contract); `read` takes any alignment.
                 let c = unsafe { abi::read(buf as *const u32) }.ok_or(Error::Invalid)?;
                 for y in 0..h {
                     let row = blt::video_index(fw, v.x, v.y + y);
-                    fb[row..row + w].fill(c);
+                    fb[row..row + w].fill(Pixel(c));
                 }
             }
             Op::VideoToBuffer => {
@@ -457,7 +457,7 @@ unsafe extern "efiapi" fn blt(
                 let out = unsafe { abi::slice_mut(buf, span()) }.ok_or(Error::Invalid)?;
                 for y in 0..h {
                     for x in 0..w {
-                        let c = fb[blt::video_index(fw, v.x + x, v.y + y)];
+                        let c = fb[blt::video_index(fw, v.x + x, v.y + y)].0;
                         let o = p.buffer_offset(y, x);
                         out[o..o + PIXEL].copy_from_slice(&c.to_ne_bytes());
                     }
@@ -472,7 +472,7 @@ unsafe extern "efiapi" fn blt(
                         let o = p.buffer_offset(y, x);
                         let mut c = [0; PIXEL];
                         c.copy_from_slice(&src[o..o + PIXEL]);
-                        fb[blt::video_index(fw, v.x + x, v.y + y)] = u32::from_ne_bytes(c);
+                        fb[blt::video_index(fw, v.x + x, v.y + y)] = Pixel(u32::from_ne_bytes(c));
                     }
                 }
             }
@@ -513,9 +513,7 @@ pub fn add(t: Transport) {
         modes: Vec::new(),
         width: 0,
         height: 0,
-        fb: null_mut(),
-        fb_pages: 0,
-        live: false,
+        fb: None,
     };
     let preferred = g.display_size().unwrap_or(DEFAULT_MODE);
     g.modes.push(preferred);

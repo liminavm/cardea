@@ -239,6 +239,79 @@ pub fn free_image_pages(start: u64, pages: u64) -> Result<(), Error> {
     MEMORY.with(|m| m.map.free(start, pages, Origin::Image))
 }
 
+/// Types every bit pattern of whose size is a value, with no padding: what a page may be viewed
+/// as.
+///
+/// # Safety
+///
+/// The implementor has no padding, no invalid bit patterns, and an alignment of at most a page.
+pub unsafe trait Plain: Copy {}
+
+// SAFETY: integers: no padding, every bit pattern valid, alignment at most 8.
+unsafe impl Plain for u8 {}
+// SAFETY: as for u8.
+unsafe impl Plain for u32 {}
+// SAFETY: a `#[repr(transparent)]` u32.
+unsafe impl Plain for cardea_gfx::Pixel {}
+
+/// Pages the firmware allocated and owns, zeroed: freed when dropped, unless leaked to whoever
+/// is handed their address (the OS, for a table).
+pub struct Pages {
+    start: u64,
+    pages: u64,
+}
+
+impl Pages {
+    fn zeroed(start: u64, pages: u64) -> Self {
+        let mut p = Pages { start, pages };
+        p.as_mut_slice::<u8>().fill(0);
+        p
+    }
+
+    /// `pages` pages anywhere.
+    pub fn any(kind: u32, pages: u64) -> Result<Self, Error> {
+        let start = allocate_pages(efi::ALLOCATE_ANY_PAGES, kind, pages, 0)?;
+        Ok(Self::zeroed(start, pages))
+    }
+
+    /// `pages` pages as low in memory as they fit.
+    pub fn lowest(kind: u32, pages: u64) -> Result<Self, Error> {
+        let start = MEMORY.with(|m| m.map.allocate_lowest(kind, pages))?;
+        Ok(Self::zeroed(start, pages))
+    }
+
+    pub fn addr(&self) -> u64 {
+        self.start
+    }
+
+    pub fn len(&self) -> usize {
+        // The map holds only pages of this address space.
+        (self.pages * PAGE) as usize
+    }
+
+    /// The pages as `T`s, as many as fit whole.
+    pub fn as_mut_slice<T: Plain>(&mut self) -> &mut [T] {
+        let n = self.len() / core::mem::size_of::<T>();
+        // SAFETY: `pages` pages at `start`, allocated by the map for us alone and live until
+        // this is dropped; page-aligned, which `Plain` bounds `T`'s alignment by, and any bytes
+        // are a `T`. The borrow of `self` keeps the slice unique.
+        unsafe { core::slice::from_raw_parts_mut(self.start as *mut T, n) }
+    }
+
+    /// Give the pages up for the rest of the boot; their address.
+    pub fn leak(self) -> u64 {
+        let start = self.start;
+        core::mem::forget(self);
+        start
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        let _ = free_pages(self.start, self.pages);
+    }
+}
+
 pub fn allocate_pool(kind: u32, size: usize) -> Result<*mut u8, Error> {
     MEMORY.with(|m| m.allocate_pool(kind, size))
 }

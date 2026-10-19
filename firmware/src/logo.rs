@@ -3,13 +3,7 @@
 
 //! The boot logo, centred on the display, and its copy for the OS's BGRT.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the framebuffer and the logo's pages are raw pointers until the Gpu and the \
-              page allocator hand out slices"
-)]
-
-use cardea_gfx::{Bmp, LinearFramebuffer, Pixel, draw_bmp_centered};
+use cardea_gfx::{Bmp, LinearFramebuffer, draw_bmp_centered};
 use r_efi::efi;
 
 use crate::mem;
@@ -29,21 +23,16 @@ pub fn show() -> Option<(u64, u32, u32)> {
     }
     let bmp = Bmp::parse(LOGO).ok()?;
     let rect = gpu::with_display(|g| {
-        let len = g.width as usize * g.height as usize;
-        let buf = unsafe { core::slice::from_raw_parts_mut(g.fb as *mut Pixel, len) };
-        let mut fb =
-            LinearFramebuffer::with_flush(buf, g.width, g.height, g.width as usize, |_| {}).ok()?;
+        let (w, h) = (g.width, g.height);
+        let mut fb = LinearFramebuffer::with_flush(g.pixels(), w, h, w as usize, |_| {}).ok()?;
         let r = draw_bmp_centered(&mut fb, &bmp).ok()?;
         Some(r)
     })
     .flatten()?;
     gpu::with_display(|g| g.flush(rect.x, rect.y, rect.width, rect.height));
-    let copy = mem::MEMORY
-        .with(|m| {
-            m.map
-                .allocate_lowest(efi::BOOT_SERVICES_DATA, mem::pages_for(LOGO.len() as u64))
-        })
-        .ok()?;
-    unsafe { core::ptr::copy_nonoverlapping(LOGO.as_ptr(), copy as *mut u8, LOGO.len()) };
-    Some((copy, rect.x, rect.y))
+    let mut copy =
+        mem::Pages::lowest(efi::BOOT_SERVICES_DATA, mem::pages_for(LOGO.len() as u64)).ok()?;
+    copy.as_mut_slice::<u8>()[..LOGO.len()].copy_from_slice(LOGO);
+    // The OS's, through the BGRT.
+    Some((copy.leak(), rect.x, rect.y))
 }

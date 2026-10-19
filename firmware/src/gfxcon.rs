@@ -4,11 +4,6 @@
 //! The graphical text console on the GOP display: a [`TextSink`] that draws cells with
 //! cardea-gfx's font and palette, in the text modes cardea-gfx lays out for the screen size.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the framebuffer is a raw pointer until the Gpu owns it as a slice"
-)]
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -29,9 +24,8 @@ struct GfxSink {
 /// Draw on the display's framebuffer.
 fn with_fb<R>(f: impl FnOnce(&mut LinearFramebuffer<'_>) -> R) -> Option<R> {
     gpu::with_display(|g: &mut Gpu| {
-        let len = g.width as usize * g.height as usize;
-        let buf = unsafe { core::slice::from_raw_parts_mut(g.fb as *mut Pixel, len) };
-        let mut fb = LinearFramebuffer::new(buf, g.width, g.height, g.width as usize).ok()?;
+        let (w, h) = (g.width, g.height);
+        let mut fb = LinearFramebuffer::new(g.pixels(), w, h, w as usize).ok()?;
         Some(f(&mut fb))
     })
     .flatten()
