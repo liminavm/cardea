@@ -11,7 +11,7 @@ use core::ptr::null_mut;
 use r_efi::efi::{Handle, Status};
 use r_efi::protocols::{device_path as dp, rng};
 
-use super::{Buf, Queue, Transport};
+use super::{Buf, Queue, Transport, Written};
 use crate::efi::devpath::DevicePath;
 use crate::efi::handles;
 use crate::sync::Global;
@@ -57,9 +57,8 @@ pub fn fill(out: &mut [u8]) -> bool {
         let mut done = 0;
         while done < len {
             let chunk = &mut out[done..(done + 4096).min(len)];
-            let chunk_len = chunk.len();
-            match q.request(&[Buf::device_writes(chunk)]) {
-                Ok(n) if n > 0 => done += (n as usize).min(chunk_len),
+            match q.request(&[Buf::device_writes(chunk)]).map(Written::bytes) {
+                Ok(Some(n)) if n > 0 => done += n as usize,
                 _ => return false,
             }
         }

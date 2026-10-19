@@ -163,8 +163,10 @@ pub fn poll() {
     let mut pressed: Vec<(u16, u32)> = Vec::new();
     KEYBOARDS.with(|ks| {
         for k in ks.iter_mut() {
-            while let Ok(Some((i, len))) = k.queue.poll_used() {
-                if len as usize >= core::mem::size_of::<Event>()
+            while let Ok(Some((i, written))) = k.queue.poll_used() {
+                if written
+                    .bytes()
+                    .is_some_and(|n| n as usize >= core::mem::size_of::<Event>())
                     && let Some(e) = k.events.get(i as usize).copied()
                     && e.kind == EV_KEY
                 {

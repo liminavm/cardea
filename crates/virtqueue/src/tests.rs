@@ -10,6 +10,10 @@ use std::vec::Vec;
 
 use super::*;
 
+fn wrote(len: u32, writable: u32) -> Written {
+    Written { len, writable }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answer {
     /// Complete each posted chain with its writable length.
@@ -186,7 +190,7 @@ fn a_request_completes_with_the_length_the_device_wrote() {
     let mut data = [0u8; 64];
     assert_eq!(
         q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT),
-        Ok(64)
+        Ok(wrote(64, 64))
     );
     assert_eq!(dev.taken, [0]);
     assert_eq!(dev.resets, 0);
@@ -200,7 +204,7 @@ fn a_request_completes_with_the_length_the_device_wrote() {
     // A second request reuses descriptor 0 and the ring advances.
     assert_eq!(
         q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT),
-        Ok(64)
+        Ok(wrote(64, 64))
     );
     assert_eq!(dev.taken, [0, 0]);
     assert_eq!(q.next_avail, 2);
@@ -276,28 +280,32 @@ fn a_used_entry_with_an_id_above_the_ring_is_malformed() {
 }
 
 #[test]
-fn a_length_beyond_the_writable_bytes_is_malformed() {
-    let mut dev = Fake::new(8, Answer::WithLen(65));
+fn a_length_beyond_the_writable_bytes_is_withheld_and_the_device_stays_live() {
+    // libkrun's virtio-blk reports the bytes it read for a write; the request still succeeded.
+    let mut dev = Fake::new(8, Answer::WithLen(1024));
     let mut q = Queue::new(0, dev.layout);
     let header = [1u8; 16];
     let mut data = [0u8; 64];
-    assert_eq!(
-        q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT),
-        Err(Error::Malformed(Malformed::Len(65)))
-    );
-    assert_eq!(dev.resets, 1);
-    // The exact writable length is fine; a short write too.
+    let w = q
+        .request(&mut dev, &blk_like(&header, &mut data), TIMEOUT)
+        .unwrap();
+    assert_eq!(w.bytes(), None);
+    assert_eq!(dev.resets, 0);
+    assert!(q.is_live());
+    // The exact writable length is given; a short write too.
     let mut dev = Fake::new(8, Answer::WithLen(64));
     let mut q = Queue::new(0, dev.layout);
     assert_eq!(
-        q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT),
-        Ok(64)
+        q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT)
+            .map(Written::bytes),
+        Ok(Some(64))
     );
     let mut dev = Fake::new(8, Answer::WithLen(1));
     let mut q = Queue::new(0, dev.layout);
     assert_eq!(
-        q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT),
-        Ok(1)
+        q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT)
+            .map(Written::bytes),
+        Ok(Some(1))
     );
 }
 
@@ -329,7 +337,7 @@ fn the_used_index_wraps_past_65535() {
     for _ in 0..5 {
         assert_eq!(
             q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT),
-            Ok(64)
+            Ok(wrote(64, 64))
         );
     }
     assert_eq!(q.last_used, 3);
@@ -348,8 +356,8 @@ fn receive_buffers_are_polled_and_recycled() {
     // The device fills 2, then 0.
     dev.push_used(2, 8);
     dev.push_used(0, 8);
-    assert_eq!(q.poll_used(&mut dev), Ok(Some((2, 8))));
-    assert_eq!(q.poll_used(&mut dev), Ok(Some((0, 8))));
+    assert_eq!(q.poll_used(&mut dev), Ok(Some((2, wrote(8, 8)))));
+    assert_eq!(q.poll_used(&mut dev), Ok(Some((0, wrote(8, 8)))));
     assert_eq!(q.poll_used(&mut dev), Ok(None));
     // Recycling one the device still holds is the driver's mistake, refused without a reset.
     assert_eq!(q.recycle(&mut dev, 1), Err(Error::BadRequest));
@@ -358,14 +366,12 @@ fn receive_buffers_are_polled_and_recycled() {
     q.recycle(&mut dev, 2).unwrap();
     q.recycle(&mut dev, 0).unwrap();
     assert_eq!(dev.taken, [0, 1, 2, 3, 2, 0]);
-    // Filled again, with a length longer than the 8-byte buffer: malformed.
+    // Filled again, with a length longer than the 8-byte buffer: the length is withheld.
     dev.push_used(2, 9);
-    assert_eq!(
-        q.poll_used(&mut dev),
-        Err(Error::Malformed(Malformed::Len(9)))
-    );
-    assert_eq!(dev.resets, 1);
-    assert!(!q.is_live());
+    assert_eq!(q.poll_used(&mut dev), Ok(Some((2, wrote(9, 8)))));
+    assert_eq!(wrote(9, 8).bytes(), None);
+    assert_eq!(dev.resets, 0);
+    assert!(q.is_live());
 }
 
 #[test]
@@ -391,7 +397,7 @@ fn a_device_completing_the_same_buffer_twice_is_malformed() {
     let mut events = [[0u8; 8]; 1];
     let bufs: Vec<Buf<'_>> = events.iter_mut().map(Buf::device_writes).collect();
     q.post_receive(&mut dev, &bufs).unwrap();
-    assert_eq!(q.poll_used(&mut dev), Ok(Some((0, 8))));
+    assert_eq!(q.poll_used(&mut dev), Ok(Some((0, wrote(8, 8)))));
     assert_eq!(
         q.poll_used(&mut dev),
         Err(Error::Malformed(Malformed::Id(0)))
