@@ -5,16 +5,14 @@
 //! terminal with VT100 sequences, and the graphics console when there is a display), and one
 //! EFI_SIMPLE_TEXT_INPUT(_EX)_PROTOCOL fed by every input (serial and virtio keyboards).
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::fmt::{self, Write};
 use core::ptr::null_mut;
+
+use cardea_fallible::{OutOfMemory, TryVec, try_push_back};
 
 use r_efi::efi::{self, Boolean, Event, Handle, Status};
 use r_efi::protocols::{
@@ -29,7 +27,7 @@ use crate::{arch, serial};
 /// A text output the console mirrors to.
 pub trait TextSink {
     /// Columns and rows of each mode this output supports, mode 0 first.
-    fn modes(&self) -> Vec<(usize, usize)>;
+    fn modes(&self) -> Result<Vec<(usize, usize)>, OutOfMemory>;
     fn set_mode(&mut self, mode: usize);
     fn put(&mut self, c: u16, attr: u8, col: usize, row: usize);
     fn scroll_up(&mut self, attr: u8);
@@ -195,6 +193,16 @@ fn serial_out(bytes: &[u8]) {
     serial::write_bytes_raw(bytes);
 }
 
+/// The serial terminal as a formatting target, for its escape sequences.
+struct SerialOut;
+
+impl Write for SerialOut {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        serial_out(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// The serial line gets VT100: colours and cursor addressing, and box drawing as plain ASCII so
 /// any terminal (and any log scraper) reads it.
 fn serial_char(c: u16) {
@@ -225,13 +233,13 @@ fn serial_attr(attr: u8) {
     const ANSI: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
     let fg = attr & 0x0f;
     let bg = (attr >> 4) & 0x07;
-    let mut s = alloc::format!("\x1b[0;{}", if fg & 8 != 0 { "1;" } else { "" });
-    s.push_str(&alloc::format!(
-        "{};{}m",
+    let _ = write!(
+        SerialOut,
+        "\x1b[0;{}{};{}m",
+        if fg & 8 != 0 { "1;" } else { "" },
         30 + ANSI[(fg & 7) as usize],
         40 + ANSI[bg as usize]
-    ));
-    serial_out(s.as_bytes());
+    );
 }
 
 fn output(s: &mut State, m: &mut View, text: &[u16]) {
@@ -286,11 +294,23 @@ unsafe extern "efiapi" fn reset(_this: *mut sto::Protocol, _ext: Boolean) -> Sta
 
 unsafe extern "efiapi" fn output_string(_this: *mut sto::Protocol, s: *mut u16) -> Status {
     // SAFETY: the caller's NUL-terminated string (abi contract).
-    let Some(text) = (unsafe { abi::str16(s, OUTPUT_STRING_MAX) }) else {
+    let Some(len) = (unsafe { abi::str16(s, OUTPUT_STRING_MAX) }).map(<[u16]>::len) else {
         return Status::INVALID_PARAMETER;
     };
-    let text = text.to_vec();
-    with(|st, m| output(st, m, &text));
+    // A piece at a time through a copy: nothing of the caller's string is borrowed while the
+    // output writes the display, where the string itself may lie.
+    let mut piece = [0u16; 128];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(piece.len());
+        // SAFETY: characters `done..done + n` of the string `str16` just measured.
+        let Some(part) = (unsafe { abi::slice(s.wrapping_add(done).cast_const(), n) }) else {
+            return Status::INVALID_PARAMETER;
+        };
+        piece[..n].copy_from_slice(part);
+        with(|st, m| output(st, m, &piece[..n]));
+        done += n;
+    }
     Status::SUCCESS
 }
 
@@ -394,7 +414,7 @@ fn move_cursor(col: usize, row: usize) -> Result<(), Error> {
         }
         m.col = col;
         m.row = row;
-        serial_out(alloc::format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        let _ = write!(SerialOut, "\x1b[{};{}H", row + 1, col + 1);
         for k in s.sinks.iter_mut() {
             k.cursor(col, row, m.visible);
             k.flush();
@@ -423,8 +443,16 @@ unsafe extern "efiapi" fn enable_cursor(_this: *mut sto::Protocol, visible: Bool
 
 /// Print firmware text through the console, as an image would.
 pub fn print(text: &str) {
-    let v: Vec<u16> = text.encode_utf16().collect();
-    with(|s, m| output(s, m, &v));
+    let mut piece = [0u16; 128];
+    let mut units = text.encode_utf16().peekable();
+    while units.peek().is_some() {
+        let n = piece
+            .iter_mut()
+            .zip(&mut units)
+            .map(|(p, u)| *p = u)
+            .count();
+        with(|s, m| output(s, m, &piece[..n]));
+    }
 }
 
 // Input.
@@ -445,17 +473,21 @@ pub const SCAN_ESC: u16 = 0x17;
 /// Queue a keystroke from any input device.
 pub fn push_key(scan: u16, unicode: u16, shift: u32, toggle: u8) {
     with(|s, _| {
+        // A key that finds the queue full, or no memory for it, is dropped.
         if s.keys.len() < 64 {
-            s.keys.push_back(stix::KeyData {
-                key: sti::InputKey {
-                    scan_code: scan,
-                    unicode_char: unicode,
+            let _ = try_push_back(
+                &mut s.keys,
+                stix::KeyData {
+                    key: sti::InputKey {
+                        scan_code: scan,
+                        unicode_char: unicode,
+                    },
+                    key_state: stix::KeyState {
+                        key_shift_state: shift | stix::SHIFT_STATE_VALID,
+                        key_toggle_state: toggle | stix::TOGGLE_STATE_VALID,
+                    },
                 },
-                key_state: stix::KeyState {
-                    key_shift_state: shift | stix::SHIFT_STATE_VALID,
-                    key_toggle_state: toggle | stix::TOGGLE_STATE_VALID,
-                },
-            });
+            );
         }
     });
 }
@@ -469,7 +501,11 @@ fn poll_serial() {
                 if s.serial_escape.is_empty() {
                     s.serial_escape_since = arch::micros();
                 }
-                s.serial_escape.push(b);
+                if s.serial_escape.try_push(b).is_err() {
+                    // No memory for the sequence: it is dropped, as an unknown one is.
+                    s.serial_escape.clear();
+                    return None;
+                }
                 return decode_escape(&mut s.serial_escape);
             }
             match b {
@@ -636,11 +672,10 @@ unsafe extern "efiapi" fn register_key_notify(
         return Status::INVALID_PARAMETER;
     };
     let n = with(|s, _| {
-        s.key_notifies.try_reserve(1).ok()?;
-        s.notify_registrations += 1;
         // Aligned, so it is a valid-looking pointer, and never null.
-        let n = s.notify_registrations << 3;
-        s.key_notifies.push(n);
+        let n = (s.notify_registrations + 1) << 3;
+        s.key_notifies.try_push(n).ok()?;
+        s.notify_registrations += 1;
         Some(n)
     })
     .flatten();
@@ -679,6 +714,7 @@ pub fn set_modifier_state(shift: u32, toggle: u8) {
 }
 
 /// Bring the console up with the serial terminal only; displays join with [`add_sink`].
+#[expect(clippy::disallowed_macros, reason = "boot-time: runs before any image")]
 pub fn init() {
     STATE.set(Some(State {
         modes: alloc::vec![(80, 25)],
@@ -745,7 +781,8 @@ pub fn init() {
 pub fn remove_sinks() {
     with(|s, m| {
         s.sinks.clear();
-        s.modes = alloc::vec![(80, 25)];
+        // Mode 0 is 80x25 whatever the outputs were.
+        s.modes.truncate(1);
         m.mode = 0;
         m.col = m.col.min(79);
         m.row = m.row.min(24);
@@ -754,10 +791,11 @@ pub fn remove_sinks() {
 
 /// Add a display to the console. Its modes replace the serial-only 80x25 list: mode 0 stays
 /// 80x25 (every output supports it) and the display's larger modes follow.
-pub fn add_sink(sink: Box<dyn TextSink>) {
+pub fn add_sink(sink: Box<dyn TextSink>) -> Result<(), OutOfMemory> {
     with(|s, m| {
-        s.modes = sink.modes();
-        s.sinks.push(sink);
+        let modes = sink.modes()?;
+        s.sinks.try_push(sink)?;
+        s.modes = modes;
         let mode = s.modes.len() - 1;
         m.mode = mode;
         for k in s.sinks.iter_mut() {
@@ -767,5 +805,7 @@ pub fn add_sink(sink: Box<dyn TextSink>) {
         }
         m.col = 0;
         m.row = 0;
-    });
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
 }

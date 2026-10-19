@@ -10,6 +10,7 @@
 //! freed only through `free_pages`) or an image's (`Origin::Image`, the only kind an image's
 //! FreePages reaches).
 
+use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
@@ -237,6 +238,29 @@ pub fn free_pages(start: u64, pages: u64) -> Result<(), Error> {
 /// Free pages an image allocated (FreePages).
 pub fn free_image_pages(start: u64, pages: u64) -> Result<(), Error> {
     MEMORY.with(|m| m.map.free(start, pages, Origin::Image))
+}
+
+/// `Box::new`, failing instead of halting when there is no memory.
+pub fn try_box<T>(value: T) -> Result<Box<T>, cardea_fallible::OutOfMemory> {
+    let layout = Layout::new::<T>();
+    if layout.size() == 0 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a zero-sized box allocates nothing"
+        )]
+        return Ok(Box::new(value));
+    }
+    // SAFETY: a layout of non-zero size, as `alloc` requires.
+    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<T>();
+    if p.is_null() {
+        return Err(cardea_fallible::OutOfMemory);
+    }
+    // SAFETY: fresh memory of `T`'s layout from the global allocator, written once and then
+    // owned by the box, which frees it with the same layout.
+    unsafe {
+        p.write(value);
+        Ok(Box::from_raw(p))
+    }
 }
 
 /// Types every bit pattern of whose size is a value, with no padding: what a page may be viewed

@@ -49,6 +49,7 @@ dependencies = [
  "cardea-bootmgr",
  "cardea-bounds",
  "cardea-devpath",
+ "cardea-fallible",
  "cardea-fat",
  "cardea-gfx",
  "cardea-handles",
@@ -103,6 +104,9 @@ version = "0.1.0"
 [[package]]
 name = "cardea-gfx"
 version = "0.1.0"
+dependencies = [
+ "cardea-fallible",
+]
 
 [[package]]
 name = "cardea-handles"

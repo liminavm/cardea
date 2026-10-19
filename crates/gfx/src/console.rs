@@ -25,13 +25,9 @@
 //! skipped; OutputString still reports them through [`Output::UnknownGlyph`]
 //! (`EFI_WARN_UNKNOWN_GLYPH`).
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
-use alloc::vec;
 use alloc::vec::Vec;
+
+use cardea_fallible::{TryVec, try_vec};
 
 use crate::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::framebuffer::{Damage, Framebuffer, Pixel, Rect};
@@ -75,6 +71,8 @@ const CURSOR_ROWS: core::ops::Range<u32> = 14..16;
 pub enum ConsoleError {
     /// The framebuffer cannot hold 80x25 cells.
     ScreenTooSmall,
+    /// `EFI_OUT_OF_RESOURCES`: no memory for the modes or the cells.
+    OutOfMemory,
     /// `EFI_UNSUPPORTED`: no valid mode is set, the mode number is invalid, the cursor
     /// position is outside the mode, or the attribute has bits above 0x7F.
     Unsupported,
@@ -172,23 +170,27 @@ impl TextConsole {
             delta_x: (width - columns * GLYPH_WIDTH) / 2,
             delta_y: (height - rows * GLYPH_HEIGHT) / 2,
         };
-        let mut modes = vec![make(80, 25)];
-        modes.push(if max_rows >= 50 {
-            make(80, 50)
-        } else {
-            TextMode {
-                columns: 0,
-                rows: 0,
-                delta_x: 0,
-                delta_y: 0,
-            }
-        });
+        let oom = |_| ConsoleError::OutOfMemory;
+        let mut modes = Vec::new();
+        modes.try_push(make(80, 25)).map_err(oom)?;
+        modes
+            .try_push(if max_rows >= 50 {
+                make(80, 50)
+            } else {
+                TextMode {
+                    columns: 0,
+                    rows: 0,
+                    delta_x: 0,
+                    delta_y: 0,
+                }
+            })
+            .map_err(oom)?;
         for (c, r) in EXTRA_MODES.into_iter().chain([(max_cols, max_rows)]) {
             if c <= max_cols
                 && r <= max_rows
                 && !modes.iter().any(|m| m.columns == c && m.rows == r)
             {
-                modes.push(make(c, r));
+                modes.try_push(make(c, r)).map_err(oom)?;
             }
         }
         Ok(TextConsole {
@@ -258,8 +260,9 @@ impl TextConsole {
         if self.mode == Some(mode) {
             return self.clear_screen(fb);
         }
+        self.cells =
+            try_vec(BLANK, (m.columns * m.rows) as usize).map_err(|_| ConsoleError::OutOfMemory)?;
         self.mode = Some(mode);
-        self.cells = vec![BLANK; (m.columns * m.rows) as usize];
         self.column = 0;
         self.row = 0;
         self.fill(fb, Rect::new(0, 0, self.width, self.height), PALETTE[0]);
@@ -537,6 +540,7 @@ impl TextConsole {
 mod tests {
     use super::*;
     use crate::framebuffer::LinearFramebuffer;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     fn utf16(s: &str) -> Vec<u16> {

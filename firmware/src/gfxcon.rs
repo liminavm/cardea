@@ -4,18 +4,16 @@
 //! The graphical text console on the GOP display: a [`TextSink`] that draws cells with
 //! cardea-gfx's font and palette, in the text modes cardea-gfx lays out for the screen size.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use cardea_gfx::console::PALETTE;
 use cardea_gfx::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
 use cardea_gfx::{Damage, Framebuffer, LinearFramebuffer, Pixel, Rect, TextConsole, TextMode};
 
+use cardea_fallible::{OutOfMemory, try_collect};
+
 use crate::console::{self, TextSink};
+use crate::mem;
 use crate::virtio::gpu::{self, Gpu};
 
 struct GfxSink {
@@ -74,11 +72,12 @@ impl GfxSink {
 }
 
 impl TextSink for GfxSink {
-    fn modes(&self) -> Vec<(usize, usize)> {
-        self.modes
-            .iter()
-            .map(|m| (m.columns as usize, m.rows as usize))
-            .collect()
+    fn modes(&self) -> Result<Vec<(usize, usize)>, OutOfMemory> {
+        try_collect(
+            self.modes
+                .iter()
+                .map(|m| (m.columns as usize, m.rows as usize)),
+        )
     }
 
     fn set_mode(&mut self, mode: usize) {
@@ -170,7 +169,8 @@ impl TextSink for GfxSink {
     }
 }
 
-/// Join the console once the display is up.
+/// Join the console once the display is up. Without the memory for it the console stays on
+/// the serial terminal alone.
 pub fn attach() {
     let Some((w, h)) = gpu::with_display(|g| (g.width, g.height)) else {
         return;
@@ -178,15 +178,18 @@ pub fn attach() {
     let Ok(tc) = TextConsole::new(w, h) else {
         return;
     };
-    let modes = (0..tc.max_mode())
-        .filter_map(|i| tc.mode_info(i).copied())
-        .collect();
-    console::add_sink(Box::new(GfxSink {
+    let Ok(modes) = try_collect((0..tc.max_mode()).filter_map(|i| tc.mode_info(i).copied())) else {
+        return;
+    };
+    let Ok(sink) = mem::try_box(GfxSink {
         modes,
         mode: 0,
         cursor: None,
         damage: Damage::new(),
-    }));
+    }) else {
+        return;
+    };
+    let _ = console::add_sink(sink);
 }
 
 /// The display changed mode: the console's geometry follows the new size.

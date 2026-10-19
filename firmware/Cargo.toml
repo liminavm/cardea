@@ -18,6 +18,7 @@ cardea-blockdev.workspace = true
 cardea-bootmgr.workspace = true
 cardea-bounds.workspace = true
 cardea-devpath = { workspace = true, features = ["alloc"] }
+cardea-fallible.workspace = true
 cardea-handles.workspace = true
 cardea-fat.workspace = true
 cardea-gfx.workspace = true
