@@ -39,11 +39,12 @@ crate where a test can reach it.
 - `arch.rs`, `boot.rs`, `exception.rs` — system registers, page tables, the reset path, vectors;
 - `mem.rs` — the page allocator and the heap;
 - `sync.rs` — `Global`, the one way to hold mutable firmware state;
+- `abi.rs` — the caller contract, once: out-parameters, slices, GUID copies, pool buffers;
 - the UEFI ABI: each protocol's `extern "efiapi"` entry points, and the tables handed to the OS.
 
 An entry point is a translation, like an FFI shim. It checks what the specification says it must
-(null, alignment, sizes, flag combinations), turns raw pointers into references and slices once,
-and calls safe code that never sees a pointer or an `efi::Status`. Every `unsafe` block carries a
+(null, alignment, sizes, flag combinations), turns raw pointers into values through `abi.rs`
+once, and calls safe code that never sees a pointer or an `efi::Status`. Every `unsafe` block carries a
 `SAFETY:` comment naming the invariant and who upholds it. An `unsafe` block outside these places
 is a design failure: the types are wrong. The lints hold this: `firmware/Cargo.toml` denies
 `clippy::undocumented_unsafe_blocks` and `unsafe_op_in_unsafe_fn`, and a module with no business

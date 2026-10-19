@@ -6,11 +6,6 @@
 //! module answers with its own error, and the tables at the top turn them into what the
 //! specification says.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
-
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -19,6 +14,7 @@ use r_efi::efi::{self, Boolean, Event, Guid, Handle, Status, Tpl};
 use r_efi::protocols::device_path as dp;
 
 use super::{devpath, events, handles, image, tables};
+use crate::abi::{self, InOut, Out, status};
 use crate::mem;
 use crate::sync::Global;
 
@@ -69,13 +65,6 @@ impl From<tables::Error> for Status {
     }
 }
 
-fn status<T, E: Into<Status>>(r: Result<T, E>) -> Status {
-    match r {
-        Ok(_) => Status::SUCCESS,
-        Err(e) => e.into(),
-    }
-}
-
 fn valid_alloc_type(kind: u32) -> bool {
     kind < efi::UNACCEPTED_MEMORY_TYPE
         && kind != efi::CONVENTIONAL_MEMORY
@@ -97,12 +86,13 @@ unsafe extern "efiapi" fn allocate_pages(
     pages: usize,
     addr: *mut efi::PhysicalAddress,
 ) -> Status {
-    if addr.is_null() || !valid_alloc_type(kind) {
+    // SAFETY: the caller's in/out address (abi contract).
+    let (Some(mut addr), true) = (unsafe { InOut::new(addr) }, valid_alloc_type(kind)) else {
         return Status::INVALID_PARAMETER;
-    }
-    match mem::allocate_image_pages(how, kind, pages as u64, unsafe { *addr }) {
+    };
+    match mem::allocate_image_pages(how, kind, pages as u64, addr.get()) {
         Ok(a) => {
-            unsafe { *addr = a };
+            addr.set(a);
             Status::SUCCESS
         }
         Err(e) => mem_status(e),
@@ -120,44 +110,56 @@ unsafe extern "efiapi" fn get_memory_map(
     desc_size: *mut usize,
     desc_version: *mut u32,
 ) -> Status {
-    if size.is_null() {
+    // SAFETY: the caller's in/out size (abi contract).
+    let Some(mut size) = (unsafe { InOut::new(size) }) else {
         return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the caller's optional out-parameters (abi contract).
+    if let Some(mut d) = unsafe { Out::new(desc_size) } {
+        d.set(DESCRIPTOR_SIZE);
     }
-    if !desc_size.is_null() {
-        unsafe { *desc_size = DESCRIPTOR_SIZE };
-    }
-    if !desc_version.is_null() {
-        unsafe { *desc_version = efi::MEMORY_DESCRIPTOR_VERSION };
+    // SAFETY: as above.
+    if let Some(mut v) = unsafe { Out::new(desc_version) } {
+        v.set(efi::MEMORY_DESCRIPTOR_VERSION);
     }
     mem::MEMORY.with(|m| {
         let regions = m.map.regions();
         let needed = regions.len() * DESCRIPTOR_SIZE;
-        let have = unsafe { *size };
-        unsafe { *size = needed };
+        let have = size.get();
+        size.set(needed);
         if have < needed {
             return Status::BUFFER_TOO_SMALL;
         }
-        if map.is_null() {
+        // SAFETY: the caller's buffer, which it said holds `have >= needed` bytes (abi
+        // contract); bytes need no alignment.
+        let Some(out) = (unsafe { abi::slice_mut(map as *mut u8, needed) }) else {
             return Status::INVALID_PARAMETER;
+        };
+        for (d, r) in out
+            .as_chunks_mut::<DESCRIPTOR_SIZE>()
+            .0
+            .iter_mut()
+            .zip(regions)
+        {
+            write_descriptor(d, r);
         }
-        for (i, r) in regions.iter().enumerate() {
-            let d = (map as usize + i * DESCRIPTOR_SIZE) as *mut efi::MemoryDescriptor;
-            unsafe {
-                core::ptr::write_bytes(d as *mut u8, 0, DESCRIPTOR_SIZE);
-                d.write_unaligned(efi::MemoryDescriptor {
-                    r#type: r.kind,
-                    physical_start: r.start(),
-                    virtual_start: 0,
-                    number_of_pages: r.pages(),
-                    attribute: r.attrs,
-                });
-            }
-        }
-        if !key.is_null() {
-            unsafe { *key = m.map.key };
+        // SAFETY: the caller's optional out-parameter (abi contract).
+        if let Some(mut k) = unsafe { Out::new(key) } {
+            k.set(m.map.key);
         }
         Status::SUCCESS
     })
+}
+
+/// One `EFI_MEMORY_DESCRIPTOR` (UEFI 2.10 §7.2.3), laid out as the C structure is on this
+/// little-endian target, followed by zeroes up to `DESCRIPTOR_SIZE`.
+fn write_descriptor(d: &mut [u8; DESCRIPTOR_SIZE], r: &cardea_memmap::Region) {
+    d.fill(0);
+    d[0..4].copy_from_slice(&r.kind.to_le_bytes());
+    d[8..16].copy_from_slice(&r.start().to_le_bytes());
+    // The virtual start (16..24) stays zero until SetVirtualAddressMap.
+    d[24..32].copy_from_slice(&r.pages().to_le_bytes());
+    d[32..40].copy_from_slice(&r.attrs.to_le_bytes());
 }
 
 unsafe extern "efiapi" fn allocate_pool(
@@ -165,12 +167,13 @@ unsafe extern "efiapi" fn allocate_pool(
     size: usize,
     buf: *mut *mut c_void,
 ) -> Status {
-    if buf.is_null() || !valid_alloc_type(kind) {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let (Some(mut buf), true) = (unsafe { Out::new(buf) }, valid_alloc_type(kind)) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     match mem::allocate_pool(kind, size) {
         Ok(p) => {
-            unsafe { *buf = p as *mut c_void };
+            buf.set(p as *mut c_void);
             Status::SUCCESS
         }
         Err(e) => mem_status(e),
@@ -188,6 +191,7 @@ unsafe extern "efiapi" fn create_event(
     ctx: *mut c_void,
     event: *mut Event,
 ) -> Status {
+    // SAFETY: the caller's arguments, forwarded unchanged with no group.
     unsafe { create_event_ex(kind, tpl, notify, ctx, core::ptr::null(), event) }
 }
 
@@ -199,10 +203,12 @@ unsafe extern "efiapi" fn create_event_ex(
     group: *const Guid,
     event: *mut Event,
 ) -> Status {
-    if event.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut event) = (unsafe { Out::new(event) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    let group = (!group.is_null()).then(|| unsafe { *group });
+    };
+    // SAFETY: the caller's optional group GUID (abi contract).
+    let group = unsafe { abi::read(group) };
     if group.is_some()
         && (kind == efi::EVT_SIGNAL_EXIT_BOOT_SERVICES
             || kind == efi::EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE)
@@ -211,7 +217,7 @@ unsafe extern "efiapi" fn create_event_ex(
     }
     match events::create(kind, tpl, notify, ctx as *mut c_void, group) {
         Ok(e) => {
-            unsafe { *event = e };
+            event.set(e);
             Status::SUCCESS
         }
         Err(e) => e.into(),
@@ -225,25 +231,21 @@ unsafe extern "efiapi" fn set_timer(event: Event, kind: efi::TimerDelay, time: u
 unsafe extern "efiapi" fn wait_for_event(n: usize, list: *mut Event, index: *mut usize) -> Status {
     // The count is the caller's word, bounded only by what a slice can span; the events are
     // read in place, never copied.
-    if n == 0 || n > isize::MAX as usize / core::mem::size_of::<Event>() || list.is_null() {
+    // SAFETY: the caller's event array of `n` entries (abi contract).
+    let (Some(evs), false) = (unsafe { abi::slice(list, n) }, n == 0) else {
         return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the caller's optional out-parameter (abi contract).
+    let mut index = unsafe { Out::new(index) };
+    let (i, s) = match events::wait(evs) {
+        Ok(i) => (i, Status::SUCCESS),
+        // The index names the event that could not be waited on (edk2's CoreWaitForEvent).
+        Err((i, e)) => (i, e.into()),
+    };
+    if let Some(index) = &mut index {
+        index.set(i);
     }
-    let evs = unsafe { core::slice::from_raw_parts(list, n) };
-    match events::wait(evs) {
-        Ok(i) => {
-            if !index.is_null() {
-                unsafe { *index = i };
-            }
-            Status::SUCCESS
-        }
-        Err((i, e)) => {
-            // The index names the event that could not be waited on (edk2's CoreWaitForEvent).
-            if !index.is_null() {
-                unsafe { *index = i };
-            }
-            e.into()
-        }
-    }
+    s
 }
 
 unsafe extern "efiapi" fn signal_event(event: Event) -> Status {
@@ -274,16 +276,22 @@ unsafe extern "efiapi" fn install_protocol_interface(
     kind: efi::InterfaceType,
     iface: *mut c_void,
 ) -> Status {
-    if handle.is_null() || guid.is_null() || kind != efi::NATIVE_INTERFACE {
+    // SAFETY: the caller's in/out handle and its GUID (abi contract).
+    let (Some(mut handle), Some(guid)) =
+        (unsafe { InOut::new(handle) }, unsafe { abi::read(guid) })
+    else {
+        return Status::INVALID_PARAMETER;
+    };
+    if kind != efi::NATIVE_INTERFACE {
         return Status::INVALID_PARAMETER;
     }
-    let mut h = unsafe { *handle };
+    let mut h = handle.get();
     if !h.is_null() && !handles::DB.with(|db| db.is_handle(h)) {
         return Status::INVALID_PARAMETER;
     }
-    match handles::install(&mut h, unsafe { *guid }, iface) {
+    match handles::install(&mut h, guid, iface) {
         Ok(evs) => {
-            unsafe { *handle = h };
+            handle.set(h);
             signal_all(evs);
             Status::SUCCESS
         }
@@ -297,10 +305,11 @@ unsafe extern "efiapi" fn reinstall_protocol_interface(
     old: *mut c_void,
     new: *mut c_void,
 ) -> Status {
-    if guid.is_null() {
+    // SAFETY: the caller's GUID (abi contract).
+    let Some(guid) = (unsafe { abi::read(guid) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    match handles::reinstall(handle, unsafe { &*guid }, old, new) {
+    };
+    match handles::reinstall(handle, &guid, old, new) {
         Ok(evs) => {
             signal_all(evs);
             Status::SUCCESS
@@ -314,10 +323,11 @@ unsafe extern "efiapi" fn uninstall_protocol_interface(
     guid: *mut Guid,
     iface: *mut c_void,
 ) -> Status {
-    if guid.is_null() {
+    // SAFETY: the caller's GUID (abi contract).
+    let Some(guid) = (unsafe { abi::read(guid) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    status(handles::uninstall(handle, unsafe { &*guid }, iface))
+    };
+    status(handles::uninstall(handle, &guid, iface))
 }
 
 unsafe extern "efiapi" fn handle_protocol(
@@ -325,6 +335,8 @@ unsafe extern "efiapi" fn handle_protocol(
     guid: *mut Guid,
     iface: *mut *mut c_void,
 ) -> Status {
+    // SAFETY: the caller's arguments, forwarded unchanged to the service HandleProtocol is
+    // defined by (UEFI 2.10 §7.3.7).
     unsafe {
         open_protocol(
             handle,
@@ -342,16 +354,21 @@ unsafe extern "efiapi" fn register_protocol_notify(
     event: Event,
     registration: *mut *mut c_void,
 ) -> Status {
-    if guid.is_null() || registration.is_null() || !events::exists(event) {
+    // SAFETY: the caller's GUID and out-parameter (abi contract).
+    let (Some(guid), Some(mut registration), true) = (
+        unsafe { abi::read(guid) },
+        unsafe { Out::new(registration) },
+        events::exists(event),
+    ) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let key = handles::DB.with(|db| {
         // The registration token is a value that was never one before; it is not an address.
         let key = db.new_key();
         handles::push(
             &mut db.notifies,
             handles::Notify {
-                guid: unsafe { *guid },
+                guid,
                 event,
                 key,
                 pending: Vec::new(),
@@ -361,7 +378,7 @@ unsafe extern "efiapi" fn register_protocol_notify(
     });
     match key {
         Ok(key) => {
-            unsafe { *registration = key };
+            registration.set(key);
             Status::SUCCESS
         }
         Err(e) => e.into(),
@@ -370,7 +387,7 @@ unsafe extern "efiapi" fn register_protocol_notify(
 
 fn locate(
     search: efi::LocateSearchType,
-    guid: *mut Guid,
+    guid: Option<Guid>,
     key: *mut c_void,
 ) -> Result<Vec<Handle>, Status> {
     let list = match search {
@@ -382,10 +399,7 @@ fn locate(
             Ok(out)
         })?,
         efi::BY_PROTOCOL => {
-            if guid.is_null() {
-                return Err(Status::INVALID_PARAMETER);
-            }
-            let guid = unsafe { *guid };
+            let guid = guid.ok_or(Status::INVALID_PARAMETER)?;
             handles::DB.with(|db| db.handles_with(&guid))?
         }
         efi::BY_REGISTER_NOTIFY => {
@@ -418,23 +432,26 @@ unsafe extern "efiapi" fn locate_handle(
     size: *mut usize,
     buf: *mut Handle,
 ) -> Status {
-    if size.is_null() {
+    // SAFETY: the caller's in/out size (abi contract).
+    let Some(mut size) = (unsafe { InOut::new(size) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    let list = match locate(search, guid, key) {
+    };
+    // SAFETY: the caller's optional GUID (abi contract).
+    let list = match locate(search, unsafe { abi::read(guid) }, key) {
         Ok(l) => l,
         Err(s) => return s,
     };
     let needed = list.len() * core::mem::size_of::<Handle>();
-    let have = unsafe { *size };
-    unsafe { *size = needed };
+    let have = size.get();
+    size.set(needed);
     if have < needed {
         return Status::BUFFER_TOO_SMALL;
     }
-    if buf.is_null() {
+    // SAFETY: the caller's buffer, which it said holds `have >= needed` bytes (abi contract).
+    let Some(out) = (unsafe { abi::slice_mut(buf, list.len()) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), buf, list.len()) };
+    };
+    out.copy_from_slice(&list);
     Status::SUCCESS
 }
 
@@ -445,27 +462,26 @@ unsafe extern "efiapi" fn locate_handle_buffer(
     count: *mut usize,
     buf: *mut *mut Handle,
 ) -> Status {
-    if count.is_null() || buf.is_null() {
+    // SAFETY: the caller's out-parameters (abi contract).
+    let (Some(mut count), Some(mut buf)) = (unsafe { Out::new(count) }, unsafe { Out::new(buf) })
+    else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     // Nothing found is a null buffer and a zero count (edk2's CoreLocateHandleBuffer), so a
     // caller that frees the buffer regardless frees nothing.
-    unsafe {
-        *count = 0;
-        *buf = null_mut();
-    }
-    let list = match locate(search, guid, key) {
+    count.set(0);
+    buf.set(null_mut());
+    // SAFETY: the caller's optional GUID (abi contract).
+    let list = match locate(search, unsafe { abi::read(guid) }, key) {
         Ok(l) => l,
         Err(s) => return s,
     };
-    let bytes = list.len() * core::mem::size_of::<Handle>();
-    match mem::allocate_pool(efi::BOOT_SERVICES_DATA, bytes) {
-        Ok(p) => unsafe {
-            core::ptr::copy_nonoverlapping(list.as_ptr(), p as *mut Handle, list.len());
-            *buf = p as *mut Handle;
-            *count = list.len();
+    match abi::pool_copy(&list) {
+        Ok(p) => {
+            buf.set(p);
+            count.set(list.len());
             Status::SUCCESS
-        },
+        }
         Err(_) => Status::OUT_OF_RESOURCES,
     }
 }
@@ -479,6 +495,8 @@ pub fn locate_device_path_in(guid: &Guid, path: &[u8]) -> Option<(Handle, usize)
         let Some(p) = handles::interface(h, &dp::PROTOCOL_GUID) else {
             continue;
         };
+        // SAFETY: an installed device path interface, which its installer keeps valid until it
+        // uninstalls it (UEFI 2.10 §7.3.2).
         let hp = unsafe { devpath::raw(p as *const dp::Protocol) };
         if let Some(n) = devpath::prefix_len(hp, path)
             && best.is_none_or(|(_, b)| n > b)
@@ -494,21 +512,28 @@ unsafe extern "efiapi" fn locate_device_path(
     path: *mut *mut dp::Protocol,
     device: *mut Handle,
 ) -> Status {
-    if guid.is_null() || path.is_null() || unsafe { (*path).is_null() } {
+    // SAFETY: the caller's GUID and in/out device path pointer (abi contract).
+    let (Some(guid), Some(mut path)) = (unsafe { abi::read(guid) }, unsafe { InOut::new(path) })
+    else {
+        return Status::INVALID_PARAMETER;
+    };
+    let start = path.get();
+    if start.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    let p = unsafe { devpath::raw(*path) };
+    // SAFETY: the caller's device path, ended by an end node (abi contract).
+    let p = unsafe { devpath::raw(start) };
+    // SAFETY: the caller's optional out-parameter (abi contract).
+    let device = unsafe { Out::new(device) };
     // A null Device is refused only once something matched (edk2's CoreLocateDevicePath).
-    match locate_device_path_in(unsafe { &*guid }, p) {
-        Some(_) if device.is_null() => Status::INVALID_PARAMETER,
-        Some((h, n)) => {
-            unsafe {
-                *device = h;
-                *path = ((*path) as *mut u8).add(n) as *mut dp::Protocol;
-            }
+    match (locate_device_path_in(&guid, p), device) {
+        (Some(_), None) => Status::INVALID_PARAMETER,
+        (Some((h, n)), Some(mut device)) => {
+            device.set(h);
+            path.set((start as *mut u8).wrapping_add(n) as *mut dp::Protocol);
             Status::SUCCESS
         }
-        None => Status::NOT_FOUND,
+        (None, _) => Status::NOT_FOUND,
     }
 }
 
@@ -516,10 +541,11 @@ unsafe extern "efiapi" fn install_configuration_table(
     guid: *mut Guid,
     table: *mut c_void,
 ) -> Status {
-    if guid.is_null() {
+    // SAFETY: the caller's GUID (abi contract).
+    let Some(guid) = (unsafe { abi::read(guid) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    status(tables::install(unsafe { *guid }, table))
+    };
+    status(tables::install(guid, table))
 }
 
 unsafe extern "efiapi" fn exit_boot_services(_image: Handle, key: usize) -> Status {
@@ -549,10 +575,11 @@ unsafe extern "efiapi" fn exit_boot_services(_image: Handle, key: usize) -> Stat
 }
 
 unsafe extern "efiapi" fn get_next_monotonic_count(count: *mut u64) -> Status {
-    if count.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut count) = (unsafe { Out::new(count) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    unsafe { *count = crate::runtime::next_monotonic_count() };
+    };
+    count.set(crate::runtime::next_monotonic_count());
     Status::SUCCESS
 }
 
@@ -674,16 +701,21 @@ pub unsafe extern "efiapi" fn open_protocol(
     controller: Handle,
     attributes: u32,
 ) -> Status {
-    if guid.is_null() {
+    // SAFETY: the caller's GUID (abi contract).
+    let Some(guid) = (unsafe { abi::read(guid) }) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let Some(how) = OpenAttributes::parse(attributes) else {
         return Status::INVALID_PARAMETER;
     };
-    if how != OpenAttributes::TestProtocol && iface.is_null() {
+    // TEST_PROTOCOL neither needs nor writes the interface.
+    // SAFETY: the caller's out-parameter (abi contract).
+    let iface = (how != OpenAttributes::TestProtocol)
+        .then(|| unsafe { Out::new(iface) })
+        .flatten();
+    if how != OpenAttributes::TestProtocol && iface.is_none() {
         return Status::INVALID_PARAMETER;
     }
-    let guid = unsafe { *guid };
     let r = handles::DB.with(|db| {
         // The agent and controller an open names must be handles (edk2's CoreValidateHandle
         // on each; §7.3.9 asks for a valid EFI_HANDLE, not an image), and a child controller
@@ -729,20 +761,14 @@ pub unsafe extern "efiapi" fn open_protocol(
         }
         Ok(i.ptr)
     });
-    match r {
-        Ok(p) => {
-            if how != OpenAttributes::TestProtocol {
-                unsafe { *iface = p };
-            }
-            Status::SUCCESS
-        }
-        Err(s) => {
-            if !iface.is_null() && how != OpenAttributes::TestProtocol {
-                unsafe { *iface = null_mut() };
-            }
-            s
-        }
+    let (p, s) = match r {
+        Ok(p) => (p, Status::SUCCESS),
+        Err(s) => (null_mut(), s),
+    };
+    if let Some(mut iface) = iface {
+        iface.set(p);
     }
+    s
 }
 
 unsafe extern "efiapi" fn close_protocol(
@@ -751,10 +777,10 @@ unsafe extern "efiapi" fn close_protocol(
     agent: Handle,
     controller: Handle,
 ) -> Status {
-    if guid.is_null() {
+    // SAFETY: the caller's GUID (abi contract).
+    let Some(guid) = (unsafe { abi::read(guid) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    let guid = unsafe { *guid };
+    };
     handles::DB.with(|db| {
         if !db.is_handle(agent) || !(controller.is_null() || db.is_handle(controller)) {
             return Status::INVALID_PARAMETER;
@@ -782,11 +808,15 @@ unsafe extern "efiapi" fn open_protocol_information(
     buf: *mut *mut efi::OpenProtocolInformationEntry,
     count: *mut usize,
 ) -> Status {
-    if guid.is_null() || buf.is_null() || count.is_null() {
+    // SAFETY: the caller's GUID and out-parameters (abi contract).
+    let (Some(guid), Some(mut buf), Some(mut count)) = (
+        unsafe { abi::read(guid) },
+        unsafe { Out::new(buf) },
+        unsafe { Out::new(count) },
+    ) else {
         return Status::INVALID_PARAMETER;
-    }
-    let guid = unsafe { *guid };
-    let opens: Result<Vec<handles::Open>, Status> = handles::DB.with(|db| {
+    };
+    let opens: Result<Vec<efi::OpenProtocolInformationEntry>, Status> = handles::DB.with(|db| {
         let entry = db.find(handle).ok_or(Status::INVALID_PARAMETER)?;
         let i = entry
             .protocols
@@ -796,32 +826,23 @@ unsafe extern "efiapi" fn open_protocol_information(
         let mut out = Vec::new();
         out.try_reserve_exact(i.opens.len())
             .map_err(|_| Status::OUT_OF_RESOURCES)?;
-        out.extend_from_slice(&i.opens);
+        out.extend(i.opens.iter().map(|o| efi::OpenProtocolInformationEntry {
+            agent_handle: o.agent,
+            controller_handle: o.controller,
+            attributes: o.attributes,
+            open_count: o.count,
+        }));
         Ok(out)
     });
     let opens = match opens {
         Ok(o) => o,
         Err(s) => return s,
     };
-    let bytes = opens.len().max(1) * core::mem::size_of::<efi::OpenProtocolInformationEntry>();
-    let Ok(p) = mem::allocate_pool(efi::BOOT_SERVICES_DATA, bytes) else {
+    let Ok(p) = abi::pool_copy(&opens) else {
         return Status::OUT_OF_RESOURCES;
     };
-    let p = p as *mut efi::OpenProtocolInformationEntry;
-    for (k, o) in opens.iter().enumerate() {
-        unsafe {
-            p.add(k).write(efi::OpenProtocolInformationEntry {
-                agent_handle: o.agent,
-                controller_handle: o.controller,
-                attributes: o.attributes,
-                open_count: o.count,
-            })
-        };
-    }
-    unsafe {
-        *buf = p;
-        *count = opens.len();
-    }
+    buf.set(p);
+    count.set(opens.len());
     Status::SUCCESS
 }
 
@@ -830,9 +851,11 @@ unsafe extern "efiapi" fn protocols_per_handle(
     buf: *mut *mut *mut Guid,
     count: *mut usize,
 ) -> Status {
-    if buf.is_null() || count.is_null() {
+    // SAFETY: the caller's out-parameters (abi contract).
+    let (Some(mut buf), Some(mut count)) = (unsafe { Out::new(buf) }, unsafe { Out::new(count) })
+    else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let guids: Result<Vec<Guid>, Status> = handles::DB.with(|db| {
         let e = db.find(handle).ok_or(Status::INVALID_PARAMETER)?;
         let mut out = Vec::new();
@@ -848,22 +871,21 @@ unsafe extern "efiapi" fn protocols_per_handle(
     // An array of pointers to GUIDs; the GUIDs are copied after the array in the same
     // allocation, which the caller frees with one FreePool.
     let n = guids.len();
-    let bytes = n * (core::mem::size_of::<*mut Guid>() + core::mem::size_of::<Guid>());
-    let Ok(p) = mem::allocate_pool(efi::BOOT_SERVICES_DATA, bytes.max(8)) else {
+    let ptr_size = core::mem::size_of::<*mut Guid>();
+    let guid_size = core::mem::size_of::<Guid>();
+    let filled = abi::pool_bytes(n * (ptr_size + guid_size), |bytes, base| {
+        let (ptrs, store) = bytes.split_at_mut(n * ptr_size);
+        for (k, g) in guids.iter().enumerate() {
+            store[k * guid_size..][..guid_size].copy_from_slice(g.as_bytes());
+            let at = base + n * ptr_size + k * guid_size;
+            ptrs[k * ptr_size..][..ptr_size].copy_from_slice(&at.to_ne_bytes());
+        }
+    });
+    let Ok(p) = filled else {
         return Status::OUT_OF_RESOURCES;
     };
-    let ptrs = p as *mut *mut Guid;
-    let store = unsafe { p.add(n * core::mem::size_of::<*mut Guid>()) } as *mut Guid;
-    for (k, g) in guids.iter().enumerate() {
-        unsafe {
-            store.add(k).write_unaligned(*g);
-            ptrs.add(k).write(store.add(k));
-        }
-    }
-    unsafe {
-        *buf = ptrs;
-        *count = n;
-    }
+    buf.set(p as *mut *mut Guid);
+    count.set(n);
     Status::SUCCESS
 }
 
@@ -872,29 +894,30 @@ unsafe extern "efiapi" fn locate_protocol(
     key: *mut c_void,
     iface: *mut *mut c_void,
 ) -> Status {
-    if guid.is_null() || iface.is_null() {
+    // SAFETY: the caller's GUID and out-parameter (abi contract).
+    let (Some(guid), Some(mut iface)) = (unsafe { abi::read(guid) }, unsafe { Out::new(iface) })
+    else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let found = if key.is_null() {
-        let guid = unsafe { *guid };
         handles::DB.with(|db| {
             db.handles
                 .iter()
                 .find_map(|e| e.protocols.iter().find(|i| i.guid == guid).map(|i| i.ptr))
         })
     } else {
-        match locate(efi::BY_REGISTER_NOTIFY, guid, key) {
-            Ok(l) => handles::interface(l[0], unsafe { &*guid }),
+        match locate(efi::BY_REGISTER_NOTIFY, Some(guid), key) {
+            Ok(l) => handles::interface(l[0], &guid),
             Err(_) => None,
         }
     };
     match found {
         Some(p) => {
-            unsafe { *iface = p };
+            iface.set(p);
             Status::SUCCESS
         }
         None => {
-            unsafe { *iface = null_mut() };
+            iface.set(null_mut());
             Status::NOT_FOUND
         }
     }
@@ -946,13 +969,15 @@ unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
         a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
         a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30,
     ];
-    if handle.is_null() {
+    // SAFETY: the caller's in/out handle (abi contract).
+    let Some(mut handle) = (unsafe { InOut::new(handle) }) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let pairs = collect_pairs(&args);
     // A device path being installed must not already belong to another handle.
     for &(g, p) in &pairs {
         if g == dp::PROTOCOL_GUID {
+            // SAFETY: the caller's device path interface, ended by an end node (abi contract).
             let path = unsafe { devpath::raw(p as *const dp::Protocol) };
             if let Some((_, n)) = locate_device_path_in(&dp::PROTOCOL_GUID, path)
                 && n + 4 == path.len()
@@ -961,7 +986,7 @@ unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
             }
         }
     }
-    let mut h = unsafe { *handle };
+    let mut h = handle.get();
     let fresh = h.is_null();
     let mut done: Vec<(Guid, *mut c_void)> = Vec::new();
     for &(g, p) in &pairs {
@@ -978,13 +1003,13 @@ unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
                     let _ = handles::uninstall(h, &g, p);
                 }
                 if fresh {
-                    unsafe { *handle = null_mut() };
+                    handle.set(null_mut());
                 }
                 return s;
             }
         }
     }
-    unsafe { *handle = h };
+    handle.set(h);
     Status::SUCCESS
 }
 
@@ -1049,7 +1074,11 @@ fn collect_pairs(args: &Pairs) -> Vec<(Guid, *mut c_void)> {
         if pair.len() < 2 || pair[0].is_null() {
             break;
         }
-        if handles::push(&mut out, (unsafe { *(pair[0] as *const Guid) }, pair[1])).is_err() {
+        // SAFETY: a non-null GUID pointer of the caller's (abi contract).
+        let Some(guid) = (unsafe { abi::read(pair[0] as *const Guid) }) else {
+            break;
+        };
+        if handles::push(&mut out, (guid, pair[1])).is_err() {
             break;
         }
     }
@@ -1057,18 +1086,26 @@ fn collect_pairs(args: &Pairs) -> Vec<(Guid, *mut c_void)> {
 }
 
 unsafe extern "efiapi" fn calculate_crc32(data: *mut c_void, size: usize, crc: *mut u32) -> Status {
-    if data.is_null() || size == 0 || crc.is_null() {
+    // SAFETY: the caller's `size` bytes and out-parameter (abi contract).
+    let (Some(data), Some(mut crc), false) = (
+        unsafe { abi::slice(data as *const u8, size) },
+        unsafe { Out::new(crc) },
+        size == 0,
+    ) else {
         return Status::INVALID_PARAMETER;
-    }
-    unsafe { *crc = crate::crc32(core::slice::from_raw_parts(data as *const u8, size)) };
+    };
+    crc.set(crate::crc32(data));
     Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn copy_mem(dst: *mut c_void, src: *mut c_void, len: usize) {
+    // SAFETY: the caller's word that both span `len` bytes; `copy` allows the overlap CopyMem
+    // must handle (UEFI 2.10 §7.5.3).
     unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, len) };
 }
 
 unsafe extern "efiapi" fn set_mem(dst: *mut c_void, len: usize, value: u8) {
+    // SAFETY: the caller's word that `dst` spans `len` writable bytes.
     unsafe { core::ptr::write_bytes(dst as *mut u8, value, len) };
 }
 
@@ -1119,13 +1156,14 @@ pub static BOOT_SERVICES: Global<efi::BootServices> = Global::new(efi::BootServi
     protocols_per_handle,
     locate_handle_buffer,
     locate_protocol,
-    // SAFETY of the transmutes: the table's fields are declared with a three-argument prototype
-    // because the real ones are variadic; see `install_multiple_protocol_interfaces`.
+    // SAFETY: the table's field is declared with a three-argument prototype because the real
+    // one is variadic; see `install_multiple_protocol_interfaces`.
     install_multiple_protocol_interfaces: unsafe {
         core::mem::transmute::<*const (), efi::BootInstallMultipleProtocolInterfaces>(
             install_multiple_protocol_interfaces as *const (),
         )
     },
+    // SAFETY: as for the field above.
     uninstall_multiple_protocol_interfaces: unsafe {
         core::mem::transmute::<*const (), efi::BootUninstallMultipleProtocolInterfaces>(
             uninstall_multiple_protocol_interfaces as *const (),

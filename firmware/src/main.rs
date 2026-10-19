@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod abi;
 mod acpi;
 mod arch;
 mod bds;
