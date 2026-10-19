@@ -31,6 +31,9 @@ extern crate alloc;
 extern crate std;
 
 pub mod load_option;
+mod stores;
+
+pub use stores::Stores;
 
 use core::sync::atomic::{Ordering, fence};
 

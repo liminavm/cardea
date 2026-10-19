@@ -1590,3 +1590,142 @@ fn fixture_survives_updates() {
     eprintln!("after reclaim: {:#x} bytes used, {info:?}", s.used_end());
     assert!(buf[..] != original[..]);
 }
+
+mod two_stores {
+    use super::*;
+
+    /// A non-volatile and a volatile store over fresh buffers.
+    fn stores<'a>(nv: &'a mut [u8], volatile: &'a mut [u8]) -> Stores<'a> {
+        Stores::new(
+            VarStore::format(nv, HeaderFormat::Authenticated, Volatility::NonVolatile).unwrap(),
+            VarStore::format(volatile, HeaderFormat::Authenticated, Volatility::Volatile).unwrap(),
+        )
+    }
+
+    /// Every (name, store) GetNextVariableName visits, in order, from a 64-unit buffer.
+    fn names(s: &Stores) -> Vec<String> {
+        let mut buf = [0u16; 64];
+        let mut out = Vec::new();
+        loop {
+            match s.next_name(&mut buf, &VENDOR, BOOT) {
+                Ok((g, size)) => {
+                    assert_eq!(g, VENDOR);
+                    let n = buf.iter().position(|&c| c == 0).unwrap();
+                    assert_eq!(size, (n + 1) * 2);
+                    out.push(String::from_utf16(&buf[..n]).unwrap());
+                }
+                Err(Status::NotFound) => return out,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_variable_is_found_in_whichever_store_holds_it() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        s.set(&u("Kept"), &VENDOR, NV_BS_RT, b"nv", BOOT).unwrap();
+        s.set(&u("Now"), &VENDOR, BS_RT, b"ram", BOOT).unwrap();
+        let mut out = [0u8; 8];
+        assert_eq!(
+            s.get(&u("Kept"), &VENDOR, Some(&mut out), BOOT),
+            Ok((NV_BS_RT, 2))
+        );
+        assert_eq!(&out[..2], b"nv");
+        assert_eq!(s.get(&u("Now"), &VENDOR, None, BOOT), Ok((BS_RT, 3)));
+        assert!(s.volatile.get(&u("Now"), &VENDOR, BOOT).is_ok());
+        assert!(s.nv.get(&u("Now"), &VENDOR, BOOT).is_err());
+        // Data that does not fit is not copied; the size comes back for the caller to answer.
+        let mut short = [0u8; 1];
+        assert_eq!(
+            s.get(&u("Now"), &VENDOR, Some(&mut short), BOOT),
+            Ok((BS_RT, 3))
+        );
+        assert_eq!(short, [0]);
+    }
+
+    #[test]
+    fn enumeration_walks_the_volatile_store_then_the_non_volatile_one() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        for n in ["N1", "N2"] {
+            s.set(&u(n), &VENDOR, NV_BS_RT, b"x", BOOT).unwrap();
+        }
+        for n in ["V1", "V2"] {
+            s.set(&u(n), &VENDOR, BS_RT, b"x", BOOT).unwrap();
+        }
+        assert_eq!(names(&s), ["V1", "V2", "N1", "N2"]);
+        // Either store alone.
+        s.set(&u("V1"), &VENDOR, 0, b"", BOOT).unwrap();
+        s.set(&u("V2"), &VENDOR, 0, b"", BOOT).unwrap();
+        assert_eq!(names(&s), ["N1", "N2"]);
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        s.set(&u("V1"), &VENDOR, BS_RT, b"x", BOOT).unwrap();
+        assert_eq!(names(&s), ["V1"]);
+    }
+
+    #[test]
+    fn enumeration_refuses_an_unterminated_name_and_a_buffer_too_small() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        s.set(&u("LongerName"), &VENDOR, NV_BS_RT, b"x", BOOT)
+            .unwrap();
+        let mut full = [1u16; 4];
+        assert_eq!(
+            s.next_name(&mut full, &VENDOR, BOOT),
+            Err(Status::InvalidParameter)
+        );
+        let mut small = [0u16; 4];
+        assert!(matches!(
+            s.next_name(&mut small, &VENDOR, BOOT),
+            Err(Status::BufferTooSmall(22))
+        ));
+    }
+
+    #[test]
+    fn a_variable_does_not_change_store() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        s.set(&u("Kept"), &VENDOR, NV_BS_RT, b"nv", BOOT).unwrap();
+        s.set(&u("Now"), &VENDOR, BS_RT, b"ram", BOOT).unwrap();
+        assert_eq!(
+            s.set(&u("Kept"), &VENDOR, BS_RT, b"x", BOOT),
+            Err(Status::InvalidParameter)
+        );
+        assert_eq!(
+            s.set(&u("Now"), &VENDOR, NV_BS_RT, b"x", BOOT),
+            Err(Status::InvalidParameter)
+        );
+        // Deleting finds the store it is in.
+        s.set(&u("Now"), &VENDOR, 0, b"", BOOT).unwrap();
+        assert!(s.volatile.get(&u("Now"), &VENDOR, BOOT).is_err());
+        s.set(&u("Kept"), &VENDOR, NV_BS_RT, b"", BOOT).unwrap();
+        assert!(s.nv.get(&u("Kept"), &VENDOR, BOOT).is_err());
+        // Once gone, the name is free for either store.
+        s.set(&u("Kept"), &VENDOR, BS_RT, b"ram", BOOT).unwrap();
+        assert!(s.volatile.get(&u("Kept"), &VENDOR, BOOT).is_ok());
+    }
+
+    #[test]
+    fn after_exit_boot_services_only_the_non_volatile_store_changes() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        s.set(&u("Now"), &VENDOR, BS_RT, b"ram", BOOT).unwrap();
+        s.exit_boot_services();
+        assert!(s.volatile.is_read_only());
+        assert!(s.set(&u("Now"), &VENDOR, BS_RT, b"new", RT).is_err());
+        assert!(s.set(&u("Other"), &VENDOR, BS_RT, b"new", RT).is_err());
+        s.set(&u("Kept"), &VENDOR, NV_BS_RT, b"nv", RT).unwrap();
+        assert_eq!(s.get(&u("Kept"), &VENDOR, None, RT), Ok((NV_BS_RT, 2)));
+    }
+
+    #[test]
+    fn query_info_answers_for_the_store_its_attributes_name() {
+        let (mut a, mut b) = (vec![0u8; 32768], vec![0u8; 8192]);
+        let s = stores(&mut a, &mut b);
+        let nv = s.query_info(NV_BS_RT, BOOT).unwrap();
+        let ram = s.query_info(BS_RT, BOOT).unwrap();
+        assert!(nv.maximum_variable_storage_size > ram.maximum_variable_storage_size);
+    }
+}

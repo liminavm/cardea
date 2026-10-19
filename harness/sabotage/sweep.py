@@ -35,6 +35,34 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a volatile variable may be rewritten as non-volatile',
+        'crates/varstore/src/stores.rs',
+        '            if in_volatile {\n                Err(Status::InvalidParameter)',
+        '            if false {\n                Err(Status::InvalidParameter)',
+        'cardea-varstore:a_variable_does_not_change_store',
+    ),
+    (
+        'a non-volatile variable may be rewritten as volatile',
+        'crates/varstore/src/stores.rs',
+        '        } else if in_nv {\n            Err(Status::InvalidParameter)',
+        '        } else if false {\n            Err(Status::InvalidParameter)',
+        'cardea-varstore:a_variable_does_not_change_store',
+    ),
+    (
+        'enumeration may stop at the end of the volatile store',
+        'crates/varstore/src/stores.rs',
+        '                Err(Status::NotFound) => self.nv.next_variable_name(&[], guid, phase),\n',
+        '',
+        'cardea-varstore:enumeration_walks_the_volatile_store_then_the_non_volatile_one',
+    ),
+    (
+        'the volatile store may stay writable after ExitBootServices',
+        'crates/varstore/src/stores.rs',
+        '        self.volatile.set_read_only(true);',
+        '',
+        'cardea-varstore:after_exit_boot_services_only_the_non_volatile_store_changes',
+    ),
+    (
         'a freed handle slot may be reused under the same generation',
         'crates/handles/src/lib.rs',
         '            s.generation += 1;\n',
