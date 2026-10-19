@@ -9,17 +9,47 @@
 //! may touch the heap, which is boot-services memory the OS has reclaimed; the state lives in a
 //! `Global` in the firmware's data, which the map describes as runtime-services memory.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
-
 use cardea_time::Time;
 use r_efi::efi::{self, Boolean, Guid, Status};
 
+use crate::abi::{self, InOut, Out, status};
 use crate::efi::tables;
 use crate::sync::Global;
 use crate::{arch, vars};
+
+/// Why a runtime service failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Error {
+    /// There is no clock, or it reads a time it cannot be.
+    Clock,
+    /// A time with a field out of its range.
+    InvalidTime,
+    /// A valid time this clock cannot keep.
+    Unrepresentable,
+    Variable(vars::Error),
+}
+
+/// The variable store's errors are a foreign type, so the table is a function.
+fn var_status(e: vars::Error) -> Status {
+    Status::from_usize(e.efi_status())
+}
+
+impl From<Error> for Status {
+    fn from(e: Error) -> Status {
+        match e {
+            Error::Clock => Status::DEVICE_ERROR,
+            Error::InvalidTime => Status::INVALID_PARAMETER,
+            Error::Unrepresentable => Status::UNSUPPORTED,
+            Error::Variable(e) => var_status(e),
+        }
+    }
+}
+
+impl From<vars::Error> for Error {
+    fn from(e: vars::Error) -> Error {
+        Error::Variable(e)
+    }
+}
 
 /// Where the firmware is in its life. Boot services exist in the first phase only; the
 /// variable services answer by it (UEFI 2.10 §8.2: a variable without RUNTIME_ACCESS is not
@@ -77,7 +107,7 @@ const MTC_VENDOR: efi::Guid = efi::Guid::from_fields(
 const MTC_ATTRS: u32 =
     efi::VARIABLE_NON_VOLATILE | efi::VARIABLE_BOOTSERVICE_ACCESS | efi::VARIABLE_RUNTIME_ACCESS;
 
-fn save_monotonic_high(high: u32) -> Status {
+fn save_monotonic_high(high: u32) -> Result<(), vars::Error> {
     crate::vars::write("MTC", &MTC_VENDOR, MTC_ATTRS, &high.to_le_bytes())
 }
 
@@ -163,54 +193,57 @@ pub fn now() -> efi::Time {
     )
 }
 
+/// The clock's time.
+fn clock() -> Result<Time, Error> {
+    let secs = rtc_seconds().ok_or(Error::Clock)?;
+    // A 32-bit count is always within the year 9999.
+    Time::from_epoch(secs).ok_or(Error::Clock)
+}
+
+/// Sets the clock. A time the specification allows but a 32-bit seconds counter cannot hold
+/// (before 1970, after 2106) is not a parameter error; it is one this clock cannot keep.
+fn set_clock(t: &efi::Time) -> Result<(), Error> {
+    let base = RUNTIME.with(|r| r.rtc).ok_or(Error::Clock)?;
+    let secs = from_efi(t).to_epoch().map_err(|e| match e {
+        cardea_time::Error::InvalidField => Error::InvalidTime,
+        cardea_time::Error::Unrepresentable => Error::Unrepresentable,
+    })?;
+    let secs = u32::try_from(secs).map_err(|_| Error::Unrepresentable)?;
+    // PL031 load register.
+    crate::mmio::write32(base + 8, secs);
+    Ok(())
+}
+
 unsafe extern "efiapi" fn get_time(
     time: *mut efi::Time,
     caps: *mut efi::TimeCapabilities,
 ) -> Status {
-    if time.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut time) = (unsafe { Out::new(time) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    let Some(secs) = rtc_seconds() else {
-        return Status::DEVICE_ERROR;
     };
-    // A 32-bit count is always within the year 9999.
-    let Some(t) = Time::from_epoch(secs) else {
-        return Status::DEVICE_ERROR;
+    let t = match clock() {
+        Ok(t) => t,
+        Err(e) => return e.into(),
     };
-    unsafe {
-        *time = to_efi(t);
-        if !caps.is_null() {
-            *caps = efi::TimeCapabilities {
-                resolution: 1,
-                accuracy: 50_000_000,
-                sets_to_zero: Boolean::FALSE,
-            };
-        }
+    time.set(to_efi(t));
+    // SAFETY: the caller's optional out-parameter (abi contract).
+    if let Some(mut caps) = unsafe { Out::new(caps) } {
+        caps.set(efi::TimeCapabilities {
+            resolution: 1,
+            accuracy: 50_000_000,
+            sets_to_zero: Boolean::FALSE,
+        });
     }
     Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn set_time(time: *mut efi::Time) -> Status {
-    if time.is_null() {
+    // SAFETY: the caller's time (abi contract).
+    let Some(time) = (unsafe { abi::read(time) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    let Some(base) = RUNTIME.with(|r| r.rtc) else {
-        return Status::DEVICE_ERROR;
     };
-    // A time the specification allows but a 32-bit seconds counter cannot hold (before 1970,
-    // after 2106) is not a parameter error; it is one this clock cannot keep.
-    match from_efi(unsafe { &*time }).to_epoch() {
-        Ok(s) => match u32::try_from(s) {
-            Ok(s) => {
-                // PL031 load register.
-                crate::mmio::write32(base + 8, s);
-                Status::SUCCESS
-            }
-            Err(_) => Status::UNSUPPORTED,
-        },
-        Err(cardea_time::Error::InvalidField) => Status::INVALID_PARAMETER,
-        Err(cardea_time::Error::Unrepresentable) => Status::UNSUPPORTED,
-    }
+    status(set_clock(&time))
 }
 
 unsafe extern "efiapi" fn get_wakeup_time(
@@ -238,6 +271,10 @@ unsafe extern "efiapi" fn convert_pointer(_d: usize, _p: *mut *mut core::ffi::c_
     Status::UNSUPPORTED
 }
 
+/// The most bytes a caller's buffer is taken to hold: a slice spans no more, and no variable or
+/// name comes near it, so a larger size the caller states answers the same.
+const BUFFER_MAX: usize = isize::MAX as usize;
+
 unsafe extern "efiapi" fn get_variable(
     name: *mut u16,
     guid: *mut Guid,
@@ -245,7 +282,39 @@ unsafe extern "efiapi" fn get_variable(
     size: *mut usize,
     data: *mut core::ffi::c_void,
 ) -> Status {
-    unsafe { vars::get(name, guid, attrs, size, data) }
+    // SAFETY: the caller's variable name (abi contract).
+    let Some(name) = (unsafe { abi::str16(name, vars::MAX_NAME) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the caller's GUID and in/out size (abi contract).
+    let (Some(guid), Some(mut size)) = (unsafe { abi::read(guid) }, unsafe { InOut::new(size) })
+    else {
+        return Status::INVALID_PARAMETER;
+    };
+    if name.is_empty() {
+        return Status::INVALID_PARAMETER;
+    }
+    let have = size.get();
+    // SAFETY: the caller's buffer, which it said holds `have` bytes (abi contract); bytes need
+    // no alignment, and a null buffer is None.
+    let out = unsafe { abi::slice_mut(data as *mut u8, have.min(BUFFER_MAX)) };
+    let (a, len) = match vars::get(name, guid.as_bytes(), out) {
+        Ok(found) => found,
+        Err(e) => return var_status(e),
+    };
+    size.set(len);
+    // The attributes come back with BUFFER_TOO_SMALL too (UEFI 2.10 §8.2.1).
+    // SAFETY: the caller's optional out-parameter (abi contract).
+    if let Some(mut attrs) = unsafe { Out::new(attrs) } {
+        attrs.set(a);
+    }
+    if len > have {
+        return Status::BUFFER_TOO_SMALL;
+    }
+    if len > 0 && data.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn get_next_variable_name(
@@ -253,7 +322,33 @@ unsafe extern "efiapi" fn get_next_variable_name(
     name: *mut u16,
     guid: *mut Guid,
 ) -> Status {
-    unsafe { vars::next_name(size, name, guid) }
+    // SAFETY: the caller's in/out size and GUID (abi contract).
+    let (Some(mut size), Some(mut guid)) =
+        (unsafe { InOut::new(size) }, unsafe { InOut::new(guid) })
+    else {
+        return Status::INVALID_PARAMETER;
+    };
+    if name.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    let cap = size.get() / 2;
+    // SAFETY: the caller's name buffer, which it said holds `cap` characters (abi contract).
+    let Some(name) = (unsafe { abi::slice_mut(name, cap.min(BUFFER_MAX / 2)) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    match vars::next_name(name, guid.get().as_bytes()) {
+        Ok((g, n)) => {
+            guid.set(Guid::from_bytes(&g));
+            size.set(n);
+            Status::SUCCESS
+        }
+        Err(e) => {
+            if let vars::Error::BufferTooSmall(n) = e {
+                size.set(n);
+            }
+            var_status(e)
+        }
+    }
 }
 
 unsafe extern "efiapi" fn set_variable(
@@ -263,7 +358,30 @@ unsafe extern "efiapi" fn set_variable(
     size: usize,
     data: *mut core::ffi::c_void,
 ) -> Status {
-    unsafe { vars::set(name, guid, attrs, size, data) }
+    // SAFETY: the caller's variable name (abi contract).
+    let Some(name) = (unsafe { abi::str16(name, vars::MAX_NAME) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the caller's GUID (abi contract).
+    let Some(guid) = (unsafe { abi::read(guid) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    if name.is_empty() || (size > 0 && data.is_null()) {
+        return Status::INVALID_PARAMETER;
+    }
+    let bytes = if size == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the caller's `size` bytes of data (abi contract).
+        let Some(b) = (unsafe { abi::slice(data as *const u8, size) }) else {
+            return Status::INVALID_PARAMETER;
+        };
+        b
+    };
+    match vars::set(name, guid.as_bytes(), attrs, bytes) {
+        Ok(()) => Status::SUCCESS,
+        Err(e) => var_status(e),
+    }
 }
 
 unsafe extern "efiapi" fn query_variable_info(
@@ -272,21 +390,45 @@ unsafe extern "efiapi" fn query_variable_info(
     remaining: *mut u64,
     max_var: *mut u64,
 ) -> Status {
-    unsafe { vars::query_info(attrs, max, remaining, max_var) }
+    // SAFETY: the caller's out-parameters (abi contract).
+    let (Some(mut max), Some(mut remaining), Some(mut max_var)) = (
+        unsafe { Out::new(max) },
+        unsafe { Out::new(remaining) },
+        unsafe { Out::new(max_var) },
+    ) else {
+        return Status::INVALID_PARAMETER;
+    };
+    match vars::query_info(attrs) {
+        Ok(i) => {
+            max.set(i.maximum_variable_storage_size);
+            remaining.set(i.remaining_variable_storage_size);
+            max_var.set(i.maximum_variable_size);
+            Status::SUCCESS
+        }
+        Err(e) => var_status(e),
+    }
+}
+
+/// GetNextHighMonotonicCount: the high word up by one, saved before it is kept.
+fn next_monotonic_high() -> Result<u32, Error> {
+    let next = RUNTIME.with(|r| r.monotonic_high.wrapping_add(1));
+    save_monotonic_high(next)?;
+    RUNTIME.with(|r| r.monotonic_high = next);
+    Ok(next)
 }
 
 unsafe extern "efiapi" fn get_next_high_mono_count(high: *mut u32) -> Status {
-    if high.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut high) = (unsafe { Out::new(high) }) else {
         return Status::INVALID_PARAMETER;
+    };
+    match next_monotonic_high() {
+        Ok(next) => {
+            high.set(next);
+            Status::SUCCESS
+        }
+        Err(e) => e.into(),
     }
-    let next = RUNTIME.with(|r| r.monotonic_high.wrapping_add(1));
-    let s = save_monotonic_high(next);
-    if s != Status::SUCCESS {
-        return s;
-    }
-    RUNTIME.with(|r| r.monotonic_high = next);
-    unsafe { *high = next };
-    Status::SUCCESS
 }
 
 pub fn reset(kind: efi::ResetType) -> ! {
