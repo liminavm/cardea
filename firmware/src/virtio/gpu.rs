@@ -10,11 +10,6 @@
 //!
 //! It never sends GET_EDID: the host takes the first one as the OS driver having arrived.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -26,6 +21,7 @@ use r_efi::protocols::{device_path as dp, graphics_output as gop};
 use cardea_bounds::blt::{self, Op};
 
 use super::{Buf, Queue, Transport};
+use crate::abi::{self, Out, status};
 use crate::efi::devpath::DevicePath;
 use crate::efi::handles;
 use crate::mem;
@@ -51,6 +47,32 @@ const DEFAULT_MODE: (u32, u32) = (1280, 800);
 /// it, and its byte count must fit the backing's 32-bit length.
 const MAX_EDGE: u32 = 16384;
 const STANDARD_MODES: [(u32, u32); 3] = [(1024, 768), (1280, 800), (1920, 1080)];
+
+/// Bytes per pixel of a Blt buffer.
+const PIXEL: usize = core::mem::size_of::<gop::BltPixel>();
+
+/// Why a GOP service refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Error {
+    /// No display, or no such mode, for SetMode.
+    Unsupported,
+    /// Arguments the display cannot honour, or no display, for QueryMode and Blt.
+    Invalid,
+    /// The device refused a command.
+    Device,
+    OutOfResources,
+}
+
+impl From<Error> for Status {
+    fn from(e: Error) -> Status {
+        match e {
+            Error::Unsupported => Status::UNSUPPORTED,
+            Error::Invalid => Status::INVALID_PARAMETER,
+            Error::Device => Status::DEVICE_ERROR,
+            Error::OutOfResources => Status::OUT_OF_RESOURCES,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -304,11 +326,12 @@ pub fn with_display<R>(f: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
     GPU.with(|g| g.as_mut().filter(|g| g.live).map(f))
 }
 
-fn update_mode_info(gop: &mut Gop, mode: u32, g: &Gpu) {
-    gop.info = gop::ModeInformation {
+/// What QueryMode and the mode structure say about a `width`×`height` mode: Blt-only.
+fn mode_info(width: u32, height: u32) -> gop::ModeInformation {
+    gop::ModeInformation {
         version: 0,
-        horizontal_resolution: g.width,
-        vertical_resolution: g.height,
+        horizontal_resolution: width,
+        vertical_resolution: height,
         pixel_format: gop::PIXEL_BLT_ONLY,
         pixel_information: gop::PixelBitmask {
             red_mask: 0,
@@ -316,8 +339,12 @@ fn update_mode_info(gop: &mut Gop, mode: u32, g: &Gpu) {
             blue_mask: 0,
             reserved_mask: 0,
         },
-        pixels_per_scan_line: g.width,
-    };
+        pixels_per_scan_line: width,
+    }
+}
+
+fn update_mode_info(gop: &mut Gop, mode: u32, g: &Gpu) {
+    gop.info = mode_info(g.width, g.height);
     gop.mode.mode = mode;
     gop.mode.frame_buffer_base = 0;
     gop.mode.frame_buffer_size = 0;
@@ -329,37 +356,23 @@ unsafe extern "efiapi" fn query_mode(
     size: *mut usize,
     info: *mut *mut gop::ModeInformation,
 ) -> Status {
-    if size.is_null() || info.is_null() {
-        return Status::INVALID_PARAMETER;
-    }
-    let Some((w, h)) = GPU.with(|g| g.as_ref().and_then(|g| g.modes.get(mode as usize).copied()))
+    // SAFETY: the caller's out-parameters (abi contract).
+    let (Some(mut size), Some(mut info)) = (unsafe { Out::new(size) }, unsafe { Out::new(info) })
     else {
         return Status::INVALID_PARAMETER;
     };
-    let Ok(p) = mem::allocate_pool(
-        efi::BOOT_SERVICES_DATA,
-        core::mem::size_of::<gop::ModeInformation>(),
-    ) else {
-        return Status::OUT_OF_RESOURCES;
-    };
-    unsafe {
-        (p as *mut gop::ModeInformation).write(gop::ModeInformation {
-            version: 0,
-            horizontal_resolution: w,
-            vertical_resolution: h,
-            pixel_format: gop::PIXEL_BLT_ONLY,
-            pixel_information: gop::PixelBitmask {
-                red_mask: 0,
-                green_mask: 0,
-                blue_mask: 0,
-                reserved_mask: 0,
-            },
-            pixels_per_scan_line: w,
-        });
-        *info = p as *mut gop::ModeInformation;
-        *size = core::mem::size_of::<gop::ModeInformation>();
-    }
-    Status::SUCCESS
+    status(pooled_mode_info(mode).map(|p| {
+        info.set(p);
+        size.set(core::mem::size_of::<gop::ModeInformation>());
+    }))
+}
+
+/// Mode `mode`'s information in pool memory the caller frees.
+fn pooled_mode_info(mode: u32) -> Result<*mut gop::ModeInformation, Error> {
+    let (w, h) = GPU
+        .with(|g| g.as_ref().and_then(|g| g.modes.get(mode as usize).copied()))
+        .ok_or(Error::Invalid)?;
+    abi::pool_copy(&[mode_info(w, h)]).map_err(|_| Error::OutOfResources)
 }
 
 unsafe extern "efiapi" fn set_mode(this: *mut gop::Protocol, mode: u32) -> Status {
@@ -367,10 +380,10 @@ unsafe extern "efiapi" fn set_mode(this: *mut gop::Protocol, mode: u32) -> Statu
         return Status::INVALID_PARAMETER;
     }
     let r = GPU.with(|g| {
-        let g = g.as_mut().ok_or(Status::UNSUPPORTED)?;
-        let (w, h) = *g.modes.get(mode as usize).ok_or(Status::UNSUPPORTED)?;
+        let g = g.as_mut().ok_or(Error::Unsupported)?;
+        let (w, h) = *g.modes.get(mode as usize).ok_or(Error::Unsupported)?;
         if !g.set_mode(w, h) {
-            return Err(Status::DEVICE_ERROR);
+            return Err(Error::Device);
         }
         // SAFETY: non-null; the caller's word that it is the protocol this driver installed,
         // which is the first field of a `Gop`.
@@ -379,7 +392,7 @@ unsafe extern "efiapi" fn set_mode(this: *mut gop::Protocol, mode: u32) -> Statu
         Ok(())
     });
     if let Err(e) = r {
-        return e;
+        return e.into();
     }
     crate::gfxcon::resized();
     Status::SUCCESS
@@ -417,39 +430,48 @@ unsafe extern "efiapi" fn blt(
         return Status::INVALID_PARAMETER;
     }
     let buf = buf as *mut u8;
-    let r = GPU.with(|g| {
-        let g = g.as_mut().filter(|g| g.live)?;
+    let r: Result<(), Error> = GPU.with(|g| {
+        let g = g.as_mut().filter(|g| g.live).ok_or(Error::Invalid)?;
         let fw = g.width as usize;
         // Every index below comes from the plan: inside the display, and no offset wraps.
-        let p = blt::plan(op, sx, sy, dx, dy, w, h, delta, fw, g.height as usize).ok()?;
+        let p = blt::plan(op, sx, sy, dx, dy, w, h, delta, fw, g.height as usize)
+            .map_err(|_| Error::Invalid)?;
         let v = p.video;
+        // The bytes of the caller's buffer a buffer operation's window reaches, through its last
+        // pixel: `plan` showed that sum does not wrap.
+        let span = || p.buffer_offset(h - 1, w - 1) + PIXEL;
         let fb = pixels(g);
         match op {
             Op::VideoFill => {
-                // SAFETY: non-null; the caller's word that it points at a pixel.
-                let c = unsafe { (buf as *const u32).read_unaligned() };
+                // SAFETY: the caller's fill pixel (abi contract); `read` takes any alignment.
+                let c = unsafe { abi::read(buf as *const u32) }.ok_or(Error::Invalid)?;
                 for y in 0..h {
                     let row = blt::video_index(fw, v.x, v.y + y);
                     fb[row..row + w].fill(c);
                 }
             }
             Op::VideoToBuffer => {
+                // SAFETY: the caller's buffer, which it vouches spans the window (abi contract);
+                // bytes need no alignment.
+                let out = unsafe { abi::slice_mut(buf, span()) }.ok_or(Error::Invalid)?;
                 for y in 0..h {
                     for x in 0..w {
                         let c = fb[blt::video_index(fw, v.x + x, v.y + y)];
-                        // SAFETY: the caller's word that its buffer spans the window.
-                        unsafe { (buf.add(p.buffer_offset(y, x)) as *mut u32).write_unaligned(c) };
+                        let o = p.buffer_offset(y, x);
+                        out[o..o + PIXEL].copy_from_slice(&c.to_ne_bytes());
                     }
                 }
             }
             Op::BufferToVideo => {
+                // SAFETY: the caller's buffer, which it vouches spans the window (abi contract);
+                // bytes need no alignment.
+                let src = unsafe { abi::slice(buf as *const u8, span()) }.ok_or(Error::Invalid)?;
                 for y in 0..h {
                     for x in 0..w {
-                        // SAFETY: the caller's word that its buffer spans the window.
-                        let c = unsafe {
-                            (buf.add(p.buffer_offset(y, x)) as *const u32).read_unaligned()
-                        };
-                        fb[blt::video_index(fw, v.x + x, v.y + y)] = c;
+                        let o = p.buffer_offset(y, x);
+                        let mut c = [0; PIXEL];
+                        c.copy_from_slice(&src[o..o + PIXEL]);
+                        fb[blt::video_index(fw, v.x + x, v.y + y)] = u32::from_ne_bytes(c);
                     }
                 }
             }
@@ -471,12 +493,9 @@ unsafe extern "efiapi" fn blt(
         if op != Op::VideoToBuffer {
             g.flush(v.x as u32, v.y as u32, w as u32, h as u32);
         }
-        Some(())
+        Ok(())
     });
-    match r {
-        Some(()) => Status::SUCCESS,
-        None => Status::INVALID_PARAMETER,
-    }
+    status(r)
 }
 
 pub fn add(t: Transport) {
@@ -523,9 +542,10 @@ pub fn add(t: Transport) {
             frame_buffer_base: 0,
             frame_buffer_size: 0,
         },
-        info: unsafe { core::mem::zeroed() },
+        info: mode_info(0, 0),
         path: DevicePath::virtio_mmio(t.base),
     }));
+    // SAFETY: `gp` is the Box leaked above, which nothing else references yet.
     unsafe {
         let gop = &mut *gp;
         update_mode_info(gop, 0, &g);
@@ -534,6 +554,7 @@ pub fn add(t: Transport) {
     }
     GPU.set(Some(g));
     let mut h: Handle = null_mut();
+    // SAFETY: `gp` is a leaked Box the handle database keeps for the rest of the boot.
     unsafe {
         let _ = handles::install_many(
             &mut h,
