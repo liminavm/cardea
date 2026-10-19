@@ -215,15 +215,16 @@ fn init_memory(m: &machine::Machine) {
                     vars.base, vars.size
                 );
             }
-            note(
-                "the variable store",
-                map.add(
-                    vars.base,
-                    mem::pages_for(vars.size),
-                    uefi::RUNTIME_SERVICES_DATA,
-                    uefi::MEMORY_WB | uefi::MEMORY_RUNTIME,
-                ),
-            );
+            match mem::add_window(
+                map,
+                vars.base,
+                vars.size,
+                uefi::RUNTIME_SERVICES_DATA,
+                uefi::MEMORY_WB | uefi::MEMORY_RUNTIME,
+            ) {
+                Ok(w) => vars::give_window(w),
+                Err(e) => note("the variable store", Err(e)),
+            }
         }
         if let Some(rtc) = m.rtc {
             let g = mem::RUNTIME_GRANULE;

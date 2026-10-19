@@ -4,12 +4,6 @@
 //! The boot manager: `cardea-bootmgr`'s policy over the firmware's variables, devices, file
 //! systems and image services.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the boot manager reaches devices, a loaded image's protocol and the console \
-              through raw pointers until it calls owners instead"
-)]
-
 use alloc::vec::Vec;
 use core::fmt;
 use core::ptr::null_mut;
@@ -81,15 +75,8 @@ fn launch(path: &DevicePath, options: &[u8], description: &str) -> Status {
             return s;
         }
     };
-    if !options.is_empty()
-        && let Some(li) = handles::interface(handle, &r_efi::protocols::loaded_image::PROTOCOL_GUID)
-    {
-        let li = li as *mut r_efi::protocols::loaded_image::Protocol;
-        let opts = options.to_vec().leak();
-        unsafe {
-            (*li).load_options = opts.as_mut_ptr() as *mut core::ffi::c_void;
-            (*li).load_options_size = opts.len() as u32;
-        }
+    if !options.is_empty() {
+        let _ = image::set_load_options(handle, options);
     }
     println!("cardea: booting {description}");
     // SAFETY: the handle LoadImage just returned, and no exit-data out-parameters, which
@@ -107,22 +94,6 @@ pub fn boot() -> ! {
     loop {
         bootmgr::run(&mut fw);
         console::print("\r\nCardea: no bootable device found. Press any key to try again.\r\n");
-        wait_key();
+        console::wait_key();
     }
-}
-
-fn wait_key() {
-    let st = unsafe { &*crate::efi::tables::system_table() };
-    let mut i = 0usize;
-    let mut ev = unsafe { (*st.con_in).wait_for_key };
-    unsafe { (bs_table().wait_for_event)(1, &mut ev, &mut i) };
-    let mut k = r_efi::protocols::simple_text_input::InputKey {
-        scan_code: 0,
-        unicode_char: 0,
-    };
-    unsafe { ((*st.con_in).read_key_stroke)(st.con_in, &mut k) };
-}
-
-fn bs_table() -> &'static efi::BootServices {
-    unsafe { &*(*crate::efi::tables::system_table()).boot_services }
 }

@@ -13,11 +13,6 @@
 //! translated (`runtime.rs`); failures are the store's [`Error`], which `runtime.rs` answers as
 //! a status.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the stores are mapped from addresses; owning them is the Global step"
-)]
-
 pub use cardea_varstore::Status as Error;
 use cardea_varstore::{HeaderFormat, Phase, Stores, VarStore, VariableInfo, Volatility};
 use r_efi::efi::{self, Guid};
@@ -33,23 +28,23 @@ pub const MAX_NAME: usize = 512;
 
 static STORES: Global<Option<Stores<'static>>> = Global::new(None);
 
+/// The VMM's store window, claimed when the memory map took it.
+static WINDOW: Global<Option<mem::Window>> = Global::new(None);
+
+pub fn give_window(w: mem::Window) {
+    WINDOW.set(Some(w));
+}
+
 fn region(kind: u32, size: usize) -> Option<&'static mut [u8]> {
-    let base = mem::allocate_pages(
-        efi::ALLOCATE_ANY_PAGES,
-        kind,
-        mem::pages_for(size as u64),
-        0,
-    )
-    .ok()?;
-    Some(unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size) })
+    let pages = mem::Pages::any(kind, mem::pages_for(size as u64)).ok()?;
+    Some(&mut pages.into_static()[..size])
 }
 
 /// The VMM's store window, opened; formatted first when nothing ever wrote it. A window that
 /// held a store and no longer parses is left exactly as it is — the OS wrote it, and wiping it
 /// would turn one bad byte into a lost BootOrder — and this boot runs on RAM instead.
-fn open_window(r: crate::machine::Range) -> Option<VarStore<'static>> {
-    let buf = unsafe { core::slice::from_raw_parts_mut(r.base as *mut u8, r.size as usize) };
-    match VarStore::open_or_format(buf) {
+fn open_window(w: mem::Window) -> Option<VarStore<'static>> {
+    match VarStore::open_or_format(w.into_static()) {
         Ok((store, formatted)) => {
             if formatted {
                 println!("cardea: formatted the VMM's variable store");
@@ -66,9 +61,14 @@ fn open_window(r: crate::machine::Range) -> Option<VarStore<'static>> {
 }
 
 pub fn init(m: &Machine) {
-    let nv = match m.efi_vars {
-        Some(r) => open_window(r),
-        None => {
+    let nv = match (WINDOW.with(Option::take), m.efi_vars) {
+        (Some(w), _) => open_window(w),
+        // `init_memory` named why the map did not take it.
+        (None, Some(_)) => {
+            println!("cardea: variables last for this boot");
+            None
+        }
+        (None, None) => {
             println!("cardea: no variable store from the VMM; variables last for this boot");
             None
         }

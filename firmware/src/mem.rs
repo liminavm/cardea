@@ -298,6 +298,15 @@ impl Pages {
         unsafe { core::slice::from_raw_parts_mut(self.start as *mut T, n) }
     }
 
+    /// Give the pages up for good, as the bytes they hold: for a store the firmware keeps.
+    pub fn into_static(self) -> &'static mut [u8] {
+        let n = self.len();
+        let start = self.leak();
+        // SAFETY: pages allocated for us alone and never freed; the leak consumed the only
+        // owner, so this slice is the only one.
+        unsafe { core::slice::from_raw_parts_mut(start as *mut u8, n) }
+    }
+
     /// Give the pages up for the rest of the boot; their address.
     pub fn leak(self) -> u64 {
         let start = self.start;
@@ -310,6 +319,44 @@ impl Drop for Pages {
     fn drop(&mut self) {
         let _ = free_pages(self.start, self.pages);
     }
+}
+
+/// Memory outside RAM that the VMM gives the firmware (the variable store's window). It is made
+/// only by [`add_window`], once its range is the map's own region, so no allocation hands it out
+/// and no other `Window` covers it.
+pub struct Window {
+    base: u64,
+    size: u64,
+}
+
+impl Window {
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// The window's bytes, for good.
+    pub fn into_static(self) -> &'static mut [u8] {
+        // SAFETY: a range the map holds as its own region, outside RAM and every other region
+        // (`add` refuses overlaps), which the VMM backs; `self` is the one claim on it and is
+        // consumed.
+        unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, self.size as usize) }
+    }
+}
+
+/// Describe the VMM's window at `base` (`size` bytes, in the pages that hold them) in the map, and
+/// claim it.
+pub fn add_window(
+    map: &mut MemoryMap,
+    base: u64,
+    size: u64,
+    kind: u32,
+    attrs: u64,
+) -> Result<Window, Error> {
+    if usize::try_from(size).is_err() {
+        return Err(Error::InvalidParameter);
+    }
+    map.add(base, pages_for(size), kind, attrs)?;
+    Ok(Window { base, size })
 }
 
 pub fn allocate_pool(kind: u32, size: usize) -> Result<*mut u8, Error> {

@@ -214,6 +214,26 @@ pub unsafe extern "efiapi" fn load_image(
     }
 }
 
+/// Give an image that is loaded and not yet started its load options, which it keeps for good.
+pub fn set_load_options(h: Handle, options: &[u8]) -> Result<(), Status> {
+    let size = u32::try_from(options.len()).map_err(|_| Status::INVALID_PARAMETER)?;
+    let li = IMAGES
+        .with(|v| {
+            v.iter()
+                .find(|i| i.handle == h && i.state == State::Loaded)
+                .map(|i| i.loaded)
+        })
+        .ok_or(Status::INVALID_PARAMETER)?;
+    let opts = options.to_vec().leak();
+    // SAFETY: the loaded-image protocol `load` built and leaked for this image, kept until it is
+    // unloaded; the image has not started, so nothing else is using it.
+    unsafe {
+        (*li).load_options = opts.as_mut_ptr() as *mut c_void;
+        (*li).load_options_size = size;
+    }
+    Ok(())
+}
+
 /// Load the image a device path names from the file system the path names, as LoadImage does
 /// with no source buffer. `full` is the path's bytes; its nodes are parsed within them.
 pub fn load_from_path(parent: Handle, full: &[u8]) -> Result<Handle, Status> {

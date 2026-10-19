@@ -568,6 +568,14 @@ unsafe extern "efiapi" fn read_key_stroke(
     status(next_keystroke().map(|k| key.set(k)))
 }
 
+/// Wait for a keystroke and take it, for the firmware's own prompts.
+pub fn wait_key() {
+    let ev = IN.with(|p| p.wait_for_key);
+    while next_keystroke().is_err() {
+        let _ = events::wait(&[ev]);
+    }
+}
+
 /// The next key with a character or a scan code: a lone modifier is not a keystroke for the
 /// simple protocol.
 fn next_keystroke() -> Result<sti::InputKey, Error> {
