@@ -3,7 +3,6 @@
 
 //! LoadImage, StartImage, Exit and UnloadImage (UEFI 2.10 §7.4), and the loaded-image protocols.
 
-use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::global_asm;
@@ -188,34 +187,40 @@ pub unsafe extern "efiapi" fn load_image(
     }
     // SAFETY: the caller's optional device path (abi contract).
     let full = unsafe { abi::device_path(path) }.to_vec();
-    let (bytes, device, consumed): (Cow<[u8]>, Handle, usize) = if !source.is_null() {
-        let device = bs::locate_device_path_in(&dp::PROTOCOL_GUID, &full);
+    let loaded = if source.is_null() {
+        load_from_path(parent, &full)
+    } else {
         // SAFETY: the caller's `size`-byte buffer (abi contract); it is read in place, never
         // copied.
         let Some(source) = (unsafe { abi::slice(source as *const u8, size) }) else {
             return Status::INVALID_PARAMETER;
         };
-        (
-            Cow::Borrowed(source),
+        let device = bs::locate_device_path_in(&dp::PROTOCOL_GUID, &full);
+        load(
+            source,
+            parent,
             device.map(|d| d.0).unwrap_or(null_mut()),
+            &full,
             device.map(|d| d.1).unwrap_or(0),
         )
-    } else {
-        if full.is_empty() {
-            return Status::NOT_FOUND;
-        }
-        match read_from_path(&full) {
-            Ok((data, dev, n)) => (Cow::Owned(data), dev, n),
-            Err(s) => return s,
-        }
     };
-    match load(&bytes, parent, device, &full, consumed) {
+    match loaded {
         Ok(h) => {
             out.set(h);
             Status::SUCCESS
         }
         Err(s) => s,
     }
+}
+
+/// Load the image a device path names from the file system the path names, as LoadImage does
+/// with no source buffer. `full` is the path's bytes; its nodes are parsed within them.
+pub fn load_from_path(parent: Handle, full: &[u8]) -> Result<Handle, Status> {
+    if full.is_empty() {
+        return Err(Status::NOT_FOUND);
+    }
+    let (data, device, consumed) = read_from_path(full)?;
+    load(&data, parent, device, full, consumed)
 }
 
 /// Load an image from memory and give it a handle. `full` is its device path, of which the first

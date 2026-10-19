@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
 
-use r_efi::efi::{self, Handle, Status};
+use r_efi::efi::{self, Status};
 use r_efi::protocols::device_path as dp;
 
 use crate::efi::devpath::{self, DevicePath};
@@ -142,21 +142,16 @@ fn launch(path: &[u8], options: &[u8], description: &str) -> Status {
     tcg::ready_to_boot();
     events::signal_group(&efi::EVENT_GROUP_READY_TO_BOOT);
     events::signal_group(&efi::EVENT_GROUP_AFTER_READY_TO_BOOT);
-    let mut handle: Handle = null_mut();
-    let s = unsafe {
-        image::load_image(
-            efi::Boolean::FALSE,
-            image::firmware_handle(),
-            path.as_ptr() as *mut dp::Protocol,
-            null_mut(),
-            0,
-            &mut handle,
-        )
+    // A boot option's path is the OS's bytes: rebuilt node by node and ended, it is the path
+    // an image is loaded from and measured with, whatever the option held after its nodes.
+    let path = DevicePath::new().append(path).0;
+    let handle = match image::load_from_path(image::firmware_handle(), &path) {
+        Ok(h) => h,
+        Err(s) => {
+            crate::debug!("cardea: {description}: LoadImage {:#x}", s.as_usize());
+            return s;
+        }
     };
-    if s != Status::SUCCESS {
-        crate::debug!("cardea: {description}: LoadImage {:#x}", s.as_usize());
-        return s;
-    }
     if !options.is_empty()
         && let Some(li) = handles::interface(handle, &r_efi::protocols::loaded_image::PROTOCOL_GUID)
     {
