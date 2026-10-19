@@ -11,6 +11,7 @@ members = [
     "crates/handles",
     "crates/gfx",
     "crates/memmap",
+    "crates/mmu",
     "crates/partition",
     "crates/pe",
     "crates/time",
@@ -32,6 +33,7 @@ default-members = [
     "crates/handles",
     "crates/gfx",
     "crates/memmap",
+    "crates/mmu",
     "crates/partition",
     "crates/pe",
     "crates/time",
@@ -59,6 +61,7 @@ cardea-handles = { path = "crates/handles" }
 cardea-fat = { path = "crates/fat" }
 cardea-gfx = { path = "crates/gfx" }
 cardea-memmap = { path = "crates/memmap" }
+cardea-mmu = { path = "crates/mmu" }
 cardea-partition = { path = "crates/partition" }
 cardea-pe = { path = "crates/pe" }
 cardea-time = { path = "crates/time" }

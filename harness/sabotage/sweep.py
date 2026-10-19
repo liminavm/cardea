@@ -37,6 +37,41 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a memory attribute change may leave the entries as they were',
+        'crates/mmu/src/lib.rs',
+        '                t.table(leaf.table)[leaf.index] = new;\n',
+        '                let _ = new;\n',
+        'hostile:memory_attributes_read_back_what_was_set',
+    ),
+    (
+        'freed pages may keep their memory attributes',
+        'firmware/src/mem.rs',
+        '    MEMORY.with(|m| m.map.free(start, pages, Origin::Image))?;\n    crate::memattr::released(start, pages);\n',
+        '    MEMORY.with(|m| m.map.free(start, pages, Origin::Image))?;\n',
+        'hostile:memory_attributes_read_back_what_was_set',
+    ),
+    (
+        'a split block may lose its access flag',
+        'crates/mmu/src/lib.rs',
+        '            *e = (base + ((i as u64) << shift(child))) | attrs | kind;\n',
+        '            *e = (base + ((i as u64) << shift(child))) | (attrs & !AF) | kind;\n',
+        'cardea-mmu:changes_agree_with_a_page_by_page_model',
+    ),
+    (
+        'execute-never may set the EL1 bit at EL2',
+        'crates/mmu/src/lib.rs',
+        '            Regime::El2 => UXN,\n',
+        '            Regime::El2 => PXN | UXN,\n',
+        'cardea-mmu:execute_never_is_two_bits_at_el1_and_one_at_el2',
+    ),
+    (
+        'a change may split blocks before it has every table it needs',
+        'crates/mmu/src/lib.rs',
+        '                None => {\n                    for &pa in &pages[..i] {\n                        t.free(pa);\n                    }\n                    return Err(Error::OutOfMemory);\n                }\n',
+        '                None => break,\n',
+        'cardea-mmu:without_memory_for_its_tables_a_change_changes_nothing',
+    ),
+    (
         'a cache slot may allocate infallibly',
         'crates/fat/src/cache.rs',
         '        let data = try_vec(0u8, self.page_size).ok()?;\n',

@@ -235,6 +235,117 @@ pub fn enable_mmu(ram_start: u64, ram_end: u64) {
     isb();
 }
 
+/// The identity map as `cardea_mmu` sees it.
+pub fn mmu() -> cardea_mmu::Mmu {
+    cardea_mmu::Mmu {
+        root: core::ptr::addr_of!(L0) as u64,
+        regime: if at_el2() {
+            cardea_mmu::Regime::El2
+        } else {
+            cardea_mmu::Regime::El1
+        },
+        normal: ATTR_NORMAL,
+    }
+}
+
+/// Write `new` over the live translation entry at `entry` with the MMU off: break-before-make
+/// for an entry that may map the code doing it, the stack, or the table it sits in (as edk2's
+/// `ArmReplaceLiveTranslationEntry` does). The firmware is identity-mapped, so every address
+/// here is the same with the MMU off; nothing between turning it off and back on touches memory
+/// but the entry, and interrupts stay masked.
+///
+/// The entry's line is cleaned and invalidated before, so no dirty copy can overwrite the store
+/// later, and invalidated after, so no clean copy filled speculatively in between hides it.
+pub fn replace_live(entry: u64, new: u64) {
+    if at_el2() {
+        // SAFETY: `entry` is a translation table entry (`cardea_mmu` hands only those over) and
+        // `new` maps the same memory; the sequence touches no other memory.
+        unsafe {
+            asm!(
+                "mrs {daif}, daif",
+                "msr daifset, #0xf",
+                "dc civac, {e}",
+                "dsb sy",
+                "mrs {s}, sctlr_el2",
+                "bic {t}, {s}, #1",
+                "msr sctlr_el2, {t}",
+                "isb",
+                "str {n}, [{e}]",
+                "dmb sy",
+                "dc ivac, {e}",
+                "dsb sy",
+                "tlbi alle2is",
+                "dsb ish",
+                "msr sctlr_el2, {s}",
+                "isb",
+                "msr daif, {daif}",
+                e = in(reg) entry,
+                n = in(reg) new,
+                s = out(reg) _,
+                t = out(reg) _,
+                daif = out(reg) _,
+                options(nostack),
+            )
+        };
+    } else {
+        // SAFETY: as above, at EL1.
+        unsafe {
+            asm!(
+                "mrs {daif}, daif",
+                "msr daifset, #0xf",
+                "dc civac, {e}",
+                "dsb sy",
+                "mrs {s}, sctlr_el1",
+                "bic {t}, {s}, #1",
+                "msr sctlr_el1, {t}",
+                "isb",
+                "str {n}, [{e}]",
+                "dmb sy",
+                "dc ivac, {e}",
+                "dsb sy",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "msr sctlr_el1, {s}",
+                "isb",
+                "msr daif, {daif}",
+                e = in(reg) entry,
+                n = in(reg) new,
+                s = out(reg) _,
+                t = out(reg) _,
+                daif = out(reg) _,
+                options(nostack),
+            )
+        };
+    }
+}
+
+/// Make changed permissions and access flags in the live tables take effect.
+pub fn flush_tlb() {
+    if at_el2() {
+        // SAFETY: TLB maintenance; it changes no memory.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "tlbi alle2is",
+                "dsb ish",
+                "isb",
+                options(nostack)
+            )
+        };
+    } else {
+        // SAFETY: as above, at EL1.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                options(nostack)
+            )
+        };
+    }
+}
+
 /// Hypervisor or secure monitor call with the SMCCC register convention.
 /// At EL2 an HVC would be taken by the firmware itself, so the call is always an SMC there.
 pub fn smccc(use_hvc: bool, fid: u32, a1: u64, a2: u64, a3: u64) -> u64 {

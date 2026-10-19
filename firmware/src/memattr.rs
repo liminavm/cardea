@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+//! EFI_MEMORY_ATTRIBUTE_PROTOCOL (UEFI 2.10 §37.7): read-only, execute-never and no-access per
+//! page of RAM, which shim, GRUB and the kernel's EFI stub apply to the images they load.
+//!
+//! The attributes are the translation tables' own (`cardea_mmu`). Memory starts with none and
+//! keeps them until its owner changes them or frees it: freed pages lose theirs, so the firmware
+//! never hands out memory that faults. Statuses follow edk2's `ArmPkg` CpuDxe: anything but RAM
+//! is UNSUPPORTED, and a Get over pages that differ is NO_MAPPING.
+
+use core::ffi::c_void;
+use core::ptr::null_mut;
+
+use cardea_mmu::{Access, Error, PAGE, Tables};
+use r_efi::efi::{self, Handle, PhysicalAddress, Status};
+use r_efi::protocols::memory_attribute as ma;
+
+use crate::abi::Out;
+use crate::efi::handles;
+use crate::sync::Global;
+use crate::{arch, mem};
+
+/// The attributes the protocol takes.
+const KNOWN: u64 = efi::MEMORY_RO | efi::MEMORY_XP | efi::MEMORY_RP;
+const ALL: Access = Access::READ_ONLY
+    .union(Access::NO_EXECUTE)
+    .union(Access::NO_ACCESS);
+
+/// The live tables: identity-mapped, new ones from boot-services pages.
+struct Live;
+
+impl Tables for Live {
+    fn table(&mut self, pa: u64) -> &mut [u64; 512] {
+        // SAFETY: `cardea_mmu` names only translation tables: the firmware's own, or pages
+        // `alloc` returned; they are identity-mapped, page-aligned, and nothing else holds a
+        // reference to them while it works.
+        unsafe { &mut *(pa as *mut [u64; 512]) }
+    }
+
+    fn alloc(&mut self) -> Option<u64> {
+        let pa =
+            mem::allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, 1, 0).ok()?;
+        // SAFETY: the page was just allocated, whole and identity-mapped.
+        unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE as usize) };
+        Some(pa)
+    }
+
+    fn free(&mut self, pa: u64) {
+        // Not `mem::free_pages`: that resets attributes, which would come back here.
+        let _ = mem::MEMORY.with(|m| m.map.free(pa, 1, mem::Origin::Firmware));
+    }
+
+    fn replace_live(&mut self, table: u64, index: usize, new: u64) {
+        arch::replace_live(table + index as u64 * 8, new);
+    }
+
+    fn flush(&mut self, _base: u64, _len: u64) {
+        arch::flush_tlb();
+    }
+}
+
+fn access(attributes: u64) -> Access {
+    let mut a = Access::NONE;
+    if attributes & efi::MEMORY_RO != 0 {
+        a = a.union(Access::READ_ONLY);
+    }
+    if attributes & efi::MEMORY_XP != 0 {
+        a = a.union(Access::NO_EXECUTE);
+    }
+    if attributes & efi::MEMORY_RP != 0 {
+        a = a.union(Access::NO_ACCESS);
+    }
+    a
+}
+
+fn attributes(a: Access) -> u64 {
+    let mut bits = 0;
+    if a.contains(Access::READ_ONLY) {
+        bits |= efi::MEMORY_RO;
+    }
+    if a.contains(Access::NO_EXECUTE) {
+        bits |= efi::MEMORY_XP;
+    }
+    if a.contains(Access::NO_ACCESS) {
+        bits |= efi::MEMORY_RP;
+    }
+    bits
+}
+
+fn status(e: Error) -> Status {
+    match e {
+        Error::Unaligned => Status::INVALID_PARAMETER,
+        Error::Unmapped | Error::NotNormal => Status::UNSUPPORTED,
+        Error::Mixed => Status::NO_MAPPING,
+        Error::OutOfMemory => Status::OUT_OF_RESOURCES,
+    }
+}
+
+fn in_ram(base: u64, len: u64) -> bool {
+    let m = crate::machine();
+    base >= m.ram_start && base.checked_add(len).is_some_and(|end| end <= m.ram_end)
+}
+
+unsafe extern "efiapi" fn get_memory_attributes(
+    _this: *mut ma::Protocol,
+    base: PhysicalAddress,
+    len: u64,
+    out: *mut u64,
+) -> Status {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut out) = (unsafe { Out::new(out) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    if len == 0 {
+        return Status::INVALID_PARAMETER;
+    }
+    if !in_ram(base, len) {
+        return Status::UNSUPPORTED;
+    }
+    match arch::mmu().get(&mut Live, base, len) {
+        Ok(a) => {
+            out.set(attributes(a));
+            Status::SUCCESS
+        }
+        Err(e) => status(e),
+    }
+}
+
+fn change(base: u64, len: u64, attrs: u64, setting: bool) -> Status {
+    if len == 0 || attrs & !KNOWN != 0 {
+        return Status::INVALID_PARAMETER;
+    }
+    if !in_ram(base, len) {
+        return Status::UNSUPPORTED;
+    }
+    let (set, clear) = if setting {
+        (access(attrs), Access::NONE)
+    } else {
+        (Access::NONE, access(attrs))
+    };
+    let s = match arch::mmu().change(&mut Live, base, len, set, clear) {
+        Ok(()) => Status::SUCCESS,
+        Err(e) => status(e),
+    };
+    crate::debug!(
+        "cardea: memory attributes: {} {attrs:#x} on {base:#x}+{len:#x}: {:#x}",
+        if setting { "set" } else { "clear" },
+        s.as_usize()
+    );
+    s
+}
+
+unsafe extern "efiapi" fn set_memory_attributes(
+    _this: *mut ma::Protocol,
+    base: PhysicalAddress,
+    len: u64,
+    attrs: u64,
+) -> Status {
+    change(base, len, attrs, true)
+}
+
+unsafe extern "efiapi" fn clear_memory_attributes(
+    _this: *mut ma::Protocol,
+    base: PhysicalAddress,
+    len: u64,
+    attrs: u64,
+) -> Status {
+    change(base, len, attrs, false)
+}
+
+static PROTOCOL: Global<ma::Protocol> = Global::new(ma::Protocol {
+    get_memory_attributes,
+    set_memory_attributes,
+    clear_memory_attributes,
+});
+
+pub fn install() {
+    let mut h: Handle = null_mut();
+    let _ = handles::install_many(
+        &mut h,
+        &[(ma::PROTOCOL_GUID, PROTOCOL.as_ptr() as *mut c_void)],
+    );
+}
+
+/// Pages just returned to the free memory lose their attributes. When that would split a block
+/// and there is no memory for the table, they are taken back as boot-services data instead:
+/// leaked, never handed out read-only or unmapped.
+pub fn released(start: u64, pages: u64) {
+    if arch::mmu()
+        .change(&mut Live, start, pages * PAGE, Access::NONE, ALL)
+        .is_err()
+    {
+        crate::debug!("cardea: keeping {pages} freed page(s) at {start:#x}: their attributes stay");
+        let _ = mem::allocate_pages(efi::ALLOCATE_ADDRESS, efi::BOOT_SERVICES_DATA, pages, start);
+    }
+}

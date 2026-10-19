@@ -23,6 +23,7 @@ cardea-handles.workspace = true
 cardea-fat.workspace = true
 cardea-gfx.workspace = true
 cardea-memmap.workspace = true
+cardea-mmu.workspace = true
 cardea-partition.workspace = true
 cardea-pe.workspace = true
 cardea-time.workspace = true

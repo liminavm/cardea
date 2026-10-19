@@ -232,12 +232,16 @@ pub fn allocate_aligned(kind: u32, pages: u64, align: u64) -> Result<u64, Error>
 
 /// Free pages the firmware allocated.
 pub fn free_pages(start: u64, pages: u64) -> Result<(), Error> {
-    MEMORY.with(|m| m.map.free(start, pages, Origin::Firmware))
+    MEMORY.with(|m| m.map.free(start, pages, Origin::Firmware))?;
+    crate::memattr::released(start, pages);
+    Ok(())
 }
 
 /// Free pages an image allocated (FreePages).
 pub fn free_image_pages(start: u64, pages: u64) -> Result<(), Error> {
-    MEMORY.with(|m| m.map.free(start, pages, Origin::Image))
+    MEMORY.with(|m| m.map.free(start, pages, Origin::Image))?;
+    crate::memattr::released(start, pages);
+    Ok(())
 }
 
 /// `Box::new`, failing instead of halting when there is no memory.

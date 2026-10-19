@@ -26,6 +26,7 @@ mod gfxcon;
 mod logo;
 mod machine;
 mod mem;
+mod memattr;
 mod mmio;
 mod partitions;
 mod peload;
@@ -272,6 +273,7 @@ fn smbios_size() -> Option<u64> {
 extern "C" fn boot_services_phase() -> ! {
     let m = machine();
     efi::bs::init();
+    memattr::install();
     runtime::init(m.rtc, m.psci_hvc);
     efi::image::init();
     vars::init(&m);

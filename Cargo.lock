@@ -54,6 +54,7 @@ dependencies = [
  "cardea-gfx",
  "cardea-handles",
  "cardea-memmap",
+ "cardea-mmu",
  "cardea-partition",
  "cardea-pe",
  "cardea-time",
@@ -125,6 +126,10 @@ dependencies = [
 
 [[package]]
 name = "cardea-memmap"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-mmu"
 version = "0.1.0"
 
 [[package]]

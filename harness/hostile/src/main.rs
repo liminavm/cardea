@@ -18,8 +18,8 @@ use core::ptr::{null, null_mut};
 
 use r_efi::efi::{self, Guid, Handle, Status, SystemTable};
 use r_efi::protocols::{
-    disk_io, file, loaded_image, simple_file_system as sfs, simple_text_input_ex as stix,
-    simple_text_output as sto,
+    disk_io, file, loaded_image, memory_attribute as ma, simple_file_system as sfs,
+    simple_text_input_ex as stix, simple_text_output as sto,
 };
 
 static mut ST: *mut SystemTable = null_mut();
@@ -665,6 +665,173 @@ fn starved_load_image_survives() -> Result<(), &'static str> {
     survives(s)
 }
 
+fn memory_attribute() -> Result<*mut ma::Protocol, &'static str> {
+    let mut p: *mut c_void = null_mut();
+    let mut guid = ma::PROTOCOL_GUID;
+    // SAFETY: LocateProtocol with a valid out-parameter.
+    let s = unsafe { (bs().locate_protocol)(&mut guid, null_mut(), &mut p) };
+    if s != Status::SUCCESS || p.is_null() {
+        return Err("no memory attribute protocol");
+    }
+    Ok(p as *mut ma::Protocol)
+}
+
+const PAGE: u64 = 4096;
+const RO: u64 = efi::MEMORY_RO;
+const XP: u64 = efi::MEMORY_XP;
+const RP: u64 = efi::MEMORY_RP;
+
+/// Three fresh pages of loader data.
+fn three_pages() -> Result<u64, &'static str> {
+    let mut a: efi::PhysicalAddress = 0;
+    // SAFETY: AllocatePages with an out-parameter.
+    let s = unsafe { (bs().allocate_pages)(efi::ALLOCATE_ANY_PAGES, efi::LOADER_DATA, 3, &mut a) };
+    (s == Status::SUCCESS)
+        .then_some(a)
+        .ok_or("AllocatePages failed")
+}
+
+fn get(m: *mut ma::Protocol, base: u64, len: u64) -> Result<u64, Status> {
+    let mut a = 0u64;
+    // SAFETY: the firmware's protocol and an out-parameter.
+    match unsafe { ((*m).get_memory_attributes)(m, base, len, &mut a) } {
+        Status::SUCCESS => Ok(a),
+        s => Err(s),
+    }
+}
+
+fn set(m: *mut ma::Protocol, base: u64, len: u64, attrs: u64) -> Status {
+    // SAFETY: the firmware's protocol; the range is the caller's to describe.
+    unsafe { ((*m).set_memory_attributes)(m, base, len, attrs) }
+}
+
+fn clear(m: *mut ma::Protocol, base: u64, len: u64, attrs: u64) -> Status {
+    // SAFETY: as for `set`.
+    unsafe { ((*m).clear_memory_attributes)(m, base, len, attrs) }
+}
+
+fn expect(what: &'static str, got: Status, want: Status) -> Result<(), &'static str> {
+    if got == want { Ok(()) } else { Err(what) }
+}
+
+/// What Set and Clear change is what Get reads back, page by page; bad arguments and memory
+/// that is not RAM are refused; and pages given back lose their attributes.
+fn memory_attributes_read_back_what_was_set() -> Result<(), &'static str> {
+    let m = memory_attribute()?;
+    let base = three_pages()?;
+    let mid = base + PAGE;
+    let r = (|| {
+        if get(m, base, 3 * PAGE) != Ok(0) {
+            return Err("fresh pages already have attributes");
+        }
+        expect(
+            "Get of no bytes",
+            get(m, base, 0).err().unwrap_or(Status::SUCCESS),
+            Status::INVALID_PARAMETER,
+        )?;
+        // SAFETY: the firmware's protocol, with a null out-parameter on purpose.
+        let s = unsafe { ((*m).get_memory_attributes)(m, base, PAGE, null_mut()) };
+        expect("Get into null", s, Status::INVALID_PARAMETER)?;
+        expect(
+            "Set of an unknown attribute",
+            set(m, mid, PAGE, efi::MEMORY_UC),
+            Status::INVALID_PARAMETER,
+        )?;
+        expect(
+            "Set from mid-page",
+            set(m, mid + 8, PAGE, RO),
+            Status::INVALID_PARAMETER,
+        )?;
+        expect(
+            "Set of part of a page",
+            set(m, mid, PAGE / 2, RO),
+            Status::INVALID_PARAMETER,
+        )?;
+        expect(
+            "Set of no bytes",
+            set(m, mid, 0, RO),
+            Status::INVALID_PARAMETER,
+        )?;
+        expect(
+            "Set of memory that is not RAM",
+            set(m, 0, PAGE, RO),
+            Status::UNSUPPORTED,
+        )?;
+        expect(
+            "Get of memory that is not RAM",
+            get(m, 0, PAGE).err().unwrap_or(Status::SUCCESS),
+            Status::UNSUPPORTED,
+        )?;
+
+        expect("Set RO|XP", set(m, mid, PAGE, RO | XP), Status::SUCCESS)?;
+        if get(m, mid, PAGE) != Ok(RO | XP) {
+            return Err("Get does not read back RO|XP");
+        }
+        if get(m, base, PAGE) != Ok(0) || get(m, mid + PAGE, PAGE) != Ok(0) {
+            return Err("Set changed the pages next to its range");
+        }
+        if get(m, base, 3 * PAGE) != Err(Status::NO_MAPPING) {
+            return Err("Get over pages that differ is not NO_MAPPING");
+        }
+        expect("Set RP", set(m, mid, PAGE, RP), Status::SUCCESS)?;
+        if get(m, mid, PAGE) != Ok(RO | XP | RP) {
+            return Err("Get does not read back RO|XP|RP");
+        }
+        expect("Clear RP|RO", clear(m, mid, PAGE, RP | RO), Status::SUCCESS)?;
+        if get(m, mid, PAGE) != Ok(XP) {
+            return Err("Clear RP|RO left something but XP");
+        }
+        expect("Clear XP", clear(m, mid, PAGE, XP), Status::SUCCESS)?;
+        if get(m, base, 3 * PAGE) != Ok(0) {
+            return Err("Clear did not restore the pages");
+        }
+        expect(
+            "Set RO before the free",
+            set(m, mid, PAGE, RO | RP),
+            Status::SUCCESS,
+        )?;
+        Ok(())
+    })();
+    // SAFETY: the pages this case allocated.
+    unsafe { (bs().free_pages)(base, 3) };
+    r?;
+    let mut a: efi::PhysicalAddress = mid;
+    // SAFETY: AllocatePages at an address, with an out-parameter.
+    let s = unsafe { (bs().allocate_pages)(efi::ALLOCATE_ADDRESS, efi::LOADER_DATA, 1, &mut a) };
+    if s != Status::SUCCESS {
+        return Err("the freed page could not be allocated again");
+    }
+    let again = get(m, mid, PAGE);
+    // SAFETY: the page just allocated.
+    unsafe { (bs().free_pages)(mid, 1) };
+    if again != Ok(0) {
+        return Err("a freed page kept its attributes");
+    }
+    Ok(())
+}
+
+/// With no memory for the tables a split needs, Set answers OUT_OF_RESOURCES and changes
+/// nothing, or succeeds; it never halts.
+fn starved_memory_attributes_survive() -> Result<(), &'static str> {
+    let m = memory_attribute()?;
+    let base = three_pages()?;
+    let mid = base + PAGE;
+    let r = starved(|| (set(m, mid, PAGE, RO), get(m, mid, PAGE)));
+    let after = get(m, mid, PAGE);
+    let _ = clear(m, mid, PAGE, RO);
+    // SAFETY: the pages this case allocated.
+    unsafe { (bs().free_pages)(base, 3) };
+    let (s, read) = r?;
+    match s {
+        Status::SUCCESS if read == Ok(RO) && after == Ok(RO) => Ok(()),
+        Status::OUT_OF_RESOURCES if read == Ok(0) && after == Ok(0) => Ok(()),
+        Status::SUCCESS | Status::OUT_OF_RESOURCES => {
+            Err("a starved Set's answer and its pages disagree")
+        }
+        _ => Err("a starved Set answered neither SUCCESS nor OUT_OF_RESOURCES"),
+    }
+}
+
 const CASES: &[(&str, Case)] = &[
     (
         "a_closed_file_reaches_nothing",
@@ -712,6 +879,14 @@ const CASES: &[(&str, Case)] = &[
         starved_variable_services_survive,
     ),
     ("starved_load_image_survives", starved_load_image_survives),
+    (
+        "memory_attributes_read_back_what_was_set",
+        memory_attributes_read_back_what_was_set,
+    ),
+    (
+        "starved_memory_attributes_survive",
+        starved_memory_attributes_survive,
+    ),
     // Last: a firmware that dies here leaves the cases before it reported.
     (
         "a_scribbled_console_mode_is_survived",

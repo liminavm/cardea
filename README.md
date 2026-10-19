@@ -20,6 +20,7 @@ boot manager → OS loader → runtime services.
 | `crates/blockdev` | The block device table: disks and partitions, their media, IO through the partition chain, the interfaces handed out |
 | `crates/bootmgr` | The boot manager's policy: BootNext, BootOrder, short-form expansion, default loaders |
 | `crates/handles` | The handle and protocol database, and events, timers and TPLs |
+| `crates/mmu` | Per-page access attributes on the identity map, splitting blocks only where a change needs it |
 | `crates/tpm` | TPM 2.0 over TIS, and the TCG crypto-agile event log |
 | `crates/gfx` | Framebuffer text console, font, BMP decoding |
 | `harness/hostile` | A UEFI application that calls the firmware's services as a hostile image would |
