@@ -105,6 +105,30 @@ pub unsafe fn device_path<'a>(p: *const dp::Protocol) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(base, off) }
 }
 
+/// The NUL-terminated UCS-2 string at `p`, without its NUL, or None when `p` is null or
+/// misaligned or no NUL comes within `max` characters.
+///
+/// # Safety
+/// A usable `p` points at characters readable up to their NUL or `max` (the caller's word), that
+/// nothing writes during `'a`, and `'a` ends before the entry point returns.
+pub unsafe fn str16<'a>(p: *const u16, max: usize) -> Option<&'a [u16]> {
+    if !usable(p) {
+        return None;
+    }
+    let max = max.min(isize::MAX as usize / 2);
+    let mut n = 0;
+    // SAFETY: the function's contract: every character up to the NUL, within `max`, is
+    // readable.
+    while unsafe { p.add(n).read() } != 0 {
+        n += 1;
+        if n >= max {
+            return None;
+        }
+    }
+    // SAFETY: the `n` characters just read.
+    Some(unsafe { core::slice::from_raw_parts(p, n) })
+}
+
 /// An out-parameter: the firmware writes it and never reads it.
 pub struct Out<'a, T> {
     p: *mut T,
