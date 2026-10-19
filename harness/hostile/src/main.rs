@@ -925,6 +925,94 @@ fn the_memory_attributes_table_describes_runtime_memory() -> Result<(), &'static
     Ok(())
 }
 
+const X18: u64 = 0x5eed_0018_c0de_0018;
+
+/// Call `f` with up to five arguments and `X18` in x18; returns what x18 held when it returned.
+fn x18_after(f: usize, args: [usize; 5]) -> u64 {
+    let x18: u64;
+    // SAFETY: `f` is a runtime service taking these arguments under the efiapi convention; the
+    // asm keeps the app's own x18 on the stack around the call.
+    unsafe {
+        core::arch::asm!(
+            "str x18, [sp, #-16]!",
+            "mov x18, x20",
+            "blr x9",
+            "mov x21, x18",
+            "ldr x18, [sp], #16",
+            in("x9") f,
+            in("x20") X18,
+            lateout("x21") x18,
+            inlateout("x0") args[0] => _,
+            in("x1") args[1],
+            in("x2") args[2],
+            in("x3") args[3],
+            in("x4") args[4],
+            clobber_abi("C"),
+        )
+    };
+    x18
+}
+
+/// x18 is the platform register: Linux keeps its shadow call stack there and checks the
+/// runtime services leave it as they found it (`__efi_rt_asm_wrapper`).
+fn runtime_services_keep_x18() -> Result<(), &'static str> {
+    let rt = st().runtime_services;
+    let mut time = core::mem::MaybeUninit::<efi::Time>::uninit();
+    // SAFETY: the firmware's runtime services table.
+    let (get_time, get_variable, next_name) = unsafe {
+        (
+            (*rt).get_time as usize,
+            (*rt).get_variable as usize,
+            (*rt).get_next_variable_name as usize,
+        )
+    };
+    let mut name = utf16::<16>("BootOrder");
+    let mut guid = efi::GLOBAL_VARIABLE;
+    let mut attrs = 0u32;
+    let mut data = [0u8; 256];
+    let mut size = data.len();
+    let mut next = [0u16; 128];
+    let mut next_size = core::mem::size_of_val(&next);
+    let mut next_guid = efi::GLOBAL_VARIABLE;
+    let calls = [
+        (
+            "GetTime",
+            get_time,
+            [time.as_mut_ptr() as usize, 0, 0, 0, 0],
+        ),
+        (
+            "GetVariable",
+            get_variable,
+            [
+                name.as_mut_ptr() as usize,
+                &mut guid as *mut _ as usize,
+                &mut attrs as *mut _ as usize,
+                &mut size as *mut _ as usize,
+                data.as_mut_ptr() as usize,
+            ],
+        ),
+        (
+            "GetNextVariableName",
+            next_name,
+            [
+                &mut next_size as *mut _ as usize,
+                next.as_mut_ptr() as usize,
+                &mut next_guid as *mut _ as usize,
+                0,
+                0,
+            ],
+        ),
+    ];
+    for (what, f, args) in calls {
+        let x18 = x18_after(f, args);
+        if x18 != X18 {
+            say!("hostile: {what} returned with x18 = {x18:#x}");
+            return Err("a runtime service changed x18");
+        }
+    }
+    Ok(())
+}
+
 const CASES: &[(&str, Case)] = &[
     (
         "a_closed_file_reaches_nothing",
@@ -984,6 +1072,7 @@ const CASES: &[(&str, Case)] = &[
         "the_memory_attributes_table_describes_runtime_memory",
         the_memory_attributes_table_describes_runtime_memory,
     ),
+    ("runtime_services_keep_x18", runtime_services_keep_x18),
     // Last: a firmware that dies here leaves the cases before it reported.
     (
         "a_scribbled_console_mode_is_survived",

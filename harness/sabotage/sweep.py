@@ -37,6 +37,13 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a runtime service may return with the caller\'s x18 changed',
+        'firmware/src/runtime.rs',
+        '                    "ldp x18, x30, [sp], #16",\n',
+        '                    "ldp xzr, x30, [sp], #16",\n',
+        'hostile:runtime_services_keep_x18',
+    ),
+    (
         'the memory attributes table may leave runtime code writable',
         'firmware/src/memattr.rs',
         'efi::RUNTIME_SERVICES_CODE => Some(efi::MEMORY_RUNTIME | efi::MEMORY_RO),',

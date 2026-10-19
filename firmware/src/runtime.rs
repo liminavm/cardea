@@ -474,6 +474,48 @@ unsafe extern "efiapi" fn query_capsule_capabilities(
     Status::UNSUPPORTED
 }
 
+/// The entries the OS calls. x18 is the platform register: Linux keeps its shadow call stack in
+/// it and checks that every runtime service returns it unchanged, while Rust code on this target
+/// (`core` included) allocates it like any other register. So each entry saves it around the
+/// service. Every service takes its arguments in registers, so the 16 bytes pushed move none.
+mod entry {
+    use super::{Boolean, Guid, Status, efi};
+
+    macro_rules! keeping_x18 {
+        ($($name:ident($($t:ty),*) $(-> $r:ty)?;)*) => {$(
+            #[unsafe(naked)]
+            pub unsafe extern "efiapi" fn $name($(_: $t),*) $(-> $r)? {
+                core::arch::naked_asm!(
+                    "stp x18, x30, [sp, #-16]!",
+                    "bl {service}",
+                    "ldp x18, x30, [sp], #16",
+                    "ret",
+                    service = sym super::$name,
+                )
+            }
+        )*};
+    }
+
+    keeping_x18! {
+        get_time(*mut efi::Time, *mut efi::TimeCapabilities) -> Status;
+        set_time(*mut efi::Time) -> Status;
+        get_wakeup_time(*mut Boolean, *mut Boolean, *mut efi::Time) -> Status;
+        set_wakeup_time(Boolean, *mut efi::Time) -> Status;
+        set_virtual_address_map(usize, usize, u32, *mut efi::MemoryDescriptor) -> Status;
+        convert_pointer(usize, *mut *mut core::ffi::c_void) -> Status;
+        get_variable(*mut u16, *mut Guid, *mut u32, *mut usize, *mut core::ffi::c_void) -> Status;
+        get_next_variable_name(*mut usize, *mut u16, *mut Guid) -> Status;
+        set_variable(*mut u16, *mut Guid, u32, usize, *mut core::ffi::c_void) -> Status;
+        get_next_high_mono_count(*mut u32) -> Status;
+        reset_system(efi::ResetType, Status, usize, *mut core::ffi::c_void);
+        update_capsule(*mut *mut efi::CapsuleHeader, usize, efi::PhysicalAddress) -> Status;
+        query_capsule_capabilities(
+            *mut *mut efi::CapsuleHeader, usize, *mut u64, *mut efi::ResetType
+        ) -> Status;
+        query_variable_info(u32, *mut u64, *mut u64, *mut u64) -> Status;
+    }
+}
+
 /// The runtime services table: the OS keeps its address.
 pub static RUNTIME_SERVICES: Global<efi::RuntimeServices> = Global::new(efi::RuntimeServices {
     hdr: efi::TableHeader {
@@ -483,20 +525,20 @@ pub static RUNTIME_SERVICES: Global<efi::RuntimeServices> = Global::new(efi::Run
         crc32: 0,
         reserved: 0,
     },
-    get_time,
-    set_time,
-    get_wakeup_time,
-    set_wakeup_time,
-    set_virtual_address_map,
-    convert_pointer,
-    get_variable,
-    get_next_variable_name,
-    set_variable,
-    get_next_high_mono_count,
-    reset_system,
-    update_capsule,
-    query_capsule_capabilities,
-    query_variable_info,
+    get_time: entry::get_time,
+    set_time: entry::set_time,
+    get_wakeup_time: entry::get_wakeup_time,
+    set_wakeup_time: entry::set_wakeup_time,
+    set_virtual_address_map: entry::set_virtual_address_map,
+    convert_pointer: entry::convert_pointer,
+    get_variable: entry::get_variable,
+    get_next_variable_name: entry::get_next_variable_name,
+    set_variable: entry::set_variable,
+    get_next_high_mono_count: entry::get_next_high_mono_count,
+    reset_system: entry::reset_system,
+    update_capsule: entry::update_capsule,
+    query_capsule_capabilities: entry::query_capsule_capabilities,
+    query_variable_info: entry::query_variable_info,
 });
 
 /// The variable store could not be set up: tell the OS not to use the variable services.
