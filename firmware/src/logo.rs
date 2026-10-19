@@ -5,7 +5,8 @@
 
 #![expect(
     clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
+    reason = "the framebuffer and the logo's pages are raw pointers until the Gpu and the \
+              page allocator hand out slices"
 )]
 
 use cardea_gfx::{Bmp, LinearFramebuffer, Pixel, draw_bmp_centered};

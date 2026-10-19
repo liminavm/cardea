@@ -6,7 +6,7 @@
 
 #![expect(
     clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
+    reason = "the framebuffer is a raw pointer until the Gpu owns it as a slice"
 )]
 
 use alloc::boxed::Box;

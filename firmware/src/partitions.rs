@@ -7,7 +7,8 @@
 
 #![expect(
     clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
+    reason = "a partition reads through its parent device's raw pointer until devices have one \
+              owner"
 )]
 
 use alloc::vec;

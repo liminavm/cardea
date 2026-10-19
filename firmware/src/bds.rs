@@ -10,7 +10,8 @@
 
 #![expect(
     clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
+    reason = "the boot manager reaches devices, a loaded image's protocol and the console \
+              through raw pointers until it calls owners instead"
 )]
 
 use alloc::string::String;
