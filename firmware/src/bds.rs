@@ -92,6 +92,8 @@ fn expand(path: &[u8]) -> Vec<Vec<u8>> {
             .into_iter()
             .filter_map(|h| handles::interface(h, &dp::PROTOCOL_GUID))
             .map(|p| {
+                // SAFETY: an installed device path interface, which its installer keeps valid
+                // until it uninstalls it (UEFI 2.10 §7.3.2); it is copied before anything runs.
                 DevicePath(unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec())
                     .append(path)
                     .0
@@ -116,6 +118,8 @@ fn device_defaults(path: &[u8]) -> Vec<Vec<u8>> {
         .into_iter()
         .filter_map(|h| {
             let p = handles::interface(h, &dp::PROTOCOL_GUID)?;
+            // SAFETY: an installed device path interface, which its installer keeps valid until
+            // it uninstalls it (UEFI 2.10 §7.3.2); it is read before anything runs.
             let fsp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
             devpath::prefix_len(path, fsp)?;
             Some(
@@ -164,6 +168,8 @@ fn launch(path: &[u8], options: &[u8], description: &str) -> Status {
         }
     }
     println!("cardea: booting {description}");
+    // SAFETY: the handle LoadImage just returned, and no exit-data out-parameters, which
+    // StartImage takes as optional.
     let s = unsafe { image::start_image(handle, null_mut(), null_mut()) };
     println!("cardea: {description} returned {:#x}", s.as_usize());
     s
@@ -260,6 +266,8 @@ pub fn boot() -> ! {
             let Some(p) = handles::interface(h, &dp::PROTOCOL_GUID) else {
                 continue;
             };
+            // SAFETY: an installed device path interface, which its installer keeps valid until
+            // it uninstalls it (UEFI 2.10 §7.3.2); it is copied before anything runs.
             let path =
                 DevicePath(unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec())
                     .file(&DEFAULT_LOADER.encode_utf16().collect::<Vec<_>>());
