@@ -11,15 +11,11 @@
 //! indices, what the device is allowed to answer, and what happens when it answers badly.
 //!
 //! The device is trusted in intent and parsed like anything else. A used entry naming a
-//! descriptor the driver did not post is [`Error::Malformed`]; a request that does not complete
-//! in time is [`Error::Timeout`]. Either way the queue resets the device, so no DMA can land in a
-//! buffer after the call that lent it returns, and the queue is dead: every later call answers
+//! descriptor the driver did not post, or a length longer than the buffers it could have
+//! written, is [`Error::Malformed`]; a request that does not complete in time is
+//! [`Error::Timeout`]. Either way the queue resets the device, so no DMA can land in a buffer
+//! after the call that lent it returns, and the queue is dead: every later call answers
 //! [`Error::Dead`] without touching the ring.
-//!
-//! A used entry's length is not a reason to reset. Devices have long set it wrong (libkrun's
-//! virtio-blk reports the bytes it read for a write), and drivers that do not need it ignore it,
-//! as Linux's virtio-blk does. So it comes back as [`Written`], which yields the length only when
-//! it fits the bytes the device could have written, and only a driver that reads it asks.
 
 #![no_std]
 
@@ -168,21 +164,8 @@ impl<'a> Buf<'a> {
 pub enum Malformed {
     /// A used entry's descriptor index is not one the device holds.
     Id(u16),
-}
-
-/// What a used entry says the device wrote, beside the room it had.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Written {
-    len: u32,
-    writable: u32,
-}
-
-impl Written {
-    /// The bytes the device wrote, or None when it claims more than the chain's device-writable
-    /// bytes: then the length says nothing about which bytes are fresh.
-    pub fn bytes(self) -> Option<u32> {
-        (self.len <= self.writable).then_some(self.len)
-    }
+    /// A used entry's length is more than the chain's device-writable bytes.
+    Len(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,10 +188,20 @@ enum State {
     Dead,
 }
 
-/// Whether a used entry is one the driver can accept: the descriptor is one the device holds.
-pub fn accept_used(id: u16, size: u16, outstanding: bool) -> Result<(), Malformed> {
+/// Whether a used entry is one the driver can accept: the descriptor is one the device holds
+/// and the length fits the bytes it could have written.
+pub fn accept_used(
+    id: u16,
+    len: u32,
+    size: u16,
+    outstanding: bool,
+    writable: u32,
+) -> Result<(), Malformed> {
     if id >= size || !outstanding {
         return Err(Malformed::Id(id));
+    }
+    if len > writable {
+        return Err(Malformed::Len(len));
     }
     Ok(())
 }
@@ -335,7 +328,7 @@ impl Queue {
     }
 
     /// Submit one request (a chain of `bufs` at descriptors `0..bufs.len()`) and wait up to
-    /// `timeout_us` for the device to complete it. Returns what the device says it wrote. The
+    /// `timeout_us` for the device to complete it. Returns the bytes the device wrote. The
     /// buffers stay lent until this returns, and it returns only once the device completed the
     /// request or was reset.
     pub fn request<'a>(
@@ -343,7 +336,7 @@ impl Queue {
         dev: &mut impl Device,
         bufs: &[Buf<'a>],
         timeout_us: u64,
-    ) -> Result<Written, Error> {
+    ) -> Result<u32, Error> {
         self.live()?;
         if bufs.is_empty() || bufs.len() > self.layout.size as usize {
             return Err(Error::BadRequest);
@@ -369,11 +362,17 @@ impl Queue {
             }
             core::hint::spin_loop();
         };
-        if let Err(m) = accept_used(id, self.layout.size, id == 0 && self.holds(0)) {
+        if let Err(m) = accept_used(
+            id,
+            len,
+            self.layout.size,
+            id == 0 && self.holds(0),
+            writable,
+        ) {
             return Err(self.kill(dev, Error::Malformed(m)));
         }
         self.set_held(0, false);
-        Ok(Written { len, writable })
+        Ok(len)
     }
 
     /// Give the device buffers to fill at its own pace (input events): descriptor `i` is
@@ -393,20 +392,24 @@ impl Queue {
         Ok(())
     }
 
-    /// A buffer the device has filled since the last call: (descriptor index, what it says it
-    /// wrote), or None when there is none yet.
-    pub fn poll_used(&mut self, dev: &mut impl Device) -> Result<Option<(u16, Written)>, Error> {
+    /// A buffer the device has filled since the last call: (descriptor index, bytes written),
+    /// or None when there is none yet.
+    pub fn poll_used(&mut self, dev: &mut impl Device) -> Result<Option<(u16, u32)>, Error> {
         self.live()?;
         let Some((id, len)) = self.take_used(dev) else {
             return Ok(None);
         };
         let held = id < self.layout.size && self.holds(id);
-        if let Err(m) = accept_used(id, self.layout.size, held) {
+        let writable = if held {
+            self.writable_bytes(dev, id)
+        } else {
+            0
+        };
+        if let Err(m) = accept_used(id, len, self.layout.size, held, writable) {
             return Err(self.kill(dev, Error::Malformed(m)));
         }
-        let writable = self.writable_bytes(dev, id);
         self.set_held(id, false);
-        Ok(Some((id, Written { len, writable })))
+        Ok(Some((id, len)))
     }
 
     /// Hand descriptor `i`, already describing its buffer, back to the device.
@@ -433,28 +436,19 @@ mod tests;
 mod proofs {
     use super::*;
 
-    /// A used entry is accepted only for a descriptor the device holds, inside the ring.
+    /// A used entry is accepted only for a descriptor the device holds, inside the ring, with a
+    /// length the chain's writable bytes can hold.
     #[kani::proof]
     fn used_entries_are_accepted_only_when_sound() {
         let id: u16 = kani::any();
+        let len: u32 = kani::any();
         let size: u16 = kani::any();
         let outstanding: bool = kani::any();
-        match accept_used(id, size, outstanding) {
-            Ok(()) => assert!(id < size && outstanding),
+        let writable: u32 = kani::any();
+        match accept_used(id, len, size, outstanding, writable) {
+            Ok(()) => assert!(id < size && outstanding && len <= writable),
             Err(Malformed::Id(i)) => assert!(i == id && (id >= size || !outstanding)),
-        }
-    }
-
-    /// A used length reaches a driver only when the chain's writable bytes can hold it.
-    #[kani::proof]
-    fn a_written_length_fits_the_room() {
-        let w = Written {
-            len: kani::any(),
-            writable: kani::any(),
-        };
-        match w.bytes() {
-            Some(n) => assert!(n == w.len && n <= w.writable),
-            None => assert!(w.len > w.writable),
+            Err(Malformed::Len(l)) => assert!(l == len && len > writable),
         }
     }
 

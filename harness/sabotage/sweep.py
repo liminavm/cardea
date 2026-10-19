@@ -471,16 +471,9 @@ SABOTAGES = [
     (
         'a used length may exceed the bytes the device could write',
         'crates/virtqueue/src/lib.rs',
-        '        (self.len <= self.writable).then_some(self.len)',
-        '        (self.len <= self.writable.saturating_add(1)).then_some(self.len)',
-        'kani:cardea-virtqueue:proofs::a_written_length_fits_the_room',
-    ),
-    (
-        'an overlong used length may reset the device',
-        'crates/virtqueue/src/lib.rs',
-        '        self.set_held(0, false);\n        Ok(Written { len, writable })',
-        '        if len > writable {\n            return Err(self.kill(dev, Error::Timeout));\n        }\n        self.set_held(0, false);\n        Ok(Written { len, writable })',
-        'cardea-virtqueue:a_length_beyond_the_writable_bytes_is_withheld_and_the_device_stays_live',
+        '    if len > writable {',
+        '    if len > writable.saturating_add(1) {',
+        'kani:cardea-virtqueue:proofs::used_entries_are_accepted_only_when_sound',
     ),
     (
         'a request that timed out may leave the queue live',
@@ -499,8 +492,8 @@ SABOTAGES = [
     (
         'the device may complete a descriptor twice',
         'crates/virtqueue/src/lib.rs',
-        '        self.set_held(id, false);\n        Ok(Some((id, Written { len, writable })))',
-        '        Ok(Some((id, Written { len, writable })))',
+        '        self.set_held(id, false);\n        Ok(Some((id, len)))',
+        '        Ok(Some((id, len)))',
         'cardea-virtqueue:a_device_completing_the_same_buffer_twice_is_malformed',
     ),
     (

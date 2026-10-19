@@ -17,7 +17,7 @@ pub mod rng;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
-pub use cardea_virtqueue::{Buf, Error, Written};
+pub use cardea_virtqueue::{Buf, Error};
 use cardea_virtqueue::{Device, Layout};
 use r_efi::efi;
 
@@ -270,11 +270,11 @@ impl Queue {
         self.queue.size()
     }
 
-    /// Submit one request and wait for the device to complete it. Returns what the device says
-    /// it wrote. Requests are serialised: the firmware never has two in flight on a queue. The
-    /// buffers stay lent until this returns, and it returns only once the device completed the
-    /// request or was reset, so no DMA lands in them afterwards.
-    pub fn request(&mut self, bufs: &[Buf<'_>]) -> Result<Written, Error> {
+    /// Submit one request and wait for the device to complete it. Returns the number of bytes
+    /// the device wrote. Requests are serialised: the firmware never has two in flight on a
+    /// queue. The buffers stay lent until this returns, and it returns only once the device
+    /// completed the request or was reset, so no DMA lands in them afterwards.
+    pub fn request(&mut self, bufs: &[Buf<'_>]) -> Result<u32, Error> {
         let r = self.queue.request(&mut self.ring, bufs, TIMEOUT_US);
         self.ring.transport.ack_interrupts();
         if let Err(e) = r {
@@ -292,9 +292,8 @@ impl Queue {
         self.queue.post_receive(&mut self.ring, bufs)
     }
 
-    /// A buffer the device has completed since the last call: (descriptor index, what the
-    /// device says it wrote).
-    pub fn poll_used(&mut self) -> Result<Option<(u16, Written)>, Error> {
+    /// A buffer the device has completed since the last call: (descriptor index, length).
+    pub fn poll_used(&mut self) -> Result<Option<(u16, u32)>, Error> {
         let r = self.queue.poll_used(&mut self.ring);
         if r.is_ok() {
             self.ring.transport.ack_interrupts();
