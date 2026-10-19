@@ -6,7 +6,8 @@
 
 #![expect(
     clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
+    reason = "the block device behind a volume and a closing file handle are raw pointers \
+              until devices and handles have one owner"
 )]
 
 use alloc::boxed::Box;
@@ -14,10 +15,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
-use cardea_fat::{Clock, Error, File, FileSystem, MountOptions, OpenMode, Timestamp};
+use cardea_fat::{self as fat, Clock, File, FileSystem, MountOptions, OpenMode, Timestamp};
 use r_efi::efi::{self, Guid, Handle, Status};
 use r_efi::protocols::{file, simple_file_system as sfs};
 
+use crate::abi::{self, InOut, Out};
 use crate::block::BlockDevice;
 use crate::efi::handles;
 use crate::sync::Global;
@@ -87,20 +89,69 @@ struct FileHandle {
     file: Option<File>,
 }
 
-fn status(e: Error) -> Status {
-    match e {
-        Error::Io(_) | Error::Deleted | Error::PositionPastEnd => Status::DEVICE_ERROR,
-        Error::ForeignHandle => Status::INVALID_PARAMETER,
-        Error::NotFat | Error::IsADirectory | Error::Unsupported => Status::UNSUPPORTED,
-        Error::Corrupt => Status::VOLUME_CORRUPTED,
-        Error::NotFound | Error::NotADirectory => Status::NOT_FOUND,
-        Error::InvalidName => Status::INVALID_PARAMETER,
-        Error::AlreadyExists | Error::AccessDenied => Status::ACCESS_DENIED,
-        Error::WriteProtected => Status::WRITE_PROTECTED,
-        Error::VolumeFull | Error::FileTooLarge => Status::VOLUME_FULL,
-        Error::DirectoryNotEmpty => Status::WARN_DELETE_FAILURE,
+/// Why a file-system call refused: the FAT driver's reason, or one of the protocol's own, so no
+/// FAT error is borrowed to mean another thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Fat(fat::Error),
+    /// A buffer the call reads or writes is missing, or no slice spans its size.
+    BadBuffer,
+    /// The caller's buffer cannot hold the answer; its size now says what would.
+    BufferTooSmall,
+    /// A SetInfo buffer shorter than its structure, or than the Size it states.
+    BadBufferSize,
+    /// A SetInfo attribute or time that FAT cannot hold (edk2's FatIsValidTime).
+    InvalidInfo,
+    /// An information type this driver does not answer.
+    UnknownInfoType,
+    /// GetPosition on a directory, which has no position to report.
+    DirectoryPosition,
+    /// OpenVolume on a simple file system whose volume is not mounted.
+    VolumeGone,
+    /// No mounted volume on the device a path names.
+    NoFileSystem,
+    /// The path names a directory where a file is wanted.
+    NotAFile,
+    /// A file's size the allocator could not reserve.
+    OutOfResources,
+}
+
+impl From<fat::Error> for Error {
+    fn from(e: fat::Error) -> Error {
+        Error::Fat(e)
     }
 }
+
+impl From<Error> for Status {
+    fn from(e: Error) -> Status {
+        use fat::Error as F;
+        match e {
+            Error::Fat(e) => match e {
+                F::Io(_) | F::Deleted | F::PositionPastEnd => Status::DEVICE_ERROR,
+                F::ForeignHandle => Status::INVALID_PARAMETER,
+                F::NotFat | F::IsADirectory | F::Unsupported => Status::UNSUPPORTED,
+                F::Corrupt => Status::VOLUME_CORRUPTED,
+                F::NotFound | F::NotADirectory => Status::NOT_FOUND,
+                F::InvalidName => Status::INVALID_PARAMETER,
+                F::AlreadyExists | F::AccessDenied => Status::ACCESS_DENIED,
+                F::WriteProtected => Status::WRITE_PROTECTED,
+                F::VolumeFull | F::FileTooLarge => Status::VOLUME_FULL,
+                F::DirectoryNotEmpty => Status::WARN_DELETE_FAILURE,
+            },
+            Error::BadBuffer | Error::InvalidInfo => Status::INVALID_PARAMETER,
+            Error::BufferTooSmall => Status::BUFFER_TOO_SMALL,
+            Error::BadBufferSize => Status::BAD_BUFFER_SIZE,
+            Error::UnknownInfoType | Error::DirectoryPosition => Status::UNSUPPORTED,
+            Error::VolumeGone => Status::DEVICE_ERROR,
+            Error::NoFileSystem | Error::NotAFile => Status::NOT_FOUND,
+            Error::OutOfResources => Status::OUT_OF_RESOURCES,
+        }
+    }
+}
+
+/// How far a file name passed to Open is followed for its NUL. FAT bounds a component at 255
+/// characters; this leaves room for any path of them a loader passes.
+const NAME_MAX: usize = 0x8000;
 
 /// Mount a FAT volume on `dev` if it holds one, and give its handle a simple file system.
 pub fn probe(dev: *mut BlockDevice) {
@@ -147,11 +198,21 @@ fn new_handle(vol: usize, f: File) -> *mut file::Protocol {
     })) as *mut file::Protocol
 }
 
-/// The handle behind a caller's `This`, once it is non-null.
+/// The handle behind a caller's `This`, or None when it is null or misaligned.
 fn handle<'a>(this: *mut file::Protocol) -> Option<&'a mut FileHandle> {
-    // SAFETY: non-null; the caller's word that it is a protocol this driver installed, which
-    // is the first field of a `FileHandle`.
-    (!this.is_null()).then(|| unsafe { &mut *(this as *mut FileHandle) })
+    let p = this.cast::<FileHandle>();
+    // SAFETY: non-null and aligned; the caller's word that it is a protocol this driver handed
+    // out (abi contract), which is the first field of a `FileHandle`.
+    (!p.is_null() && p.is_aligned()).then(|| unsafe { &mut *p })
+}
+
+/// The volume behind a caller's simple file system `This`, or None when it is null or
+/// misaligned.
+fn volume_of(this: *mut sfs::Protocol) -> Option<usize> {
+    let p = this.cast::<Sfs>();
+    // SAFETY: non-null and aligned; the caller's word that it is the interface `probe`
+    // installed (abi contract), the first field of an `Sfs`, which is never freed.
+    (!p.is_null() && p.is_aligned()).then(|| unsafe { (*p).vol })
 }
 
 /// Run `f` on a handle's volume and file.
@@ -164,50 +225,20 @@ fn with_file<R>(
     VOLUMES.with(|v| v.get_mut(h.vol).map(|vol| f(&mut vol.fs, file)))
 }
 
-/// Why an entry point refused: the file system's reason, or a status of the protocol's own
-/// (a buffer, a size, an argument), so no file-system error is borrowed to mean another thing.
-enum Fail {
-    Fs(Error),
-    Efi(Status),
-}
-
-impl From<Error> for Fail {
-    fn from(e: Error) -> Fail {
-        Fail::Fs(e)
-    }
-}
-
-fn fail(f: Fail) -> Status {
-    match f {
-        Fail::Fs(e) => status(e),
-        Fail::Efi(s) => s,
-    }
-}
-
 unsafe extern "efiapi" fn open_volume(
     this: *mut sfs::Protocol,
     root: *mut *mut file::Protocol,
 ) -> Status {
-    if this.is_null() || root.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let (Some(vol), Some(mut root)) = (volume_of(this), unsafe { Out::new(root) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    let vol = unsafe { (*(this as *mut Sfs)).vol };
+    };
     match VOLUMES.with(|v| v.get_mut(vol).map(|v| v.fs.root())) {
         Some(f) => {
-            unsafe { *root = new_handle(vol, f) };
+            root.set(new_handle(vol, f));
             Status::SUCCESS
         }
-        None => Status::DEVICE_ERROR,
-    }
-}
-
-unsafe fn ucs2<'a>(p: *const u16) -> &'a [u16] {
-    let mut n = 0;
-    unsafe {
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        core::slice::from_raw_parts(p, n)
+        None => Error::VolumeGone.into(),
     }
 }
 
@@ -218,9 +249,10 @@ unsafe extern "efiapi" fn open(
     mode: u64,
     attributes: u64,
 ) -> Status {
-    if new.is_null() || name.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let (Some(mut new), false) = (unsafe { Out::new(new) }, name.is_null()) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let mode = match mode {
         file::MODE_READ => OpenMode::Read,
         m if m == file::MODE_READ | file::MODE_WRITE => OpenMode::ReadWrite,
@@ -233,23 +265,24 @@ unsafe extern "efiapi" fn open(
     let Some(vol) = handle(this).map(|h| h.vol) else {
         return Status::INVALID_PARAMETER;
     };
-    // SAFETY: non-null; the caller's word that it is a NUL-terminated string.
-    let path = unsafe { ucs2(name) };
+    // SAFETY: the caller's NUL-terminated file name (abi contract).
+    let Some(path) = (unsafe { abi::str16(name, NAME_MAX) }) else {
+        return Status::INVALID_PARAMETER;
+    };
     match with_file(this, |fs, from| fs.open(from, path, mode, attributes as u8)) {
         Some(Ok(f)) => {
-            unsafe { *new = new_handle(vol, f) };
+            new.set(new_handle(vol, f));
             Status::SUCCESS
         }
-        Some(Err(e)) => status(e),
+        Some(Err(e)) => Error::from(e).into(),
         None => Status::INVALID_PARAMETER,
     }
 }
 
+/// Take back the handle behind a caller's `This`, which Close and Delete consume.
 fn release(this: *mut file::Protocol) -> Option<(usize, File)> {
-    if this.is_null() {
-        return None;
-    }
-    let h = unsafe { Box::from_raw(this as *mut FileHandle) };
+    let p: *mut FileHandle = handle(this)?;
+    let h = unsafe { Box::from_raw(p) };
     let vol = h.vol;
     h.file.map(|f| (vol, f))
 }
@@ -320,18 +353,11 @@ fn file_info_bytes(i: &cardea_fat::FileInfo) -> Vec<u8> {
     b
 }
 
-/// Copy `bytes` out to a caller's (size, buffer), as every variable-size UEFI output does.
-unsafe fn give(bytes: &[u8], size: *mut usize, buf: *mut c_void) -> Status {
-    let have = unsafe { *size };
-    unsafe { *size = bytes.len() };
-    if have < bytes.len() {
-        return Status::BUFFER_TOO_SMALL;
-    }
-    if buf.is_null() {
-        return Status::INVALID_PARAMETER;
-    }
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
-    Status::SUCCESS
+/// What a Read hands back: the bytes it read, or the size of the directory entry a buffer was
+/// too small for.
+enum ReadOut {
+    Done(usize),
+    TooSmall(usize),
 }
 
 unsafe extern "efiapi" fn read(
@@ -339,50 +365,50 @@ unsafe extern "efiapi" fn read(
     size: *mut usize,
     buf: *mut c_void,
 ) -> Status {
-    if size.is_null() {
+    // SAFETY: the caller's in/out size (abi contract).
+    let Some(mut size) = (unsafe { InOut::new(size) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: non-null; the caller's word for the rest.
-    let want = unsafe { *size };
-    let r = with_file(this, |fs, f| -> Result<Result<usize, Vec<u8>>, Fail> {
+    };
+    let want = size.get();
+    let r = with_file(this, |fs, f| -> Result<ReadOut, Error> {
         if fs.info(f)?.is_directory() {
             // A directory reads as its entries, one EFI_FILE_INFO per call. The entry is
             // consumed only once it is certain to be handed over: a buffer too small or
             // missing leaves it for the next call.
             let Some(next) = fs.peek_dir(f)? else {
-                return Ok(Ok(0));
+                return Ok(ReadOut::Done(0));
             };
             let bytes = file_info_bytes(&next);
             if bytes.len() > want {
-                return Ok(Err(bytes));
+                return Ok(ReadOut::TooSmall(bytes.len()));
             }
-            if buf.is_null() {
-                return Err(Fail::Efi(Status::INVALID_PARAMETER));
-            }
+            // SAFETY: the caller's buffer, which it said holds `want >= bytes.len()` bytes
+            // (abi contract).
+            let out =
+                unsafe { abi::slice_mut(buf as *mut u8, bytes.len()) }.ok_or(Error::BadBuffer)?;
             fs.read_dir(f)?;
-            return Ok(Err(bytes));
-        }
-        if want > 0 && buf.is_null() {
-            return Err(Fail::Efi(Status::INVALID_PARAMETER));
+            out.copy_from_slice(&bytes);
+            return Ok(ReadOut::Done(bytes.len()));
         }
         let out = if want == 0 {
             &mut [][..]
         } else {
-            // SAFETY: non-null; the caller's word for `want` bytes.
-            unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, want) }
+            // SAFETY: the caller's `want`-byte buffer (abi contract).
+            unsafe { abi::slice_mut(buf as *mut u8, want) }.ok_or(Error::BadBuffer)?
         };
-        Ok(Ok(fs.read(f, out)?))
+        Ok(ReadOut::Done(fs.read(f, out)?))
     });
     match r {
         None => Status::INVALID_PARAMETER,
-        Some(Err(f)) => fail(f),
-        Some(Ok(Ok(n))) => {
-            // SAFETY: non-null, checked above.
-            unsafe { *size = n };
+        Some(Err(e)) => e.into(),
+        Some(Ok(ReadOut::Done(n))) => {
+            size.set(n);
             Status::SUCCESS
         }
-        // SAFETY: `size` is non-null; `give` checks `buf`.
-        Some(Ok(Err(entry))) => unsafe { give(&entry, size, buf) },
+        Some(Ok(ReadOut::TooSmall(n))) => {
+            size.set(n);
+            Error::BufferTooSmall.into()
+        }
     }
 }
 
@@ -391,43 +417,49 @@ unsafe extern "efiapi" fn write(
     size: *mut usize,
     buf: *mut c_void,
 ) -> Status {
-    if size.is_null() {
+    // SAFETY: the caller's in/out size (abi contract).
+    let Some(mut size) = (unsafe { InOut::new(size) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    let n = unsafe { *size };
-    if n > 0 && buf.is_null() {
-        return Status::INVALID_PARAMETER;
-    }
+    };
+    let n = size.get();
     let data = if n == 0 {
         &[][..]
     } else {
-        unsafe { core::slice::from_raw_parts(buf as *const u8, n) }
+        // SAFETY: the caller's `n`-byte buffer (abi contract).
+        let Some(data) = (unsafe { abi::slice(buf as *const u8, n) }) else {
+            return Status::INVALID_PARAMETER;
+        };
+        data
     };
     match with_file(this, |fs, f| fs.write(f, data)) {
         None => Status::INVALID_PARAMETER,
         Some(Ok(w)) => {
-            unsafe { *size = w };
+            size.set(w);
             Status::SUCCESS
         }
         Some(Err(e)) => {
-            unsafe { *size = 0 };
-            status(e)
+            size.set(0);
+            Error::from(e).into()
         }
     }
 }
 
 unsafe extern "efiapi" fn get_position(this: *mut file::Protocol, pos: *mut u64) -> Status {
-    if pos.is_null() {
+    // SAFETY: the caller's out-parameter (abi contract).
+    let Some(mut pos) = (unsafe { Out::new(pos) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    match with_file(this, |fs, f| {
-        Ok::<_, Error>((fs.info(f)?.is_directory(), fs.position(f)))
-    }) {
+    };
+    let r = with_file(this, |fs, f| -> Result<u64, Error> {
+        if fs.info(f)?.is_directory() {
+            return Err(Error::DirectoryPosition);
+        }
+        Ok(fs.position(f))
+    });
+    match r {
         None => Status::INVALID_PARAMETER,
-        Some(Err(e)) => status(e),
-        Some(Ok((true, _))) => Status::UNSUPPORTED,
-        Some(Ok((false, p))) => {
-            unsafe { *pos = p };
+        Some(Err(e)) => e.into(),
+        Some(Ok(p)) => {
+            pos.set(p);
             Status::SUCCESS
         }
     }
@@ -445,7 +477,7 @@ unsafe extern "efiapi" fn set_position(this: *mut file::Protocol, pos: u64) -> S
     match r {
         None => Status::INVALID_PARAMETER,
         Some(Ok(())) => Status::SUCCESS,
-        Some(Err(e)) => status(e),
+        Some(Err(e)) => Error::from(e).into(),
     }
 }
 
@@ -455,10 +487,11 @@ unsafe extern "efiapi" fn get_info(
     size: *mut usize,
     buf: *mut c_void,
 ) -> Status {
-    if kind.is_null() || size.is_null() {
+    // SAFETY: the caller's information type, copied, and its in/out size (abi contract).
+    let (Some(kind), Some(mut size)) = (unsafe { abi::read(kind) }, unsafe { InOut::new(size) })
+    else {
         return Status::INVALID_PARAMETER;
-    }
-    let kind = unsafe { *kind };
+    };
     let r = with_file(this, |fs, f| -> Result<Vec<u8>, Error> {
         if kind == file::INFO_ID {
             return Ok(file_info_bytes(&fs.info(f)?));
@@ -485,13 +518,27 @@ unsafe extern "efiapi" fn get_info(
             }
             return Ok(b);
         }
-        Err(Error::Unsupported)
+        Err(Error::UnknownInfoType)
     });
-    match r {
-        None => Status::INVALID_PARAMETER,
-        Some(Err(e)) => status(e),
-        Some(Ok(b)) => unsafe { give(&b, size, buf) },
+    let bytes = match r {
+        None => return Status::INVALID_PARAMETER,
+        Some(Err(e)) => return e.into(),
+        Some(Ok(b)) => b,
+    };
+    // As every variable-size UEFI output: the size says what is needed, then a buffer too
+    // small or missing refuses.
+    let have = size.get();
+    size.set(bytes.len());
+    if have < bytes.len() {
+        return Error::BufferTooSmall.into();
     }
+    // SAFETY: the caller's buffer, which it said holds `have >= bytes.len()` bytes (abi
+    // contract).
+    let Some(out) = (unsafe { abi::slice_mut(buf as *mut u8, bytes.len()) }) else {
+        return Error::BadBuffer.into();
+    };
+    out.copy_from_slice(&bytes);
+    Status::SUCCESS
 }
 
 /// The `Size` field an EFI_FILE_INFO or EFI_FILE_SYSTEM_INFO buffer opens with.
@@ -501,7 +548,7 @@ fn info_size(b: &[u8]) -> u64 {
 
 /// An EFI_TIME of a SetInfo buffer: None when it is all zero (the time stays), the time when
 /// it is one FAT can hold, else `EFI_INVALID_PARAMETER` (edk2's FatIsValidTime).
-fn time_update(b: &[u8]) -> Result<Option<Timestamp>, Fail> {
+fn time_update(b: &[u8]) -> Result<Option<Timestamp>, Error> {
     if b[..16].iter().all(|&x| x == 0) {
         return Ok(None);
     }
@@ -526,7 +573,7 @@ fn time_update(b: &[u8]) -> Result<Option<Timestamp>, Fail> {
     if valid {
         Ok(Some(t))
     } else {
-        Err(Fail::Efi(Status::INVALID_PARAMETER))
+        Err(Error::InvalidInfo)
     }
 }
 
@@ -545,25 +592,24 @@ unsafe extern "efiapi" fn set_info(
     size: usize,
     buf: *mut c_void,
 ) -> Status {
-    if kind.is_null() || buf.is_null() {
+    // SAFETY: the caller's information type, copied, and its `size`-byte buffer (abi contract).
+    let (Some(kind), Some(b)) = (unsafe { abi::read(kind) }, unsafe {
+        abi::slice(buf as *const u8, size)
+    }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: non-null; the caller's word that it is a GUID.
-    let kind = unsafe { *kind };
-    // SAFETY: non-null; the caller's word for `size` bytes.
-    let b = unsafe { core::slice::from_raw_parts(buf as *const u8, size) };
-    let r = with_file(this, |fs, f| -> Result<(), Fail> {
+    };
+    let r = with_file(this, |fs, f| -> Result<(), Error> {
         if kind == file::INFO_ID {
             // As edk2's FatSetFileInfo: the buffer holds at least a name's terminator, and
             // the structure's own Size does not run past the buffer.
             if size < FILE_INFO_SIZE + 2 || info_size(b) > size as u64 {
-                return Err(Fail::Efi(Status::BAD_BUFFER_SIZE));
+                return Err(Error::BadBufferSize);
             }
             let cur = fs.info(f)?;
             let new_size = u64::from_le_bytes(b[8..16].try_into().unwrap_or_default());
             let attrs = u64::from_le_bytes(b[72..80].try_into().unwrap_or_default());
             if attrs & !file::VALID_ATTR != 0 {
-                return Err(Fail::Efi(Status::INVALID_PARAMETER));
+                return Err(Error::InvalidInfo);
             }
             let (c, a, m) = (
                 time_update(&b[24..40])?,
@@ -590,18 +636,18 @@ unsafe extern "efiapi" fn set_info(
         }
         if kind == file::SYSTEM_INFO_ID {
             if size < SYSTEM_INFO_SIZE + 2 || info_size(b) > size as u64 {
-                return Err(Fail::Efi(Status::BAD_BUFFER_SIZE));
+                return Err(Error::BadBufferSize);
             }
             return Ok(fs.set_volume_label(&units(&b[SYSTEM_INFO_SIZE..]))?);
         }
         if kind == file::SYSTEM_VOLUME_LABEL_ID {
             return Ok(fs.set_volume_label(&units(b))?);
         }
-        Err(Fail::Fs(Error::Unsupported))
+        Err(Error::UnknownInfoType)
     });
     match r {
         None => Status::INVALID_PARAMETER,
-        Some(Err(f)) => fail(f),
+        Some(Err(e)) => e.into(),
         Some(Ok(())) => Status::SUCCESS,
     }
 }
@@ -610,7 +656,7 @@ unsafe extern "efiapi" fn flush(this: *mut file::Protocol) -> Status {
     match with_file(this, |fs, _| fs.flush()) {
         None => Status::INVALID_PARAMETER,
         Some(Ok(())) => Status::SUCCESS,
-        Some(Err(e)) => status(e),
+        Some(Err(e)) => Error::from(e).into(),
     }
 }
 
@@ -640,34 +686,31 @@ unsafe extern "efiapi" fn flush_ex(_this: *mut file::Protocol, _t: *mut file::Io
 }
 
 /// Read a whole file from the file system on `device`.
-pub fn read_file(device: Handle, path: &[u16]) -> Result<Vec<u8>, Status> {
+pub fn read_file(device: Handle, path: &[u16]) -> Result<Vec<u8>, Error> {
     VOLUMES
         .with(|v| {
             let vol = v
                 .iter_mut()
                 .find(|v| v.handle == device)
-                .ok_or(Status::NOT_FOUND)?;
+                .ok_or(Error::NoFileSystem)?;
             let root = vol.fs.root();
-            let r = (|| -> Result<Vec<u8>, Status> {
-                let mut f = vol
-                    .fs
-                    .open(&root, path, OpenMode::Read, 0)
-                    .map_err(status)?;
+            let r = (|| -> Result<Vec<u8>, Error> {
+                let mut f = vol.fs.open(&root, path, OpenMode::Read, 0)?;
                 let r = (|| {
-                    let info = vol.fs.info(&f).map_err(status)?;
+                    let info = vol.fs.info(&f)?;
                     if info.is_directory() {
-                        return Err(Status::NOT_FOUND);
+                        return Err(Error::NotAFile);
                     }
                     // The size is the directory entry's word, from a hostile disk: ask the
                     // allocator rather than panic on its answer.
                     let size = info.size as usize;
                     let mut data = Vec::new();
                     data.try_reserve_exact(size)
-                        .map_err(|_| Status::OUT_OF_RESOURCES)?;
+                        .map_err(|_| Error::OutOfResources)?;
                     data.resize(size, 0);
                     let mut done = 0;
                     while done < data.len() {
-                        let n = vol.fs.read(&mut f, &mut data[done..]).map_err(status)?;
+                        let n = vol.fs.read(&mut f, &mut data[done..])?;
                         if n == 0 {
                             break;
                         }
