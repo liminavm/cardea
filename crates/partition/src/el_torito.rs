@@ -9,7 +9,7 @@
 #![expect(
     clippy::disallowed_macros,
     clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+    reason = "boot-time: a disk is scanned when it is connected, before any image runs"
 )]
 use alloc::vec;
 use alloc::vec::Vec;

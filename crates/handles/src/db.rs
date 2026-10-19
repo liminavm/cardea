@@ -6,11 +6,9 @@
 //! Handles are reported in creation order (LocateHandle, LocateProtocol): boot loaders
 //! enumerate disks that way, so it must be stable.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::vec::Vec;
+
+use cardea_fallible::{try_collect, try_to_vec};
 use core::ffi::c_void;
 
 use r_efi::efi::{self, Guid, Status};
@@ -224,11 +222,7 @@ impl Database {
 
     /// Every handle, oldest first.
     pub fn handles(&self) -> Result<Vec<Handle>, Error> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(self.handles.len())
-            .map_err(|_| Error::OutOfResources)?;
-        out.extend(self.handles.keys());
-        Ok(out)
+        try_collect(self.handles.keys()).map_err(|_| Error::OutOfResources)
     }
 
     /// Every handle with the protocol, oldest first.
@@ -245,11 +239,7 @@ impl Database {
     /// The protocols on `h`, in the order they were installed.
     pub fn protocols(&self, h: Handle) -> Result<Vec<Guid>, Error> {
         let ps = self.handles.get(h).ok_or(Error::NoSuchHandle)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(ps.len())
-            .map_err(|_| Error::OutOfResources)?;
-        out.extend(ps.iter().map(|i| i.guid));
-        Ok(out)
+        try_collect(ps.iter().map(|i| i.guid)).map_err(|_| Error::OutOfResources)
     }
 
     /// Install `guid` on `handle`, or on a new handle when there is none. The handle, and the
@@ -423,11 +413,7 @@ impl Database {
     /// OpenProtocolInformation: the opens of `guid` on `h`.
     pub fn opens(&self, h: Handle, guid: &Guid) -> Result<Vec<Open>, Error> {
         let i = self.protocol(h, guid)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(i.opens.len())
-            .map_err(|_| Error::OutOfResources)?;
-        out.extend_from_slice(&i.opens);
-        Ok(out)
+        try_to_vec(&i.opens).map_err(|_| Error::OutOfResources)
     }
 
     /// Forget every protocol open held by `agent`: an image that is gone holds nothing, so what

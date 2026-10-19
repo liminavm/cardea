@@ -80,18 +80,20 @@ fn utf16(s: &str) -> Vec<u16> {
 }
 
 fn disk(base: u64) -> DevicePath {
-    DevicePath::virtio_mmio(base)
+    DevicePath::virtio_mmio(base).unwrap()
 }
 
 fn partition(base: u64, number: u32, guid: u8) -> DevicePath {
-    disk(base).hard_drive(&HardDrive {
-        number,
-        start: 2048,
-        size: 4096,
-        signature: [guid; 16],
-        mbr_type: 2,
-        signature_type: 2,
-    })
+    disk(base)
+        .hard_drive(&HardDrive {
+            number,
+            start: 2048,
+            size: 4096,
+            signature: [guid; 16],
+            mbr_type: 2,
+            signature_type: 2,
+        })
+        .unwrap()
 }
 
 fn option(attributes: u32, description: &str, path: &[u8], optional: &[u8]) -> Vec<u8> {
@@ -108,7 +110,9 @@ fn names(launched: &[(Vec<u8>, Vec<u8>, String)]) -> Vec<&str> {
 
 #[test]
 fn boot_next_goes_first_and_is_removed_before_it_runs() {
-    let shim = partition(0xa00_0000, 1, 7).file(&utf16("\\EFI\\fedora\\shimaa64.efi"));
+    let shim = partition(0xa00_0000, 1, 7)
+        .file(&utf16("\\EFI\\fedora\\shimaa64.efi"))
+        .unwrap();
     let mut f = Fake::default();
     f.vars
         .insert("BootNext".into(), (NV_BS_RT, boot_order(&[2])));
@@ -128,7 +132,7 @@ fn boot_next_goes_first_and_is_removed_before_it_runs() {
 
 #[test]
 fn every_option_in_boot_order_is_tried_and_boot_current_names_it() {
-    let path = partition(0xa00_0000, 1, 7).file(&utf16("\\a.efi"));
+    let path = partition(0xa00_0000, 1, 7).file(&utf16("\\a.efi")).unwrap();
     let mut f = Fake::default();
     f.vars
         .insert("BootOrder".into(), (NV_BS_RT, boot_order(&[3, 1, 2])));
@@ -150,7 +154,7 @@ fn every_option_in_boot_order_is_tried_and_boot_current_names_it() {
 
 #[test]
 fn options_the_boot_manager_must_not_run_are_skipped() {
-    let path = partition(0xa00_0000, 1, 7).file(&utf16("\\a.efi"));
+    let path = partition(0xa00_0000, 1, 7).file(&utf16("\\a.efi")).unwrap();
     let mut f = Fake::default();
     f.vars
         .insert("BootOrder".into(), (NV_BS_RT, boot_order(&[1, 2, 3, 4])));
@@ -202,8 +206,11 @@ fn a_short_hard_drive_path_finds_its_partition_on_any_disk() {
         signature_type: 2,
     };
     let short = DevicePath::new()
+        .unwrap()
         .hard_drive(&moved)
-        .file(&utf16("\\EFI\\fedora\\shimaa64.efi"));
+        .unwrap()
+        .file(&utf16("\\EFI\\fedora\\shimaa64.efi"))
+        .unwrap();
     let o = BootOption::parse(
         1,
         &option(LOAD_OPTION_ACTIVE, "Fedora", short.as_bytes(), b""),
@@ -212,7 +219,9 @@ fn a_short_hard_drive_path_finds_its_partition_on_any_disk() {
     let c = candidates(&o, &blocks, &[]);
     assert_eq!(
         c,
-        [partition(0xa00_0200, 1, 7).file(&utf16("\\EFI\\fedora\\shimaa64.efi"))]
+        [partition(0xa00_0200, 1, 7)
+            .file(&utf16("\\EFI\\fedora\\shimaa64.efi"))
+            .unwrap()]
     );
 }
 
@@ -222,7 +231,10 @@ fn a_short_file_path_is_tried_on_every_file_system() {
         partition(0xa00_0000, 1, 1).into_bytes(),
         partition(0xa00_0200, 1, 2).into_bytes(),
     ];
-    let short = DevicePath::new().file(&utf16("\\EFI\\x.efi"));
+    let short = DevicePath::new()
+        .unwrap()
+        .file(&utf16("\\EFI\\x.efi"))
+        .unwrap();
     let o = BootOption::parse(1, &option(LOAD_OPTION_ACTIVE, "x", short.as_bytes(), b"")).unwrap();
     let c = candidates(&o, &[], &fss);
     assert_eq!(c.len(), 2);
@@ -230,7 +242,10 @@ fn a_short_file_path_is_tried_on_every_file_system() {
         // The file system's path, then the file.
         assert_eq!(devpath::prefix_len(fs, path.as_bytes()), Some(fs.len() - 4));
         let file = &path.as_bytes()[fs.len() - 4..];
-        assert_eq!(devpath::file_path(file), Some(utf16("\\EFI\\x.efi")));
+        assert_eq!(
+            devpath::file_path(file).unwrap(),
+            Some(utf16("\\EFI\\x.efi"))
+        );
     }
 }
 
@@ -247,17 +262,26 @@ fn a_path_that_names_a_device_boots_its_default_loaders() {
     )
     .unwrap();
     let c = candidates(&o, &[], &fss);
-    assert_eq!(c, [default_loader_on(&fss[0]), default_loader_on(&fss[1])]);
+    assert_eq!(
+        c,
+        [
+            default_loader_on(&fss[0]).unwrap(),
+            default_loader_on(&fss[1]).unwrap()
+        ]
+    );
 }
 
 #[test]
 fn an_option_path_the_os_left_unended_is_ended_before_it_is_launched() {
     // The OS's bytes: a device node and no end node, then optional data.
-    let mut unended = disk(0xa00_0000).file(&utf16("\\x.efi")).into_bytes();
+    let mut unended = disk(0xa00_0000)
+        .file(&utf16("\\x.efi"))
+        .unwrap()
+        .into_bytes();
     unended.truncate(unended.len() - 4);
     let o = BootOption::parse(1, &option(LOAD_OPTION_ACTIVE, "x", &unended, b"tail")).unwrap();
     let c = candidates(&o, &[], &[]);
-    assert_eq!(c, [disk(0xa00_0000).file(&utf16("\\x.efi"))]);
+    assert_eq!(c, [disk(0xa00_0000).file(&utf16("\\x.efi")).unwrap()]);
     assert!(c[0].as_bytes().ends_with(&devpath::END));
 }
 
@@ -271,10 +295,14 @@ fn without_options_each_file_systems_default_loader_runs_until_one_boots() {
         ],
         ..Fake::default()
     };
-    f.boots.push(default_loader_on(&f.fss[1]).into_bytes());
+    f.boots
+        .push(default_loader_on(&f.fss[1]).unwrap().into_bytes());
     run(&mut f);
     assert_eq!(f.launched.len(), 2);
-    assert_eq!(f.launched[1].0, default_loader_on(&f.fss[1]).into_bytes());
+    assert_eq!(
+        f.launched[1].0,
+        default_loader_on(&f.fss[1]).unwrap().into_bytes()
+    );
 }
 
 #[test]

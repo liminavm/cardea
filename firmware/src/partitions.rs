@@ -5,14 +5,9 @@
 //! what order (GPT, then El Torito, then MBR, as edk2's PartitionDxe), is `cardea_partition`'s;
 //! this module publishes what it found.
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
-use alloc::vec;
-use alloc::vec::Vec;
 use core::num::NonZeroU64;
+
+use cardea_fallible::try_vec;
 
 use cardea_blockdev::Key;
 use cardea_partition::{BlockRead, MediaNode, Partition, TableKind};
@@ -53,39 +48,42 @@ pub fn connect(disk: Key) {
     let gpt = matches!(table.kind, TableKind::Gpt { .. });
     DEVICES.with(|d| d.payload_mut(disk).gpt = gpt);
     for p in &table.partitions {
-        if let Some(c) = publish(disk, child(p)) {
+        if let Some(c) = child(p).and_then(|c| publish(disk, c)) {
             fs::probe(c);
         }
     }
 }
 
-fn child(p: &Partition) -> Child {
+/// A partition's place and path node; None without the memory for the node.
+fn child(p: &Partition) -> Option<Child> {
     let node = match p.media_node() {
         MediaNode::HardDrive {
             mbr_type,
             signature_type,
             signature,
-        } => DevicePath::new().hard_drive(&devpath::HardDrive {
-            number: p.number(),
-            start: p.start_lba(),
-            size: p.num_blocks(),
-            signature,
-            mbr_type,
-            signature_type,
+        } => DevicePath::new().and_then(|d| {
+            d.hard_drive(&devpath::HardDrive {
+                number: p.number(),
+                start: p.start_lba(),
+                size: p.num_blocks(),
+                signature,
+                mbr_type,
+                signature_type,
+            })
         }),
         MediaNode::CdRom { boot_entry } => {
-            let mut data = Vec::with_capacity(20);
-            data.extend_from_slice(&boot_entry.to_le_bytes());
-            data.extend_from_slice(&p.start_lba().to_le_bytes());
-            data.extend_from_slice(&p.num_blocks().to_le_bytes());
-            DevicePath::new().node(devpath::TYPE_MEDIA, MEDIA_CDROM, &data)
+            let mut data = [0u8; 20];
+            data[..4].copy_from_slice(&boot_entry.to_le_bytes());
+            data[4..12].copy_from_slice(&p.start_lba().to_le_bytes());
+            data[12..].copy_from_slice(&p.num_blocks().to_le_bytes());
+            DevicePath::new().and_then(|d| d.node(devpath::TYPE_MEDIA, MEDIA_CDROM, &data))
         }
     };
-    Child {
+    Some(Child {
         start: p.start_lba(),
         blocks: p.blocks(),
-        node,
-    }
+        node: node.ok()?,
+    })
 }
 
 /// Measure the GPT of the disk under the file system on `device` (PCR 5, once per boot).
@@ -97,7 +95,9 @@ pub fn measure_gpt_of(device: Handle) {
         return;
     }
     let bs = DEVICES.with(|d| d.media(parent).block_size()) as usize;
-    let mut header = vec![0u8; bs];
+    let Ok(mut header) = try_vec(0u8, bs) else {
+        return;
+    };
     if DEVICES.with(|d| d.read(parent, 1, &mut header)).is_err() {
         return;
     }
@@ -107,7 +107,9 @@ pub fn measure_gpt_of(device: Handle) {
     let Some(bytes) = count.checked_mul(size).filter(|&n| n > 0 && n <= 1 << 20) else {
         return;
     };
-    let mut entries = vec![0u8; bytes.div_ceil(bs) * bs];
+    let Ok(mut entries) = try_vec(0u8, bytes.div_ceil(bs) * bs) else {
+        return;
+    };
     if DEVICES
         .with(|d| d.read(parent, entries_lba, &mut entries))
         .is_err()
@@ -127,13 +129,20 @@ pub struct Child {
     pub node: DevicePath,
 }
 
-/// Publish a child BlockIo for a partition of `parent`; None when it does not lie inside it.
+/// Publish a child BlockIo for a partition of `parent`; None when it does not lie inside it or
+/// there is no memory for it.
 pub fn publish(parent: Key, child: Child) -> Option<Key> {
     let k = DEVICES.with(|d| {
-        let path = d.payload(parent).path.clone().append(child.node.as_bytes());
+        let path = d
+            .payload(parent)
+            .path
+            .try_clone()
+            .and_then(|p| p.append(child.node.as_bytes()))
+            .ok()?;
         d.add_partition(parent, child.start, child.blocks, Interfaces::new(path))
+            .ok()
     });
-    let k = k.ok()?;
+    let k = k?;
     block::install(k).ok()?;
     Some(k)
 }

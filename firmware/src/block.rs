@@ -7,10 +7,6 @@
 //! An image's `This` is looked up in the table's index of the interfaces handed out, never
 //! followed; `BlockIo->Media` is a copy written when the device is installed, never read back.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -40,6 +36,10 @@ pub struct Interfaces {
 }
 
 impl Interfaces {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot-time: devices are added before any image runs"
+    )]
     pub fn new(path: DevicePath) -> Box<Self> {
         Box::new(Interfaces {
             block_io: block_io::Protocol {
@@ -296,7 +296,10 @@ pub fn add_virtio(mut blk: VirtioBlk) -> Option<Key> {
         blk.shutdown();
         return None;
     }
-    let path = DevicePath::virtio_mmio(blk.base());
+    let Ok(path) = DevicePath::virtio_mmio(blk.base()) else {
+        blk.shutdown();
+        return None;
+    };
     let k = DEVICES
         .with(|d| d.add_disk(blk, bs, sectors, ro, Interfaces::new(path)))
         .ok()?;

@@ -6,14 +6,11 @@
 //! module answers with its own error, and the tables at the top turn them into what the
 //! specification says.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
+use cardea_fallible::try_collect;
 use r_efi::efi::{self, Boolean, Event, Guid, Handle, Status, Tpl};
 use r_efi::protocols::device_path as dp;
 
@@ -244,9 +241,9 @@ unsafe extern "efiapi" fn check_event(event: Event) -> Status {
     status(events::check(event))
 }
 
-pub fn signal_all(evs: Vec<Event>) {
+pub fn signal_all(evs: Vec<cardea_handles::Event>) {
     for e in evs {
-        events::signal(e);
+        events::signal(events::event(e));
     }
 }
 
@@ -368,17 +365,15 @@ fn locate(
                 return Err(Status::INVALID_PARAMETER);
             }
             // One handle per call, oldest first.
-            handles::DB
-                .with(|db| db.next_notified(key.addr()))
-                .into_iter()
-                .collect()
+            try_collect(handles::DB.with(|db| db.next_notified(key.addr())))
+                .map_err(|_| Status::OUT_OF_RESOURCES)?
         }
         _ => return Err(Status::INVALID_PARAMETER),
     };
     if list.is_empty() {
         Err(Status::NOT_FOUND)
     } else {
-        Ok(list.into_iter().map(handles::handle).collect())
+        try_collect(list.into_iter().map(handles::handle)).map_err(|_| Status::OUT_OF_RESOURCES)
     }
 }
 
@@ -673,16 +668,13 @@ unsafe extern "efiapi" fn open_protocol_information(
                 .map_err(Status::from)
         })
         .and_then(|opens| {
-            let mut out = Vec::new();
-            out.try_reserve_exact(opens.len())
-                .map_err(|_| Status::OUT_OF_RESOURCES)?;
-            out.extend(opens.iter().map(|o| efi::OpenProtocolInformationEntry {
+            try_collect(opens.iter().map(|o| efi::OpenProtocolInformationEntry {
                 agent_handle: core::ptr::without_provenance_mut(o.agent),
                 controller_handle: core::ptr::without_provenance_mut(o.controller),
                 attributes: o.attributes,
                 open_count: o.count,
-            }));
-            Ok(out)
+            }))
+            .map_err(|_| Status::OUT_OF_RESOURCES)
         });
     let opens = match opens {
         Ok(o) => o,

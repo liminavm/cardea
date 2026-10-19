@@ -17,7 +17,7 @@ extern crate alloc;
 #[cfg(any(test, feature = "alloc"))]
 mod owned;
 #[cfg(any(test, feature = "alloc"))]
-pub use owned::{DevicePath, file_path, file_path_text};
+pub use owned::{DevicePath, file_path};
 
 #[cfg(test)]
 mod tests;
@@ -206,13 +206,34 @@ impl HardDrive {
 }
 
 /// The UCS-2 characters of a file-path node, up to its NUL or its end.
-pub fn file_path_chars<'a>(n: &Node<'a>) -> impl Iterator<Item = u16> + 'a {
+pub fn file_path_chars<'a>(n: &Node<'a>) -> impl Iterator<Item = u16> + use<'a> {
     n.data()
         .as_chunks::<2>()
         .0
         .iter()
         .map(|c| u16::from_le_bytes(*c))
         .take_while(|&c| c != 0)
+}
+
+/// A path's file-path nodes as text, for diagnostics; it formats without allocating, so an
+/// exception report can name an image when memory is gone.
+pub fn file_path_text(p: &[u8]) -> FilePathText<'_> {
+    FilePathText(p)
+}
+
+pub struct FilePathText<'a>(&'a [u8]);
+
+impl core::fmt::Display for FilePathText<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write;
+        let chars = valid_nodes(self.0)
+            .filter(|n| n.is(TYPE_MEDIA, MEDIA_FILEPATH))
+            .flat_map(|n| file_path_chars(&n));
+        for c in char::decode_utf16(chars) {
+            f.write_char(c.unwrap_or('?'))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(kani)]

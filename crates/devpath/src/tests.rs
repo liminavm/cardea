@@ -8,6 +8,7 @@
 )]
 extern crate std;
 
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -97,7 +98,10 @@ fn a_prefix_matches_whole_nodes_only() {
     let full = path(&[node(1, 4, &[1; 24]), file_node("x")]);
     assert_eq!(prefix_len(&dev, &full), Some(28));
     assert_eq!(prefix_len(&full, &dev), None);
-    assert_eq!(prefix_len(&DevicePath::new().into_bytes(), &full), Some(0));
+    assert_eq!(
+        prefix_len(&DevicePath::new().unwrap().into_bytes(), &full),
+        Some(0)
+    );
     let other = path(&[node(1, 4, &[2; 24])]);
     assert_eq!(prefix_len(&other, &full), None);
 }
@@ -105,17 +109,20 @@ fn a_prefix_matches_whole_nodes_only() {
 #[test]
 fn a_file_path_joins_its_nodes_with_one_separator() {
     let p = path(&[file_node("\\EFI"), file_node("BOOT"), file_node("\\x.efi")]);
-    assert_eq!(file_path(&p), Some(utf16("\\EFI\\BOOT\\x.efi")));
+    assert_eq!(file_path(&p).unwrap(), Some(utf16("\\EFI\\BOOT\\x.efi")));
     assert_eq!(
-        file_path(&path(&[file_node("a\\"), file_node("b")])),
+        file_path(&path(&[file_node("a\\"), file_node("b")])).unwrap(),
         Some(utf16("a\\b"))
     );
     // A non-file node among them, or none at all, names no file.
     assert_eq!(
-        file_path(&path(&[node(1, 4, &[0; 4]), file_node("a")])),
+        file_path(&path(&[node(1, 4, &[0; 4]), file_node("a")])).unwrap(),
         None
     );
-    assert_eq!(file_path(&DevicePath::new().into_bytes()), None);
+    assert_eq!(
+        file_path(&DevicePath::new().unwrap().into_bytes()).unwrap(),
+        None
+    );
     assert!(names_a_file(&path(&[node(1, 4, &[0; 4]), file_node("a")])));
     assert!(!names_a_file(&path(&[node(1, 4, &[0; 4])])));
 }
@@ -126,14 +133,17 @@ fn file_path_text_is_for_humans() {
         node(1, 4, &[0; 4]),
         file_node("\\EFI\\fedora\\shimaa64.efi"),
     ]);
-    assert_eq!(file_path_text(&p), "\\EFI\\fedora\\shimaa64.efi");
+    assert_eq!(
+        file_path_text(&p).to_string(),
+        "\\EFI\\fedora\\shimaa64.efi"
+    );
     // An unpaired surrogate still prints.
     let bad = path(&[node(
         TYPE_MEDIA,
         MEDIA_FILEPATH,
         &[0x00, 0xd8, 0x41, 0, 0, 0],
     )]);
-    assert_eq!(file_path_text(&bad), "?A");
+    assert_eq!(file_path_text(&bad).to_string(), "?A");
 }
 
 #[test]
@@ -146,7 +156,10 @@ fn a_hard_drive_node_round_trips() {
         mbr_type: 2,
         signature_type: 2,
     };
-    let p = DevicePath::virtio_mmio(0xa00_0000).hard_drive(&hd);
+    let p = DevicePath::virtio_mmio(0xa00_0000)
+        .unwrap()
+        .hard_drive(&hd)
+        .unwrap();
     let last = valid_nodes(p.as_bytes()).last().unwrap();
     assert_eq!(HardDrive::parse(&last), Some(hd));
     // A resized partition is the same one.
@@ -163,7 +176,7 @@ fn a_hard_drive_node_round_trips() {
 
 #[test]
 fn the_virtio_mmio_path_is_edk2s() {
-    let p = DevicePath::virtio_mmio(0x0a00_3e00);
+    let p = DevicePath::virtio_mmio(0x0a00_3e00).unwrap();
     let mut want = vec![TYPE_HARDWARE, HW_VENDOR, 28, 0];
     want.extend_from_slice(&[
         0x9e, 0xca, 0x7d, 0x83, 0x74, 0xe8, 0x82, 0x4d, 0xb2, 0x9a, 0x23, 0xfe, 0x0e, 0x23, 0xd1,
@@ -178,7 +191,7 @@ fn the_virtio_mmio_path_is_edk2s() {
 fn appending_bytes_always_gives_an_ended_path() {
     // A boot option's path with no end node: what the OS wrote, cut short.
     let unended = [node(1, 4, &[5; 24]), file_node("x")].concat();
-    let p = DevicePath::new().append(&unended);
+    let p = DevicePath::new().unwrap().append(&unended).unwrap();
     assert_eq!(
         p.as_bytes(),
         &path(&[node(1, 4, &[5; 24]), file_node("x")])[..]
@@ -186,19 +199,20 @@ fn appending_bytes_always_gives_an_ended_path() {
     // A malformed tail is left out.
     let mut tail = unended.clone();
     tail.extend_from_slice(&[4, 4, 0xff, 0xff, 1, 2]);
-    assert_eq!(DevicePath::new().append(&tail), p);
+    assert_eq!(DevicePath::new().unwrap().append(&tail).unwrap(), p);
     // A well-formed path appends to itself unchanged, whatever follows its end node.
     let mut trailing = path(&[node(1, 4, &[5; 24]), file_node("x")]);
     trailing.extend_from_slice(b"optional data");
-    assert_eq!(DevicePath::new().append(&trailing), p);
-    assert_eq!(DevicePath::new().append(p.as_bytes()), p);
+    assert_eq!(DevicePath::new().unwrap().append(&trailing).unwrap(), p);
+    assert_eq!(DevicePath::new().unwrap().append(p.as_bytes()).unwrap(), p);
 }
 
 #[test]
 fn a_built_path_walks_to_its_end() {
     let p = DevicePath::vendor_hw(&[3; 16])
-        .node(TYPE_MEDIA, MEDIA_CDROM, &[0; 20])
-        .file(&utf16("\\EFI\\BOOT\\BOOTAA64.EFI"));
+        .and_then(|p| p.node(TYPE_MEDIA, MEDIA_CDROM, &[0; 20]))
+        .and_then(|p| p.file(&utf16("\\EFI\\BOOT\\BOOTAA64.EFI")))
+        .unwrap();
     assert!(nodes(p.as_bytes()).all(|n| n.is_ok()));
     assert_eq!(valid_nodes(p.as_bytes()).count(), 3);
     assert_eq!(&p.as_bytes()[p.as_bytes().len() - 4..], &END);

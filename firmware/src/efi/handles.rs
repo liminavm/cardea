@@ -9,9 +9,11 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
+use cardea_fallible::try_collect;
+
 pub use cardea_handles::db::Error;
 pub use cardea_handles::{Database, Key, OpenAttributes};
-use r_efi::efi::{self, Guid, Handle};
+use r_efi::efi::{Guid, Handle};
 
 use crate::efi::events;
 use crate::sync::Global;
@@ -44,7 +46,7 @@ pub fn install(
     handle: &mut Handle,
     guid: Guid,
     ptr: *mut c_void,
-) -> Result<Vec<efi::Event>, Error> {
+) -> Result<Vec<cardea_handles::Event>, Error> {
     let existing = if handle.is_null() {
         None
     } else {
@@ -52,7 +54,7 @@ pub fn install(
     };
     let (h, evs) = DB.with(|db| db.install(existing, guid, ptr))?;
     *handle = self::handle(h);
-    Ok(evs.into_iter().map(events::event).collect())
+    Ok(evs)
 }
 
 pub fn uninstall(h: Handle, guid: &Guid, ptr: *mut c_void) -> Result<(), Error> {
@@ -65,10 +67,9 @@ pub fn reinstall(
     guid: &Guid,
     old: *mut c_void,
     new: *mut c_void,
-) -> Result<Vec<efi::Event>, Error> {
+) -> Result<Vec<cardea_handles::Event>, Error> {
     let h = key(h).ok_or(Error::NoSuchHandle)?;
-    let evs = DB.with(|db| db.reinstall(h, guid, old, new))?;
-    Ok(evs.into_iter().map(events::event).collect())
+    DB.with(|db| db.reinstall(h, guid, old, new))
 }
 
 /// Forget every protocol open held by `agent`, an image that is gone.
@@ -84,7 +85,8 @@ pub fn interface(h: Handle, guid: &Guid) -> Option<*mut c_void> {
 /// Every handle with the protocol, oldest first; an exhausted heap reads as none.
 pub fn handles_with(guid: &Guid) -> Vec<Handle> {
     DB.with(|db| db.handles_with(guid))
-        .map(|v| v.into_iter().map(handle).collect())
+        .ok()
+        .and_then(|v| try_collect(v.into_iter().map(handle)).ok())
         .unwrap_or_default()
 }
 
@@ -93,7 +95,7 @@ pub fn install_many(handle: &mut Handle, protocols: &[(Guid, *mut c_void)]) -> R
     for &(guid, ptr) in protocols {
         let evs = install(handle, guid, ptr)?;
         for e in evs {
-            events::signal(e);
+            events::signal(events::event(e));
         }
     }
     Ok(())

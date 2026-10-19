@@ -136,19 +136,17 @@ pub fn encode(
     Ok(len)
 }
 
-/// [`encode`] into a new vector; `None` on the same invalid input.
+/// [`encode`] into a new vector; `None` on the same invalid input, or without the memory.
 #[cfg(any(test, feature = "alloc"))]
-#[expect(
-    clippy::disallowed_macros,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 pub fn build(
     attributes: u32,
     description: &[u16],
     file_path_list: &[u8],
     optional_data: &[u8],
 ) -> Option<alloc::vec::Vec<u8>> {
-    let mut v = alloc::vec![0u8; encoded_len(description, file_path_list, optional_data)];
+    let mut v =
+        cardea_fallible::try_vec(0u8, encoded_len(description, file_path_list, optional_data))
+            .ok()?;
     encode(
         attributes,
         description,

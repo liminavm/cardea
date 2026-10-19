@@ -15,7 +15,7 @@
 
 #![expect(
     clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+    reason = "boot-time: the logo is decoded before any image runs"
 )]
 use alloc::vec::Vec;
 

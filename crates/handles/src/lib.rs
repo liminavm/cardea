@@ -13,10 +13,6 @@
 //! so a stale key never names anything again. Interface pointers and notification contexts are
 //! the image's, stored and compared, never dereferenced.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -25,6 +21,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
+
+use cardea_fallible::TryVec;
 
 pub mod db;
 pub mod events;
@@ -138,9 +136,7 @@ pub struct OutOfResources;
 /// Grow a vector by one, answering `OutOfResources` rather than aborting when the heap is
 /// exhausted (an image can drain it with AllocatePages, legitimately).
 pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), OutOfResources> {
-    v.try_reserve(1).map_err(|_| OutOfResources)?;
-    v.push(x);
-    Ok(())
+    v.try_push(x).map_err(|_| OutOfResources)
 }
 
 struct Slot<T> {
@@ -190,10 +186,12 @@ impl<K: Key, T> Slots<K, T> {
                 self.free
                     .try_reserve(want - self.free.len())
                     .map_err(|_| OutOfResources)?;
-                self.slots.push(Slot {
-                    generation: 0,
-                    value: None,
-                });
+                self.slots
+                    .try_push(Slot {
+                        generation: 0,
+                        value: None,
+                    })
+                    .map_err(|_| OutOfResources)?;
                 want - 1
             }
         };
@@ -206,7 +204,8 @@ impl<K: Key, T> Slots<K, T> {
                 generation: s.generation,
             },
         ));
-        self.order.push(key);
+        // Reserved above.
+        let _ = self.order.try_push(key);
         Ok(key)
     }
 
@@ -246,7 +245,8 @@ impl<K: Key, T> Slots<K, T> {
         // A slot whose generations ran out is retired rather than handed out again.
         if s.generation < MAX_GENERATION {
             s.generation += 1;
-            self.free.push(id.slot);
+            // Capacity for every slot was reserved when it was made.
+            let _ = self.free.try_push(id.slot);
         }
         Some(value)
     }

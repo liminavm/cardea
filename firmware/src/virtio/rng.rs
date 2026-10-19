@@ -4,10 +4,6 @@
 //! virtio-rng (virtio 1.2 §5.4) as EFI_RNG_PROTOCOL's raw algorithm: the kernel's EFI stub seeds
 //! KASLR and the RNG from it.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -107,10 +103,18 @@ unsafe extern "efiapi" fn get_rng(
     status(fill(out))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "boot-time: devices are added before any image runs"
+)]
 pub fn add(t: Transport) {
     if QUEUE.with(|q| q.is_some()) || t.negotiate(0).is_none() {
         return;
     }
+    let Ok(path) = DevicePath::virtio_mmio(t.base) else {
+        t.reset();
+        return;
+    };
     let Some(queue) = t.queue(0, 1, 4) else {
         t.reset();
         return;
@@ -119,7 +123,7 @@ pub fn add(t: Transport) {
     QUEUE.set(Some(queue));
     let r = Box::into_raw(Box::new(Rng {
         proto: rng::Protocol { get_info, get_rng },
-        path: DevicePath::virtio_mmio(t.base),
+        path,
     }));
     let mut h: Handle = null_mut();
     // SAFETY: `r` is a leaked Box the handle database keeps for the rest of the boot.

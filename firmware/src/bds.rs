@@ -6,7 +6,8 @@
 
 #![expect(
     clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+    reason = "the boot manager runs between images, never inside an image's call: without \
+              memory here the boot cannot go on"
 )]
 use alloc::vec::Vec;
 use core::fmt;

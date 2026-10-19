@@ -16,7 +16,7 @@
 
 #![expect(
     clippy::disallowed_macros,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+    reason = "boot-time: a disk is scanned when it is connected, before any image runs"
 )]
 #![no_std]
 

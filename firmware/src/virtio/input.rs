@@ -7,11 +7,6 @@
 //! HID gadget until the OS's virtio-input driver takes over, and a firmware still holding the
 //! device would keep the events.
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 #![forbid(unsafe_code)]
 
 use alloc::vec::Vec;
@@ -60,6 +55,11 @@ fn has_keys(t: &Transport) -> bool {
     size > byte && t.config8(8 + byte as usize) & (1 << (KEY_A % 8)) != 0
 }
 
+#[expect(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "boot-time: devices are added before any image runs"
+)]
 pub fn add(t: Transport) {
     if t.negotiate(0).is_none() {
         return;
@@ -167,24 +167,36 @@ fn key(code: u16, value: u32) {
 /// carries none (the buffer still holds the previous one); a device that answers badly has
 /// been reset by the queue and is skipped from then on.
 pub fn poll() {
-    let mut pressed: Vec<(u16, u32)> = Vec::new();
-    KEYBOARDS.with(|ks| {
-        for k in ks.iter_mut() {
-            while let Ok(Some((i, len))) = k.queue.poll_used() {
-                if len as usize >= core::mem::size_of::<Event>()
-                    && let Some(e) = k.events.get(i as usize).copied()
-                    && e.kind == EV_KEY
-                {
-                    pressed.push((e.code, e.value));
-                }
-                if k.queue.recycle(i).is_err() {
-                    break;
+    // The events are taken under the keyboards' lock and handed to the console after it, a batch
+    // at a time, with no heap: an image may poll with no memory left.
+    loop {
+        let mut pressed = [(0u16, 0u32); 64];
+        let mut n = 0;
+        KEYBOARDS.with(|ks| {
+            for k in ks.iter_mut() {
+                while n < pressed.len() {
+                    let Ok(Some((i, len))) = k.queue.poll_used() else {
+                        break;
+                    };
+                    if len as usize >= core::mem::size_of::<Event>()
+                        && let Some(e) = k.events.get(i as usize).copied()
+                        && e.kind == EV_KEY
+                    {
+                        pressed[n] = (e.code, e.value);
+                        n += 1;
+                    }
+                    if k.queue.recycle(i).is_err() {
+                        break;
+                    }
                 }
             }
+        });
+        for &(code, value) in &pressed[..n] {
+            key(code, value);
         }
-    });
-    for (code, value) in pressed {
-        key(code, value);
+        if n < pressed.len() {
+            break;
+        }
     }
 }
 

@@ -3,17 +3,13 @@
 
 //! LoadImage, StartImage, Exit and UnloadImage (UEFI 2.10 §7.4), and the loaded-image protocols.
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
+use cardea_fallible::{TryVec, try_to_vec};
 use r_efi::efi::{self, Boolean, Handle, Status};
 use r_efi::protocols::{device_path as dp, loaded_image, loaded_image_device_path};
 
@@ -123,6 +119,10 @@ pub fn firmware_handle() -> Handle {
     FIRMWARE.with(|h| *h)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "boot-time: runs before any image"
+)]
 pub fn init() {
     let mut h: Handle = null_mut();
     let li = Box::into_raw(Box::new(loaded_image::Protocol {
@@ -165,7 +165,9 @@ fn read_from_path(path: &[u8]) -> Result<(Vec<u8>, Handle, usize), Status> {
         bs::locate_device_path_in(&r_efi::protocols::simple_file_system::PROTOCOL_GUID, path)
             .ok_or(Status::NOT_FOUND)?;
     let rest = &path[n..];
-    let file = devpath::file_path(rest).ok_or(Status::NOT_FOUND)?;
+    let file = devpath::file_path(rest)
+        .map_err(|_| Status::OUT_OF_RESOURCES)?
+        .ok_or(Status::NOT_FOUND)?;
     let data = fs::read_file(dev, &file)?;
     Ok((data, dev, n))
 }
@@ -192,7 +194,9 @@ pub unsafe extern "efiapi" fn load_image(
         return Status::LOAD_ERROR;
     }
     // SAFETY: the caller's optional device path (abi contract).
-    let full = unsafe { abi::device_path(path) }.to_vec();
+    let Ok(full) = try_to_vec(unsafe { abi::device_path(path) }) else {
+        return Status::OUT_OF_RESOURCES;
+    };
     let loaded = if source.is_null() {
         load_from_path(parent, &full)
     } else {
@@ -229,7 +233,9 @@ pub fn set_load_options(h: Handle, options: &[u8]) -> Result<(), Status> {
                 .map(|i| i.loaded)
         })
         .ok_or(Status::INVALID_PARAMETER)?;
-    let opts = options.to_vec().leak();
+    let opts = try_to_vec(options)
+        .map_err(|_| Status::OUT_OF_RESOURCES)?
+        .leak();
     // SAFETY: the loaded-image protocol `load` built and leaked for this image, kept until it is
     // unloaded; the image has not started, so nothing else is using it.
     unsafe {
@@ -260,50 +266,76 @@ pub fn load(
 ) -> Result<Handle, Status> {
     // An image that cannot be measured is not loaded (edk2's DxeTpm2MeasureBootHandler).
     crate::tcg::measure_image(bytes, full)?;
-    let loaded = peload::load(bytes)?;
-    let rest = if full.is_empty() {
-        devpath::DevicePath::new()
-    } else {
-        devpath::DevicePath::new().append(&full[consumed.min(full.len())..])
+    // What the image's record needs is allocated before the image's own pages, so a load that
+    // runs out of memory leaves nothing behind.
+    let oom = |_| Status::OUT_OF_RESOURCES;
+    let rest = devpath::DevicePath::new()
+        .and_then(|p| match full.is_empty() {
+            true => Ok(p),
+            false => p.append(&full[consumed.min(full.len())..]),
+        })
+        .map_err(oom)?;
+    let full_path = match full.is_empty() {
+        true => None,
+        false => Some(
+            devpath::DevicePath::new()
+                .and_then(|p| p.append(full))
+                .map_err(oom)?,
+        ),
     };
-    let file_path = devpath::leak(rest);
-    let full_path = if full.is_empty() {
-        null_mut()
-    } else {
-        devpath::leak(devpath::DevicePath::new().append(full))
-    };
-    let (code_type, data_type) = match loaded.subsystem {
-        11 => (efi::BOOT_SERVICES_CODE, efi::BOOT_SERVICES_DATA),
-        12 => (efi::RUNTIME_SERVICES_CODE, efi::RUNTIME_SERVICES_DATA),
-        _ => (efi::LOADER_CODE, efi::LOADER_DATA),
-    };
-    let li = Box::into_raw(Box::new(loaded_image::Protocol {
+    IMAGES
+        .with(|v| v.try_reserve(1))
+        .map_err(|_| Status::OUT_OF_RESOURCES)?;
+    let mut li = mem::try_box(loaded_image::Protocol {
         revision: loaded_image::REVISION,
         parent_handle: parent,
         system_table: tables::system_table(),
         device_handle: device,
-        file_path,
+        file_path: null_mut(),
         reserved: null_mut(),
         load_options_size: 0,
         load_options: null_mut(),
-        image_base: loaded.base as *mut c_void,
-        image_size: loaded.pages * mem::PAGE,
-        image_code_type: code_type,
-        image_data_type: data_type,
+        image_base: null_mut(),
+        image_size: 0,
+        image_code_type: efi::LOADER_CODE,
+        image_data_type: efi::LOADER_DATA,
         unload: None,
-    }));
-    let mut h: Handle = null_mut();
-    let mut protos: Vec<(efi::Guid, *mut c_void)> =
-        alloc::vec![(loaded_image::PROTOCOL_GUID, li as *mut c_void)];
-    if !full_path.is_null() {
-        protos.push((
+    })
+    .map_err(oom)?;
+    let loaded = peload::load(bytes)?;
+    (li.image_code_type, li.image_data_type) = match loaded.subsystem {
+        11 => (efi::BOOT_SERVICES_CODE, efi::BOOT_SERVICES_DATA),
+        12 => (efi::RUNTIME_SERVICES_CODE, efi::RUNTIME_SERVICES_DATA),
+        _ => (efi::LOADER_CODE, efi::LOADER_DATA),
+    };
+    li.image_base = loaded.base as *mut c_void;
+    li.image_size = loaded.pages * mem::PAGE;
+    li.file_path = devpath::leak(rest);
+    let full_path = full_path.map_or(null_mut(), devpath::leak);
+    let li = Box::into_raw(li);
+    let protos = [
+        (loaded_image::PROTOCOL_GUID, li as *mut c_void),
+        (
             loaded_image_device_path::PROTOCOL_GUID,
             full_path as *mut c_void,
-        ));
+        ),
+    ];
+    let n = if full_path.is_null() { 1 } else { 2 };
+    let mut h: Handle = null_mut();
+    if let Err(e) = handles::install_many(&mut h, &protos[..n]) {
+        // The interfaces may be on a handle by now, so they stay allocated; the image's pages
+        // are what matters, and nothing can reach them.
+        if !h.is_null() {
+            for &(guid, ptr) in &protos[..n] {
+                let _ = handles::uninstall(h, &guid, ptr);
+            }
+        }
+        let _ = mem::free_pages(loaded.base, loaded.pages);
+        return Err(e.into());
     }
-    handles::install_many(&mut h, &protos)?;
-    IMAGES.with(|v| {
-        v.push(Image {
+    // Reserved above.
+    let _ = IMAGES.with(|v| {
+        v.try_push(Image {
             handle: h,
             loaded: li,
             path: full_path,

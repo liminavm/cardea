@@ -10,10 +10,6 @@
 //!
 //! It never sends GET_EDID: the host takes the first one as the OS driver having arrived.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -483,12 +479,9 @@ unsafe extern "efiapi" fn blt(
             Op::VideoToVideo => {
                 let s = p.source;
                 // Bottom-up when the copy moves down, so no source row is overwritten first.
-                let rows: Vec<usize> = if v.y > s.y {
-                    (0..h).rev().collect()
-                } else {
-                    (0..h).collect()
-                };
-                for y in rows {
+                let down = v.y > s.y;
+                for i in 0..h {
+                    let y = if down { h - 1 - i } else { i };
                     let from = blt::video_index(fw, s.x, s.y + y);
                     let to = blt::video_index(fw, v.x, v.y + y);
                     fb.copy_within(from..from + w, to);
@@ -503,10 +496,18 @@ unsafe extern "efiapi" fn blt(
     status(r)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "boot-time: devices are added before any image runs"
+)]
 pub fn add(t: Transport) {
     if GPU.with(|g| g.is_some()) || t.negotiate(0).is_none() {
         return;
     }
+    let Ok(path) = DevicePath::virtio_mmio(t.base) else {
+        t.reset();
+        return;
+    };
     let Some(queue) = t.queue(0, 2, 8) else {
         t.reset();
         return;
@@ -546,7 +547,7 @@ pub fn add(t: Transport) {
             frame_buffer_size: 0,
         },
         info: mode_info(0, 0),
-        path: DevicePath::virtio_mmio(t.base),
+        path,
     }));
     // SAFETY: `gp` is the Box leaked above, which nothing else references yet.
     unsafe {

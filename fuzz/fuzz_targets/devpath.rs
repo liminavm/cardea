@@ -21,12 +21,12 @@ fuzz_target!(|data: &[u8]| {
     assert!(total <= data.len());
     assert!(nodes(data).filter(Result::is_err).count() <= 1);
     assert_eq!(prefix_len(data, data), Some(total));
-    let _ = (file_path(data), file_path_text(data));
+    let _ = (file_path(data), file_path_text(data).to_string());
 
-    let p = DevicePath::new().append(data);
+    let p = DevicePath::new().and_then(|p| p.append(data)).unwrap();
     let bytes = p.as_bytes();
     assert!(bytes.ends_with(&END));
     assert!(nodes(bytes).all(|n| n.is_ok()));
     assert!(valid_nodes(bytes).eq(valid_nodes(data)));
-    assert_eq!(DevicePath::new().append(bytes), p);
+    assert_eq!(DevicePath::new().and_then(|p| p.append(bytes)).unwrap(), p);
 });

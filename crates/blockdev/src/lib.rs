@@ -15,11 +15,6 @@
 //! looked up in the table's index of the addresses handed out ([`Devices::by_interface`]),
 //! never followed. Devices are never removed during a boot, so a key is a plain index.
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -31,6 +26,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use cardea_bounds::block::{self as range, Refusal};
+use cardea_fallible::{TryVec, try_vec};
 
 #[cfg(test)]
 mod tests;
@@ -166,9 +162,8 @@ impl<B, P> Devices<B, P> {
 
     fn push(&mut self, e: Entry<B, P>) -> Result<Key, AddError> {
         self.entries
-            .try_reserve(1)
+            .try_push(e)
             .map_err(|_| AddError::OutOfResources)?;
-        self.entries.push(e);
         Ok(Key(self.entries.len() - 1))
     }
 
@@ -227,10 +222,8 @@ impl<B, P> Devices<B, P> {
     /// Record `addr` as an interface of `k` handed to images.
     pub fn register_interface(&mut self, k: Key, addr: usize) -> Result<(), AddError> {
         self.interfaces
-            .try_reserve(1)
-            .map_err(|_| AddError::OutOfResources)?;
-        self.interfaces.push((addr, k));
-        Ok(())
+            .try_push((addr, k))
+            .map_err(|_| AddError::OutOfResources)
     }
 
     /// The device whose interface is at `addr`, if the firmware handed one out there.
@@ -409,11 +402,7 @@ pub fn check_disk(block_size: u32, sectors: u64) -> Result<u64, AddError> {
 }
 
 fn bounce_block(block_size: u32) -> Result<Vec<u8>, Error> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(block_size as usize)
-        .map_err(|_| Error::OutOfResources)?;
-    v.resize(block_size as usize, 0);
-    Ok(v)
+    try_vec(0, block_size as usize).map_err(|_| Error::OutOfResources)
 }
 
 /// A RAM disk, for tests and fuzzing: sectors of a vector, failing on request.
@@ -423,6 +412,7 @@ pub struct RamDisk {
 }
 
 impl RamDisk {
+    #[expect(clippy::disallowed_macros, reason = "tests and fuzzing only")]
     pub fn new(sectors: usize) -> Self {
         Self {
             bytes: vec![0; sectors * SECTOR as usize],

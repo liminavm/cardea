@@ -15,7 +15,8 @@
 #![expect(
     clippy::disallowed_macros,
     clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
+    reason = "the boot manager runs between images, never inside an image's call: without \
+              memory here the boot cannot go on"
 )]
 #![no_std]
 
@@ -149,16 +150,27 @@ pub fn expand(path: &[u8], block_devices: &[Vec<u8>], file_systems: &[Vec<u8>]) 
                     .and_then(|n| HardDrive::parse(&n))
                     .is_some_and(|h| h.identity() == want)
             })
-            .map(|d| DevicePath::new().append(d).append(rest))
+            .filter_map(|d| {
+                DevicePath::new()
+                    .and_then(|p| p.append(d)?.append(rest))
+                    .ok()
+            })
             .collect();
     }
     if first.is(TYPE_MEDIA, MEDIA_FILEPATH) {
         return file_systems
             .iter()
-            .map(|fs| DevicePath::new().append(fs).append(path))
+            .filter_map(|fs| {
+                DevicePath::new()
+                    .and_then(|p| p.append(fs)?.append(path))
+                    .ok()
+            })
             .collect();
     }
-    alloc::vec![DevicePath::new().append(path)]
+    DevicePath::new()
+        .and_then(|p| p.append(path))
+        .into_iter()
+        .collect()
 }
 
 /// The default loader on every file system `device` leads to: what a path that names a device
@@ -167,14 +179,16 @@ pub fn device_defaults(device: &[u8], file_systems: &[Vec<u8>]) -> Vec<DevicePat
     file_systems
         .iter()
         .filter(|fs| devpath::prefix_len(device, fs).is_some())
-        .map(|fs| default_loader_on(fs))
+        .filter_map(|fs| default_loader_on(fs))
         .collect()
 }
 
 /// The default loader's path on the file system at `fs`.
-pub fn default_loader_on(fs: &[u8]) -> DevicePath {
+pub fn default_loader_on(fs: &[u8]) -> Option<DevicePath> {
     let name: Vec<u16> = DEFAULT_LOADER.encode_utf16().collect();
-    DevicePath::new().append(fs).file(&name)
+    DevicePath::new()
+        .and_then(|p| p.append(fs)?.file(&name))
+        .ok()
 }
 
 /// The paths to try for an option, in order: each expansion, or the default loaders of the
@@ -243,7 +257,9 @@ pub fn run(p: &mut impl Platform) {
         try_option(p, n);
     }
     for fs in p.file_systems() {
-        if p.launch(&default_loader_on(&fs), &[], "the default loader") {
+        if let Some(path) = default_loader_on(&fs)
+            && p.launch(&path, &[], "the default loader")
+        {
             break;
         }
     }

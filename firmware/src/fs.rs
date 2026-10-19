@@ -4,16 +4,11 @@
 //! Simple file systems: FAT volumes on block devices, as EFI_SIMPLE_FILE_SYSTEM_PROTOCOL and
 //! EFI_FILE_PROTOCOL (UEFI 2.10 §13.4, §13.5), with cardea-fat.
 
-#![expect(
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
+use cardea_fallible::{OutOfMemory, TryVec, try_collect, try_vec};
 use cardea_fat::{self as fat, Clock, File, FileSystem, MountOptions, OpenMode, Timestamp};
 use r_efi::efi::{self, Guid, Handle, Status};
 use r_efi::protocols::{file, simple_file_system as sfs};
@@ -21,7 +16,7 @@ use r_efi::protocols::{file, simple_file_system as sfs};
 use crate::abi::{self, InOut, Out};
 use crate::efi::handles;
 use crate::sync::Global;
-use crate::{block, runtime};
+use crate::{block, mem, runtime};
 use cardea_blockdev::Key;
 
 /// A block device as cardea-fat sees it.
@@ -122,8 +117,14 @@ pub enum Error {
     NoFileSystem,
     /// The path names a directory where a file is wanted.
     NotAFile,
-    /// A file's size the allocator could not reserve.
+    /// No memory for what the call needs (`EFI_OUT_OF_RESOURCES`).
     OutOfResources,
+}
+
+impl From<OutOfMemory> for Error {
+    fn from(_: OutOfMemory) -> Error {
+        Error::OutOfResources
+    }
 }
 
 impl From<fat::Error> for Error {
@@ -169,30 +170,37 @@ pub fn probe(dev: Key) {
         return;
     };
     let mut handle = block::DEVICES.with(|d| d.payload(dev).handle);
+    // Everything is reserved before the volume is recorded, so a volume never lacks its
+    // interface.
     if FILE_SYSTEMS.with(|f| f.try_reserve(1)).is_err() {
         return;
     }
-    let vol = VOLUMES.with(|v| {
-        v.push(Volume { fs, handle });
-        v.len() - 1
-    });
-    // Leaked: a volume's interface lives for the boot.
-    let s = Box::into_raw(Box::new(sfs::Protocol {
+    let Ok(s) = mem::try_box(sfs::Protocol {
         revision: sfs::REVISION,
         open_volume,
-    }));
-    FILE_SYSTEMS.with(|f| f.push((s.addr(), vol)));
+    }) else {
+        return;
+    };
+    let Some(vol) = VOLUMES.with(|v| v.try_push(Volume { fs, handle }).ok().map(|()| v.len() - 1))
+    else {
+        return;
+    };
+    // Leaked: a volume's interface lives for the boot.
+    let s = Box::into_raw(s);
+    // Reserved above.
+    let _ = FILE_SYSTEMS.with(|f| f.try_push((s.addr(), vol)));
     let _ = handles::install_many(&mut handle, &[(sfs::PROTOCOL_GUID, s as *mut c_void)]);
     crate::debug!("cardea: FAT volume on device {dev:?}");
 }
 
 /// A protocol for `f`, recorded as open; None, with `f` closed, when the heap cannot record it.
 fn new_handle(vol: usize, f: File) -> Option<*mut file::Protocol> {
+    let close_file = |f| VOLUMES.with(|v| v.get_mut(vol).map(|v| v.fs.close(f)));
     if OPEN.with(|o| o.try_reserve(1)).is_err() {
-        VOLUMES.with(|v| v.get_mut(vol).map(|v| v.fs.close(f)));
+        close_file(f);
         return None;
     }
-    let p = Box::into_raw(Box::new(FileHandle {
+    let h = mem::try_box(FileHandle {
         proto: file::Protocol {
             revision: file::REVISION,
             open,
@@ -211,9 +219,16 @@ fn new_handle(vol: usize, f: File) -> Option<*mut file::Protocol> {
             flush_ex,
         },
         vol,
-        file: Some(f),
-    }));
-    OPEN.with(|o| o.push(p.addr()));
+        file: None,
+    });
+    let Ok(mut h) = h else {
+        close_file(f);
+        return None;
+    };
+    h.file = Some(f);
+    let p = Box::into_raw(h);
+    // Reserved above.
+    let _ = OPEN.with(|o| o.try_push(p.addr()));
     Some(p as *mut file::Protocol)
 }
 
@@ -364,9 +379,9 @@ fn get_time(b: &[u8]) -> Timestamp {
     }
 }
 
-fn file_info_bytes(i: &cardea_fat::FileInfo) -> Vec<u8> {
+fn file_info_bytes(i: &cardea_fat::FileInfo) -> Result<Vec<u8>, OutOfMemory> {
     let size = FILE_INFO_SIZE + 2 * (i.name.len() + 1);
-    let mut b = vec![0u8; size];
+    let mut b = try_vec(0u8, size)?;
     b[0..8].copy_from_slice(&(size as u64).to_le_bytes());
     b[8..16].copy_from_slice(&i.size.to_le_bytes());
     b[16..24].copy_from_slice(&i.physical_size.to_le_bytes());
@@ -377,7 +392,7 @@ fn file_info_bytes(i: &cardea_fat::FileInfo) -> Vec<u8> {
     for (k, c) in i.name.iter().enumerate() {
         b[80 + 2 * k..82 + 2 * k].copy_from_slice(&c.to_le_bytes());
     }
-    b
+    Ok(b)
 }
 
 /// What a Read hands back: the bytes it read, or the size of the directory entry a buffer was
@@ -405,7 +420,7 @@ unsafe extern "efiapi" fn read(
             let Some(next) = fs.peek_dir(f)? else {
                 return Ok(ReadOut::Done(0));
             };
-            let bytes = file_info_bytes(&next);
+            let bytes = file_info_bytes(&next)?;
             if bytes.len() > want {
                 return Ok(ReadOut::TooSmall(bytes.len()));
             }
@@ -521,12 +536,12 @@ unsafe extern "efiapi" fn get_info(
     };
     let r = with_file(this, |fs, f| -> Result<Vec<u8>, Error> {
         if kind == file::INFO_ID {
-            return Ok(file_info_bytes(&fs.info(f)?));
+            return Ok(file_info_bytes(&fs.info(f)?)?);
         }
         if kind == file::SYSTEM_INFO_ID {
             let v = fs.volume_info()?;
             let len = SYSTEM_INFO_SIZE + 2 * (v.label.len() + 1);
-            let mut b = vec![0u8; len];
+            let mut b = try_vec(0u8, len)?;
             b[0..8].copy_from_slice(&(len as u64).to_le_bytes());
             b[8] = v.read_only as u8;
             b[16..24].copy_from_slice(&v.volume_size.to_le_bytes());
@@ -539,7 +554,7 @@ unsafe extern "efiapi" fn get_info(
         }
         if kind == file::SYSTEM_VOLUME_LABEL_ID {
             let l = fs.volume_label()?;
-            let mut b = vec![0u8; 2 * (l.len() + 1)];
+            let mut b = try_vec(0u8, 2 * (l.len() + 1))?;
             for (k, c) in l.iter().enumerate() {
                 b[2 * k..2 * k + 2].copy_from_slice(&c.to_le_bytes());
             }
@@ -604,13 +619,14 @@ fn time_update(b: &[u8]) -> Result<Option<Timestamp>, Error> {
     }
 }
 
-fn units(b: &[u8]) -> Vec<u16> {
-    b.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .take_while(|&c| c != 0)
-        .collect()
+fn units(b: &[u8]) -> Result<Vec<u16>, OutOfMemory> {
+    try_collect(
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&c| c != 0),
+    )
 }
 
 unsafe extern "efiapi" fn set_info(
@@ -643,7 +659,7 @@ unsafe extern "efiapi" fn set_info(
                 time_update(&b[40..56])?,
                 time_update(&b[56..72])?,
             );
-            let name = units(&b[FILE_INFO_SIZE..]);
+            let name = units(&b[FILE_INFO_SIZE..])?;
             if !name.is_empty() && name != cur.name {
                 fs.rename(f, &name)?;
             }
@@ -665,10 +681,10 @@ unsafe extern "efiapi" fn set_info(
             if size < SYSTEM_INFO_SIZE + 2 || info_size(b) > size as u64 {
                 return Err(Error::BadBufferSize);
             }
-            return Ok(fs.set_volume_label(&units(&b[SYSTEM_INFO_SIZE..]))?);
+            return Ok(fs.set_volume_label(&units(&b[SYSTEM_INFO_SIZE..])?)?);
         }
         if kind == file::SYSTEM_VOLUME_LABEL_ID {
-            return Ok(fs.set_volume_label(&units(b))?);
+            return Ok(fs.set_volume_label(&units(b)?)?);
         }
         Err(Error::UnknownInfoType)
     });
@@ -731,10 +747,7 @@ pub fn read_file(device: Handle, path: &[u16]) -> Result<Vec<u8>, Error> {
                     // The size is the directory entry's word, from a hostile disk: ask the
                     // allocator rather than panic on its answer.
                     let size = info.size as usize;
-                    let mut data = Vec::new();
-                    data.try_reserve_exact(size)
-                        .map_err(|_| Error::OutOfResources)?;
-                    data.resize(size, 0);
+                    let mut data = try_vec(0u8, size)?;
                     let mut done = 0;
                     while done < data.len() {
                         let n = vol.fs.read(&mut f, &mut data[done..])?;

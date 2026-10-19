@@ -13,10 +13,6 @@
 //! translated (`runtime.rs`); failures are the store's [`Error`], which `runtime.rs` answers as
 //! a status.
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "allocates infallibly: still to be made fallible or marked boot-time"
-)]
 pub use cardea_varstore::Status as Error;
 use cardea_varstore::{HeaderFormat, Phase, Stores, VarStore, VariableInfo, Volatility};
 use r_efi::efi::{self, Guid};
@@ -162,7 +158,8 @@ fn units(name: &str, out: &mut [u16; 64]) -> Option<usize> {
     Some(n)
 }
 
-/// A variable's data, for the firmware itself (boot services only).
+/// A variable's data, for the firmware itself (boot services only); None also without the
+/// memory for the copy.
 pub fn read(name: &str, guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
     let mut buf = [0u16; 64];
     let n = units(name, &mut buf)?;
@@ -172,7 +169,7 @@ pub fn read(name: &str, guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
             .as_ref()?
             .variable(&buf[..n], &g, Phase::BootServices)
             .ok()?;
-        Some(v.data.to_vec())
+        cardea_fallible::try_to_vec(v.data).ok()
     })
 }
 

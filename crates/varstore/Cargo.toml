@@ -8,11 +8,15 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cardea-fallible = { workspace = true, optional = true }
 cardea-devpath.workspace = true
+
+[dev-dependencies]
+cardea-fallible.workspace = true
 
 [features]
 # Allocating helpers (building load options); the store itself never allocates.
-alloc = []
+alloc = ["dep:cardea-fallible"]
 
 [lints]
 workspace = true

@@ -29,6 +29,7 @@ name = "cardea-blockdev"
 version = "0.1.0"
 dependencies = [
  "cardea-bounds",
+ "cardea-fallible",
 ]
 
 [[package]]
@@ -46,6 +47,9 @@ version = "0.1.0"
 [[package]]
 name = "cardea-devpath"
 version = "0.1.0"
+dependencies = [
+ "cardea-fallible",
+]
 
 [[package]]
 name = "cardea-fallible"
@@ -103,6 +107,7 @@ dependencies = [
 name = "cardea-handles"
 version = "0.1.0"
 dependencies = [
+ "cardea-fallible",
  "r-efi 7.1.0",
 ]
 
