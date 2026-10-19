@@ -573,6 +573,9 @@ pub fn shutdown() {
     GPU.with(|g| {
         if let Some(g) = g.take() {
             g.queue.shutdown();
+            // Freeing them would change the memory map inside an ExitBootServices
+            // notification; they are boot-services data, which the OS takes back anyway.
+            g.fb.map(mem::Pages::leak);
         }
     });
 }
