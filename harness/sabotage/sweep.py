@@ -37,6 +37,37 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a block read may run past its device',
+        'crates/blockdev/src/lib.rs',
+        '        range::blocks(lba, buf.len() as u64, m.block_size, m.last_block)?;\n'
+        '        let (disk, lba) = self.resolve(k, lba)?;\n',
+        '        let (disk, lba) = self.resolve(k, lba)?;\n',
+        'hostile:a_scribbled_last_block_does_not_extend_the_device',
+    ),
+    (
+        'a block write to read-only media may reach the device',
+        'crates/blockdev/src/lib.rs',
+        '        range::blocks(lba, buf.len() as u64, m.block_size, m.last_block)?;\n'
+        '        if m.read_only {\n            return Err(Error::WriteProtected);\n        }\n',
+        '        range::blocks(lba, buf.len() as u64, m.block_size, m.last_block)?;\n',
+        'hostile:a_scribbled_read_only_flag_does_not_unprotect',
+    ),
+    (
+        'a byte read may ignore its offset within the block',
+        'crates/blockdev/src/lib.rs',
+        '        while pos < end {\n'
+        '            let (lba, within) = (pos / bs, (pos % bs) as usize);\n'
+        '            if within == 0 && end - pos >= bs {\n'
+        '                let whole = ((end - pos) / bs * bs) as usize;\n'
+        '                self.read(',
+        '        while pos < end {\n'
+        '            let (lba, within) = (pos / bs, 0usize);\n'
+        '            if within == 0 && end - pos >= bs {\n'
+        '                let whole = ((end - pos) / bs * bs) as usize;\n'
+        '                self.read(',
+        'hostile:a_scribbled_block_size_changes_nothing',
+    ),
+    (
         'an unknown BlockIo This may name a device',
         'firmware/src/block.rs',
         '    DEVICES.with(|d| d.by_interface(this.addr()))\n',

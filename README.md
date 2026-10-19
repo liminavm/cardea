@@ -17,6 +17,7 @@ boot manager → OS loader → runtime services.
 | `crates/pe` | PE/COFF image loading and Authenticode digests |
 | `crates/varstore` | The UEFI variable store, in edk2's authenticated-variable format, and the volatile/non-volatile pair the services keep |
 | `crates/devpath` | Device paths: walking, matching and building them |
+| `crates/blockdev` | The block device table: disks and partitions, their media, IO through the partition chain, the interfaces handed out |
 | `crates/bootmgr` | The boot manager's policy: BootNext, BootOrder, short-form expansion, default loaders |
 | `crates/handles` | The handle and protocol database, and events, timers and TPLs |
 | `crates/tpm` | TPM 2.0 over TIS, and the TCG crypto-agile event log |

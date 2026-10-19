@@ -401,12 +401,18 @@ fn a_scribbled_block_size_changes_nothing() -> Result<(), &'static str> {
     let (bio, dio) = boot_block_io()?;
     // SAFETY: the firmware's BlockIo and its media.
     let m = unsafe { *(*bio).media };
-    let mut want = 0u8;
-    // SAFETY: the firmware's ReadDisk, one byte.
-    let s = unsafe { ((*dio).read_disk)(dio, m.media_id, 3, 1, (&mut want as *mut u8).cast()) };
-    if s != Status::SUCCESS {
-        return Err("a one-byte ReadDisk failed");
+    // The reference is the device's own block, through BlockIo, not through the path under test.
+    let mut block = [0u8; 4096];
+    let bs = m.block_size as usize;
+    if bs < 4 || bs > block.len() {
+        return Err("a block size this case does not handle");
     }
+    // SAFETY: the firmware's ReadBlocks, block 0 into `bs` bytes of `block`.
+    let s = unsafe { ((*bio).read_blocks)(bio, m.media_id, 0, bs, block.as_mut_ptr().cast()) };
+    if s != Status::SUCCESS {
+        return Err("reading block 0 failed");
+    }
+    let want = block[3];
     let mut got = [0xaau8; 3];
     let s = with_scribbled_media(
         bio,
