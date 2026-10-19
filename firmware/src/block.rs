@@ -5,7 +5,8 @@
 
 #![expect(
     clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
+    reason = "a partition's parent and a DiskIo's device are raw pointers until devices have \
+              one owner"
 )]
 
 use alloc::boxed::Box;
@@ -18,6 +19,7 @@ use core::ptr::null_mut;
 use r_efi::efi::{self, Boolean, Handle, Status};
 use r_efi::protocols::{block_io, device_path as dp, disk_io};
 
+use crate::abi;
 use crate::efi::devpath::DevicePath;
 use crate::efi::handles;
 use crate::sync::Global;
@@ -58,6 +60,12 @@ pub static DEVICES: Global<Vec<*mut BlockDevice>> = Global::new(Vec::new());
 
 #[derive(Debug)]
 pub struct IoError;
+
+impl From<IoError> for Status {
+    fn from(_: IoError) -> Status {
+        Status::DEVICE_ERROR
+    }
+}
 
 impl BlockDevice {
     pub fn block_size(&self) -> u32 {
@@ -206,10 +214,12 @@ impl BlockDevice {
     }
 }
 
+/// The device behind a caller's BlockIo `This`, or None when it is null or misaligned.
 fn this<'a>(p: *mut block_io::Protocol) -> Option<&'a mut BlockDevice> {
-    // SAFETY: non-null; the caller's word that it is a protocol this driver installed, which
-    // is the first field of a `BlockDevice`.
-    (!p.is_null()).then(|| unsafe { &mut *(p as *mut BlockDevice) })
+    let p = p.cast::<BlockDevice>();
+    // SAFETY: non-null and aligned; the caller's word that it is a protocol this driver
+    // installed (abi contract), which is the first field of a `BlockDevice`.
+    (!p.is_null() && p.is_aligned()).then(|| unsafe { &mut *p })
 }
 
 /// A refused range as the protocol reports it.
@@ -246,12 +256,11 @@ unsafe extern "efiapi" fn read_blocks(
     if let Err(r) = range::blocks(lba, size as u64, d.block_size(), d.media.last_block) {
         return refused(r);
     }
-    // SAFETY: non-null; the caller's word for `size` bytes.
-    let b = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, size) };
-    match d.read(lba, b) {
-        Ok(()) => Status::SUCCESS,
-        Err(_) => Status::DEVICE_ERROR,
-    }
+    // SAFETY: the caller's `size`-byte buffer (abi contract).
+    let Some(b) = (unsafe { abi::slice_mut(buf as *mut u8, size) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    abi::status(d.read(lba, b))
 }
 
 unsafe extern "efiapi" fn write_blocks(
@@ -281,24 +290,30 @@ unsafe extern "efiapi" fn write_blocks(
     if d.media.read_only {
         return Status::WRITE_PROTECTED;
     }
-    // SAFETY: non-null; the caller's word for `size` bytes.
-    let b = unsafe { core::slice::from_raw_parts(buf as *const u8, size) };
-    match d.write(lba, b) {
-        Ok(()) => Status::SUCCESS,
-        Err(_) => Status::DEVICE_ERROR,
-    }
+    // SAFETY: the caller's `size`-byte buffer (abi contract).
+    let Some(b) = (unsafe { abi::slice(buf as *const u8, size) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    abi::status(d.write(lba, b))
 }
 
 unsafe extern "efiapi" fn flush_blocks(this_: *mut block_io::Protocol) -> Status {
-    match this(this_).map(|d| d.flush()) {
-        Some(Ok(())) => Status::SUCCESS,
-        Some(Err(_)) => Status::DEVICE_ERROR,
+    match this(this_) {
+        Some(d) => abi::status(d.flush()),
         None => Status::INVALID_PARAMETER,
     }
 }
 
+/// The device behind a caller's DiskIo `This`, or None when it is null or misaligned.
 fn disk_this<'a>(p: *mut disk_io::Protocol) -> Option<&'a mut BlockDevice> {
-    (!p.is_null()).then(|| unsafe { &mut *(*(p as *mut DiskIo)).block })
+    let p = p.cast::<DiskIo>();
+    if p.is_null() || !p.is_aligned() {
+        return None;
+    }
+    // SAFETY: non-null and aligned; the caller's word that it is a protocol this driver
+    // installed (abi contract), which is the first field of a `DiskIo`.
+    let block = unsafe { (*p).block };
+    Some(unsafe { &mut *block })
 }
 
 unsafe extern "efiapi" fn read_disk(
@@ -320,11 +335,11 @@ unsafe extern "efiapi" fn read_disk(
     if buf.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    let b = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, size) };
-    match d.read_bytes(offset, b) {
-        Ok(()) => Status::SUCCESS,
-        Err(_) => Status::DEVICE_ERROR,
-    }
+    // SAFETY: the caller's `size`-byte buffer (abi contract).
+    let Some(b) = (unsafe { abi::slice_mut(buf as *mut u8, size) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    abi::status(d.read_bytes(offset, b))
 }
 
 unsafe extern "efiapi" fn write_disk(
@@ -349,11 +364,11 @@ unsafe extern "efiapi" fn write_disk(
     if buf.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    let b = unsafe { core::slice::from_raw_parts(buf as *const u8, size) };
-    match d.write_bytes(offset, b) {
-        Ok(()) => Status::SUCCESS,
-        Err(_) => Status::DEVICE_ERROR,
-    }
+    // SAFETY: the caller's `size`-byte buffer (abi contract).
+    let Some(b) = (unsafe { abi::slice(buf as *const u8, size) }) else {
+        return Status::INVALID_PARAMETER;
+    };
+    abi::status(d.write_bytes(offset, b))
 }
 
 /// Create a BlockIo + DiskIo + DevicePath handle for a device or partition and record it.
