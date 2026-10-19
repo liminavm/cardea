@@ -283,6 +283,11 @@ impl Partition {
         self.num_blocks.get()
     }
 
+    /// [`num_blocks`](Self::num_blocks), as the type that says it is never zero.
+    pub fn blocks(&self) -> NonZeroU64 {
+        self.num_blocks
+    }
+
     /// The last LBA of the partition (inclusive).
     pub fn end_lba(&self) -> u64 {
         // Checked by `new`.

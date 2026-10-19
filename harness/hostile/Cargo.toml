@@ -1,0 +1,19 @@
+[package]
+name = "cardea-hostile"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A UEFI application, built only for aarch64-unknown-uefi by run.sh: not part of the firmware's
+# workspace.
+[workspace]
+
+[dependencies]
+r-efi = "7.1.0"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+// Copyright © 2026 Gustavo Noronha Silva
+
+//! The hostile loader: a UEFI application that calls the firmware's services the way a buggy or
+//! malicious image may, and reports on the console what came back. Each case prints
+//! `hostile: PASS <name>` or `hostile: FAIL <name>: <why>`; the run ends with
+//! `hostile: done, <n> failed` and a shutdown. A firmware that panics or hangs never prints the
+//! last line, which `run.sh` counts as a failure.
+//!
+//! It boots from a read-only disk (`run.sh`), so it may also probe write protection.
+
+#![no_std]
+#![no_main]
+
+use core::ffi::c_void;
+use core::fmt::{self, Write};
+use core::ptr::{null, null_mut};
+
+use r_efi::efi::{self, Guid, Handle, Status, SystemTable};
+use r_efi::protocols::{
+    disk_io, file, loaded_image, simple_file_system as sfs, simple_text_input_ex as stix,
+    simple_text_output as sto,
+};
+
+static mut ST: *mut SystemTable = null_mut();
+static mut IMAGE: Handle = null_mut();
+
+fn st() -> &'static SystemTable {
+    // SAFETY: set once at entry from the firmware's system table, which outlives the app.
+    unsafe { &*ST }
+}
+
+fn bs() -> &'static efi::BootServices {
+    // SAFETY: the system table's boot services, valid until ExitBootServices, which the app
+    // never calls.
+    unsafe { &*st().boot_services }
+}
+
+/// Console output, through the firmware's ConOut (which also reaches the serial line).
+struct Con;
+
+impl Write for Con {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let mut buf = [0u16; 128];
+        let mut n = 0;
+        for c in s.encode_utf16().chain("\0".encode_utf16()) {
+            if c == b'\n' as u16 {
+                buf[n] = b'\r' as u16;
+                n += 1;
+            }
+            buf[n] = c;
+            n += 1;
+            if n >= buf.len() - 2 || c == 0 {
+                buf[n] = 0;
+                let out = st().con_out;
+                // SAFETY: the firmware's ConOut and a NUL-terminated buffer.
+                unsafe { ((*out).output_string)(out, buf.as_mut_ptr()) };
+                n = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! say {
+    ($($a:tt)*) => {{ let _ = writeln!(Con, $($a)*); }};
+}
+
+fn protocol<T>(h: Handle, guid: &Guid) -> Option<*mut T> {
+    let mut p: *mut c_void = null_mut();
+    // SAFETY: HandleProtocol with a valid out-parameter.
+    let s = unsafe { (bs().handle_protocol)(h, guid as *const Guid as *mut Guid, &mut p) };
+    (s == Status::SUCCESS && !p.is_null()).then_some(p as *mut T)
+}
+
+/// The device the app was loaded from.
+fn device() -> Option<Handle> {
+    // SAFETY: IMAGE is the app's own handle.
+    let li = protocol::<loaded_image::Protocol>(unsafe { IMAGE }, &loaded_image::PROTOCOL_GUID)?;
+    // SAFETY: the firmware's loaded-image protocol for this app.
+    Some(unsafe { (*li).device_handle })
+}
+
+fn utf16<const N: usize>(s: &str) -> [u16; N] {
+    let mut out = [0u16; N];
+    for (o, c) in out.iter_mut().zip(s.encode_utf16()) {
+        *o = c;
+    }
+    out
+}
+
+type Case = fn() -> Result<(), &'static str>;
+
+/// Open `\EFI\BOOT\BOOTAA64.EFI` (this app) from `root`.
+fn open_self(root: *mut file::Protocol) -> Result<*mut file::Protocol, &'static str> {
+    let mut name = utf16::<32>("\\EFI\\BOOT\\BOOTAA64.EFI");
+    let mut f: *mut file::Protocol = null_mut();
+    // SAFETY: an open directory, a NUL-terminated name and an out-parameter.
+    let s = unsafe { ((*root).open)(root, &mut f, name.as_mut_ptr(), file::MODE_READ, 0) };
+    if s != Status::SUCCESS {
+        return Err("Open failed");
+    }
+    Ok(f)
+}
+
+fn read_two(f: *mut file::Protocol) -> Status {
+    let mut buf = [0u8; 2];
+    let mut size = buf.len();
+    // SAFETY: the firmware's file protocol and a buffer of `size` bytes.
+    unsafe { ((*f).read)(f, &mut size, buf.as_mut_ptr().cast()) }
+}
+
+/// A file that was closed is no longer a file: closing it again must not reach the file it
+/// was, which another open handle may still hold, nor may reading through it succeed.
+fn a_closed_file_reaches_nothing() -> Result<(), &'static str> {
+    let dev = device().ok_or("no boot device")?;
+    let fs = protocol::<sfs::Protocol>(dev, &sfs::PROTOCOL_GUID).ok_or("no file system")?;
+    let mut root: *mut file::Protocol = null_mut();
+    // SAFETY: the firmware's file system protocol and an out-parameter.
+    if unsafe { ((*fs).open_volume)(fs, &mut root) } != Status::SUCCESS {
+        return Err("OpenVolume failed");
+    }
+    let a = open_self(root)?;
+    let b = open_self(root)?;
+    // The handle's functions, kept before Close: the image's copy of a table it was given.
+    // SAFETY: the open file's protocol.
+    let (read, close) = unsafe { ((*a).read, (*a).close) };
+    // SAFETY: an open file, then deliberately the same one again: the case under test.
+    unsafe {
+        close(a);
+        close(a);
+    }
+    let mut buf = [0u8; 2];
+    let mut size = buf.len();
+    // SAFETY: deliberately the closed file.
+    let stale = unsafe { read(a, &mut size, buf.as_mut_ptr().cast()) };
+    let other = read_two(b);
+    // SAFETY: the second file and the root directory, still open.
+    unsafe {
+        ((*b).close)(b);
+        ((*root).close)(root);
+    }
+    if other != Status::SUCCESS {
+        return Err("closing one handle twice broke another handle on the same file");
+    }
+    if stale == Status::SUCCESS {
+        return Err("Read through a closed file succeeded");
+    }
+    Ok(())
+}
+
+type RegisterKeyNotify = unsafe extern "efiapi" fn(
+    *mut stix::Protocol,
+    *mut stix::KeyData,
+    Option<stix::KeyNotifyFunction>,
+    *mut *mut c_void,
+) -> Status;
+
+unsafe extern "efiapi" fn ignore_key(_: *mut stix::KeyData) -> Status {
+    Status::SUCCESS
+}
+
+/// RegisterKeyNotify needs a key to watch and a function to call, and UnregisterKeyNotify only
+/// takes what it handed out (UEFI 2.10 §12.2.5, §12.2.6).
+fn register_key_notify_needs_a_key_and_a_function() -> Result<(), &'static str> {
+    let stix = protocol::<stix::Protocol>(st().console_in_handle, &stix::PROTOCOL_GUID)
+        .ok_or("no SimpleTextInputEx on ConIn")?;
+    // SAFETY: the protocol's own function, called with the C signature, whose function
+    // argument is a nullable pointer.
+    let register: RegisterKeyNotify = unsafe { core::mem::transmute((*stix).register_key_notify) };
+    let mut key = stix::KeyData::default();
+    let mut handle: *mut c_void = null_mut();
+    // SAFETY: as above.
+    let s = unsafe { register(stix, null_mut(), Some(ignore_key), &mut handle) };
+    if s != Status::INVALID_PARAMETER {
+        return Err("a null KeyData was accepted");
+    }
+    // SAFETY: as above.
+    let s = unsafe { register(stix, &mut key, None, &mut handle) };
+    if s != Status::INVALID_PARAMETER {
+        return Err("a null notification function was accepted");
+    }
+    // SAFETY: as above, a well-formed registration, then its removal.
+    let s = unsafe { register(stix, &mut key, Some(ignore_key), &mut handle) };
+    if s != Status::SUCCESS {
+        return Err("a well-formed registration was refused");
+    }
+    // SAFETY: the registration just made, removed once, then again.
+    let first = unsafe { ((*stix).unregister_key_notify)(stix, handle) };
+    // SAFETY: as above.
+    let second = unsafe { ((*stix).unregister_key_notify)(stix, handle) };
+    if first != Status::SUCCESS {
+        return Err("a registration could not be removed");
+    }
+    if second != Status::INVALID_PARAMETER {
+        return Err("a registration was removed twice");
+    }
+    // SAFETY: a handle RegisterKeyNotify never gave out.
+    let bogus = unsafe { ((*stix).unregister_key_notify)(stix, 0x5a5a0 as *mut c_void) };
+    if bogus != Status::INVALID_PARAMETER {
+        return Err("an unknown registration was removed");
+    }
+    Ok(())
+}
+
+/// `ConOut->Mode` is the image's to read and, being plain memory, to scribble on: a mode number
+/// past the table must not bring the firmware down.
+fn a_scribbled_console_mode_is_survived() -> Result<(), &'static str> {
+    let out = st().con_out;
+    // SAFETY: the firmware's ConOut and its mode structure.
+    let mode = unsafe { (*out).mode };
+    // SAFETY: as above.
+    let saved = unsafe { (*mode).mode };
+    // SAFETY: deliberately a mode number the firmware never gave out.
+    unsafe { (*mode).mode = 1000 };
+    let mut s = utf16::<4>("x");
+    // SAFETY: the firmware's ConOut and a NUL-terminated string.
+    unsafe { ((*out).output_string)(out, s.as_mut_ptr()) };
+    // SAFETY: as above.
+    unsafe { ((*out).set_cursor_position)(out, 0, 0) };
+    // SAFETY: restoring what was there.
+    unsafe { (*mode).mode = saved };
+    // Reaching here is the test.
+    let _ = sto::PROTOCOL_GUID;
+    Ok(())
+}
+
+/// A write of nothing succeeds even on read-only media, as edk2's DiskIo answers it; a write of
+/// something is refused for the protection, unless it is out of range.
+fn an_empty_disk_write_succeeds_on_read_only_media() -> Result<(), &'static str> {
+    let dev = device().ok_or("no boot device")?;
+    let dio = protocol::<disk_io::Protocol>(dev, &disk_io::PROTOCOL_GUID).ok_or("no DiskIo")?;
+    let bio = protocol::<r_efi::protocols::block_io::Protocol>(
+        dev,
+        &r_efi::protocols::block_io::PROTOCOL_GUID,
+    )
+    .ok_or("no BlockIo")?;
+    // SAFETY: the firmware's BlockIo and its media.
+    let (media_id, read_only) = unsafe { ((*(*bio).media).media_id, (*(*bio).media).read_only) };
+    if !read_only {
+        return Err("run.sh gives a read-only disk; this one is writable");
+    }
+    let mut byte = 0u8;
+    // SAFETY: the firmware's DiskIo; a zero-byte write.
+    let s = unsafe { ((*dio).write_disk)(dio, media_id, 0, 0, (&mut byte as *mut u8).cast()) };
+    if s != Status::SUCCESS {
+        return Err("an empty WriteDisk on read-only media was refused");
+    }
+    // SAFETY: as above; a one-byte write.
+    let s = unsafe { ((*dio).write_disk)(dio, media_id, 0, 1, (&mut byte as *mut u8).cast()) };
+    if s != Status::WRITE_PROTECTED {
+        return Err("a WriteDisk on read-only media was not refused for the protection");
+    }
+    // Past the end, a write is refused for its range before the protection, and a read is
+    // refused for its range rather than failing as a device error.
+    // SAFETY: the firmware's BlockIo and its media.
+    let (last, bs) = unsafe { ((*(*bio).media).last_block, (*(*bio).media).block_size) };
+    let end = (last + 1) * u64::from(bs);
+    // SAFETY: the firmware's DiskIo; a write starting at the end of the media.
+    let s = unsafe { ((*dio).write_disk)(dio, media_id, end, 1, (&mut byte as *mut u8).cast()) };
+    if s != Status::INVALID_PARAMETER {
+        return Err("a WriteDisk past the end was not refused for its range");
+    }
+    // SAFETY: as above, a read.
+    let s = unsafe { ((*dio).read_disk)(dio, media_id, end, 1, (&mut byte as *mut u8).cast()) };
+    if s != Status::INVALID_PARAMETER {
+        return Err("a ReadDisk past the end was not refused for its range");
+    }
+    Ok(())
+}
+
+const CASES: &[(&str, Case)] = &[
+    (
+        "a_closed_file_reaches_nothing",
+        a_closed_file_reaches_nothing,
+    ),
+    (
+        "register_key_notify_needs_a_key_and_a_function",
+        register_key_notify_needs_a_key_and_a_function,
+    ),
+    (
+        "an_empty_disk_write_succeeds_on_read_only_media",
+        an_empty_disk_write_succeeds_on_read_only_media,
+    ),
+    // Last: a firmware that dies here leaves the cases before it reported.
+    (
+        "a_scribbled_console_mode_is_survived",
+        a_scribbled_console_mode_is_survived,
+    ),
+];
+
+#[unsafe(no_mangle)]
+pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> Status {
+    // SAFETY: the firmware's arguments, stored once before anything reads them.
+    unsafe {
+        ST = system_table;
+        IMAGE = image;
+    }
+    say!("hostile: start, {} cases", CASES.len());
+    let mut failed = 0;
+    for (name, case) in CASES {
+        match case() {
+            Ok(()) => say!("hostile: PASS {name}"),
+            Err(why) => {
+                failed += 1;
+                say!("hostile: FAIL {name}: {why}");
+            }
+        }
+    }
+    say!("hostile: done, {failed} failed");
+    // SAFETY: the firmware's runtime services; a shutdown does not return.
+    unsafe {
+        ((*st().runtime_services).reset_system)(efi::RESET_SHUTDOWN, Status::SUCCESS, 0, null_mut())
+    };
+    let _ = null::<u8>();
+    Status::SUCCESS
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    say!("hostile: FAIL the app itself panicked: {info}");
+    loop {
+        core::hint::spin_loop();
+    }
+}

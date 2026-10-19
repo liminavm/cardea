@@ -13,6 +13,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 
 use cardea_partition::{BlockRead, MediaNode, Partition, TableKind};
 use r_efi::efi::Handle;
@@ -78,7 +79,7 @@ fn child(p: &Partition) -> Child {
     };
     Child {
         start: p.start_lba(),
-        blocks: p.num_blocks(),
+        blocks: p.blocks(),
         node,
     }
 }
@@ -120,7 +121,7 @@ const MEDIA_CDROM: u8 = 2;
 /// and the device path node that names it.
 pub struct Child {
     pub start: u64,
-    pub blocks: u64,
+    pub blocks: NonZeroU64,
     pub node: DevicePath,
 }
 
@@ -136,7 +137,7 @@ pub fn publish(parent: *mut BlockDevice, child: Child) -> *mut BlockDevice {
         write_caching: false,
         block_size: p.media.block_size,
         io_align: 0,
-        last_block: child.blocks - 1,
+        last_block: child.blocks.get() - 1,
         lowest_aligned_lba: 0,
         logical_blocks_per_physical_block: 1,
         optimal_transfer_length_granularity: 0,

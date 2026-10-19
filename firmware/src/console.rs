@@ -61,6 +61,8 @@ const ESCAPE_GRACE_US: u64 = 50_000;
 
 struct State {
     modes: Vec<(usize, usize)>,
+    /// The output's mode and cursor, as the firmware keeps them.
+    view: View,
     sinks: Vec<Box<dyn TextSink>>,
     keys: VecDeque<stix::KeyData>,
     serial_escape: Vec<u8>,
@@ -70,9 +72,45 @@ struct State {
     toggle_state: u8,
     /// Registrations handed out by RegisterKeyNotify.
     notify_registrations: usize,
+    /// The registrations not yet removed.
+    key_notifies: Vec<usize>,
 }
 
 static STATE: Global<Option<State>> = Global::new(None);
+
+/// The text mode and cursor. The firmware's own: `ConOut->Mode` is a copy written after every
+/// call, which the image may read and, being plain memory, may also scribble on; nothing is
+/// ever read back from it.
+#[derive(Clone, Copy)]
+struct View {
+    /// An index into `State::modes`.
+    mode: usize,
+    /// Inside the mode's columns and rows.
+    col: usize,
+    row: usize,
+    attr: u8,
+    visible: bool,
+}
+
+impl View {
+    const START: View = View {
+        mode: 0,
+        col: 0,
+        row: 0,
+        attr: 0x07,
+        visible: false,
+    };
+
+    fn mirror(&self, m: &mut sto::Mode, modes: usize) {
+        // Each value fits an i32: modes and cells are a display's, far below 2^31.
+        m.max_mode = modes as i32;
+        m.mode = self.mode as i32;
+        m.attribute = i32::from(self.attr);
+        m.cursor_column = self.col as i32;
+        m.cursor_row = self.row as i32;
+        m.cursor_visible = self.visible.into();
+    }
+}
 
 /// The output protocol and its mode, as the OS holds them: one structure, one owner, at an
 /// address the system table keeps.
@@ -116,13 +154,36 @@ static IN_EX: Global<stix::Protocol> = Global::new(stix::Protocol {
     read_key_stroke_ex,
     wait_for_key_ex: null_mut(),
     set_state,
-    register_key_notify,
+    // SAFETY: the same function: r-efi spells the notification argument as a fn pointer, which
+    // cannot be null, where the C prototype's is a pointer an image may pass as NULL;
+    // `Option` of a fn pointer has that pointer's ABI.
+    register_key_notify: unsafe {
+        core::mem::transmute::<RegisterKeyNotify, stix::ProtocolRegisterKeyNotify>(
+            register_key_notify,
+        )
+    },
     unregister_key_notify,
 });
 
-/// Run `f` on the console's state and the mode the OS sees.
-fn with<R>(f: impl FnOnce(&mut State, &mut sto::Mode) -> R) -> Option<R> {
-    STATE.with(|s| s.as_mut().map(|s| OUT.with(|o| f(s, &mut o.mode))))
+/// RegisterKeyNotify as an image may call it: the key data and the function may be null.
+type RegisterKeyNotify = unsafe extern "efiapi" fn(
+    *mut stix::Protocol,
+    *mut stix::KeyData,
+    Option<stix::KeyNotifyFunction>,
+    *mut *mut c_void,
+) -> Status;
+
+/// Run `f` on the console's state and its mode and cursor, then show the OS the result.
+fn with<R>(f: impl FnOnce(&mut State, &mut View) -> R) -> Option<R> {
+    STATE.with(|s| {
+        s.as_mut().map(|s| {
+            let mut v = s.view;
+            let r = f(s, &mut v);
+            s.view = v;
+            OUT.with(|o| v.mirror(&mut o.mode, s.modes.len()));
+            r
+        })
+    })
 }
 
 fn serial_out(bytes: &[u8]) {
@@ -168,12 +229,12 @@ fn serial_attr(attr: u8) {
     serial_out(s.as_bytes());
 }
 
-fn output(s: &mut State, m: &mut sto::Mode, text: &[u16]) {
-    let (cols, rows) = s.modes[m.mode as usize];
-    let attr = m.attribute as u8;
+fn output(s: &mut State, m: &mut View, text: &[u16]) {
+    let (cols, rows) = s.modes[m.mode];
+    let attr = m.attr;
     for &c in text {
-        let mut col = m.cursor_column as usize;
-        let mut row = m.cursor_row as usize;
+        let mut col = m.col;
+        let mut row = m.row;
         serial_char(c);
         match c {
             0x0d => col = 0,
@@ -204,12 +265,11 @@ fn output(s: &mut State, m: &mut sto::Mode, text: &[u16]) {
                 col += 1;
             }
         }
-        m.cursor_column = col as i32;
-        m.cursor_row = row as i32;
+        m.col = col;
+        m.row = row;
     }
-    let visible = m.cursor_visible.into();
     for k in s.sinks.iter_mut() {
-        k.cursor(m.cursor_column as usize, m.cursor_row as usize, visible);
+        k.cursor(m.col, m.row, m.visible);
         k.flush();
     }
 }
@@ -269,7 +329,7 @@ fn select_mode(mode: usize) -> Result<(), Error> {
         if s.modes.get(mode).is_none_or(|&(c, r)| c == 0 || r == 0) {
             return false;
         }
-        m.mode = mode as i32;
+        m.mode = mode;
         for k in s.sinks.iter_mut() {
             k.set_mode(mode);
         }
@@ -284,9 +344,9 @@ unsafe extern "efiapi" fn set_attribute(_this: *mut sto::Protocol, attr: usize) 
         return Status::UNSUPPORTED;
     }
     with(|_, m| {
-        if m.attribute != attr as i32 {
-            m.attribute = attr as i32;
-            serial_attr(attr as u8);
+        if m.attr != attr as u8 {
+            m.attr = attr as u8;
+            serial_attr(m.attr);
         }
     });
     Status::SUCCESS
@@ -300,16 +360,15 @@ unsafe extern "efiapi" fn clear_screen(_this: *mut sto::Protocol) -> Status {
 /// Clear every output to the current background and home the cursor.
 fn clear() {
     with(|s, m| {
-        let attr = m.attribute as u8;
-        serial_attr(attr);
+        serial_attr(m.attr);
         serial_out(b"\x1b[2J\x1b[1;1H");
         for k in s.sinks.iter_mut() {
-            k.clear(attr);
-            k.cursor(0, 0, m.cursor_visible.into());
+            k.clear(m.attr);
+            k.cursor(0, 0, m.visible);
             k.flush();
         }
-        m.cursor_column = 0;
-        m.cursor_row = 0;
+        m.col = 0;
+        m.row = 0;
     });
 }
 
@@ -324,15 +383,15 @@ unsafe extern "efiapi" fn set_cursor_position(
 /// Put the cursor at (`col`, `row`) of the current mode.
 fn move_cursor(col: usize, row: usize) -> Result<(), Error> {
     let ok = with(|s, m| {
-        let (cols, rows) = s.modes[m.mode as usize];
+        let (cols, rows) = s.modes[m.mode];
         if col >= cols || row >= rows {
             return false;
         }
-        m.cursor_column = col as i32;
-        m.cursor_row = row as i32;
+        m.col = col;
+        m.row = row;
         serial_out(alloc::format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
         for k in s.sinks.iter_mut() {
-            k.cursor(col, row, m.cursor_visible.into());
+            k.cursor(col, row, m.visible);
             k.flush();
         }
         true
@@ -343,18 +402,14 @@ fn move_cursor(col: usize, row: usize) -> Result<(), Error> {
 
 unsafe extern "efiapi" fn enable_cursor(_this: *mut sto::Protocol, visible: Boolean) -> Status {
     with(|s, m| {
-        m.cursor_visible = visible;
+        m.visible = visible.into();
         serial_out(if visible.into() {
             b"\x1b[?25h"
         } else {
             b"\x1b[?25l"
         });
         for k in s.sinks.iter_mut() {
-            k.cursor(
-                m.cursor_column as usize,
-                m.cursor_row as usize,
-                visible.into(),
-            );
+            k.cursor(m.col, m.row, m.visible);
             k.flush();
         }
     });
@@ -555,30 +610,48 @@ unsafe extern "efiapi" fn set_state(
 
 unsafe extern "efiapi" fn register_key_notify(
     _this: *mut stix::Protocol,
-    _data: *mut stix::KeyData,
-    _f: stix::KeyNotifyFunction,
+    data: *mut stix::KeyData,
+    f: Option<stix::KeyNotifyFunction>,
     handle: *mut *mut c_void,
 ) -> Status {
-    // Hot keys are an optional nicety no boot loader depends on; accept and never call. The
-    // handle is a counter, unique and non-null, that nothing has to free.
+    // Hot keys are an optional nicety no boot loader depends on: a well-formed registration is
+    // accepted and never called. Its handle is a counter, unique and non-null, that names
+    // nothing in memory.
     // SAFETY: the caller's out-parameter (abi contract).
-    let Some(mut handle) = (unsafe { abi::Out::new(handle) }) else {
+    let (Some(mut handle), false, Some(_)) = (unsafe { abi::Out::new(handle) }, data.is_null(), f)
+    else {
         return Status::INVALID_PARAMETER;
     };
     let n = with(|s, _| {
+        s.key_notifies.try_reserve(1).ok()?;
         s.notify_registrations += 1;
-        s.notify_registrations
+        // Aligned, so it is a valid-looking pointer, and never null.
+        let n = s.notify_registrations << 3;
+        s.key_notifies.push(n);
+        Some(n)
     })
-    .unwrap_or(1);
-    handle.set(n as *mut c_void);
+    .flatten();
+    let Some(n) = n else {
+        return Status::OUT_OF_RESOURCES;
+    };
+    handle.set(core::ptr::without_provenance_mut(n));
     Status::SUCCESS
 }
 
 unsafe extern "efiapi" fn unregister_key_notify(
     _this: *mut stix::Protocol,
-    _handle: *mut c_void,
+    handle: *mut c_void,
 ) -> Status {
-    Status::SUCCESS
+    let removed = with(|s, _| {
+        let i = s.key_notifies.iter().position(|&n| n == handle.addr())?;
+        s.key_notifies.swap_remove(i);
+        Some(())
+    })
+    .flatten();
+    match removed {
+        Some(()) => Status::SUCCESS,
+        None => Status::INVALID_PARAMETER,
+    }
 }
 
 pub fn modifier_state() -> (u32, u8) {
@@ -596,6 +669,7 @@ pub fn set_modifier_state(shift: u32, toggle: u8) {
 pub fn init() {
     STATE.set(Some(State {
         modes: alloc::vec![(80, 25)],
+        view: View::START,
         sinks: Vec::new(),
         keys: VecDeque::new(),
         serial_escape: Vec::new(),
@@ -603,6 +677,7 @@ pub fn init() {
         shift_state: 0,
         toggle_state: 0,
         notify_registrations: 0,
+        key_notifies: Vec::new(),
     }));
     let wait = events::create(
         efi::EVT_NOTIFY_WAIT,
@@ -658,8 +733,9 @@ pub fn remove_sinks() {
     with(|s, m| {
         s.sinks.clear();
         s.modes = alloc::vec![(80, 25)];
-        m.max_mode = 1;
         m.mode = 0;
+        m.col = m.col.min(79);
+        m.row = m.row.min(24);
     });
 }
 
@@ -668,16 +744,15 @@ pub fn remove_sinks() {
 pub fn add_sink(sink: Box<dyn TextSink>) {
     with(|s, m| {
         s.modes = sink.modes();
-        m.max_mode = s.modes.len() as i32;
         s.sinks.push(sink);
         let mode = s.modes.len() - 1;
-        m.mode = mode as i32;
+        m.mode = mode;
         for k in s.sinks.iter_mut() {
             k.set_mode(mode);
-            k.clear(m.attribute as u8);
+            k.clear(m.attr);
             k.flush();
         }
-        m.cursor_column = 0;
-        m.cursor_row = 0;
+        m.col = 0;
+        m.row = 0;
     });
 }

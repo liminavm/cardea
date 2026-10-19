@@ -15,9 +15,13 @@ boot manager → OS loader → runtime services.
 | `crates/fat` | FAT12/16/32 with long names, read and write |
 | `crates/partition` | GPT and MBR partition tables |
 | `crates/pe` | PE/COFF image loading and Authenticode digests |
-| `crates/varstore` | The UEFI variable store, in edk2's authenticated-variable format |
+| `crates/varstore` | The UEFI variable store, in edk2's authenticated-variable format, and the volatile/non-volatile pair the services keep |
+| `crates/devpath` | Device paths: walking, matching and building them |
+| `crates/bootmgr` | The boot manager's policy: BootNext, BootOrder, short-form expansion, default loaders |
+| `crates/handles` | The handle and protocol database, and events, timers and TPLs |
 | `crates/tpm` | TPM 2.0 over TIS, and the TCG crypto-agile event log |
 | `crates/gfx` | Framebuffer text console, font, BMP decoding |
+| `harness/hostile` | A UEFI application that calls the firmware's services as a hostile image would |
 
 The libraries are `no_std` with `alloc` and are tested on the host: `cargo test`.
 

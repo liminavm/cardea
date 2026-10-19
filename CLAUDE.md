@@ -113,9 +113,14 @@ Each property is held by the cheapest checker that can hold it, and every checke
   what it accepts round-trips where the format allows. `cargo check --manifest-path
   fuzz/Cargo.toml --bins` before committing: a target that stopped building fuzzes nothing.
 - Miri — `cargo +nightly miri test` over the crates.
+- `harness/hostile/run.sh` — a UEFI application that calls the firmware's services the way a
+  buggy or malicious image may (stale handles, null arguments, scribbled mode structures,
+  writes to read-only media) and reports each case; it boots on QEMU from a read-only disk. The
+  firmware's ABI boundary is reachable only from an image, so a fix there starts as a failing
+  case here.
 - `harness/sabotage/sweep.py` — breaks each guarded property on purpose and checks its witness
-  (`<package>:<test filter>` or `kani:<package>:<module::proofs::name>`) goes red. A new guard
-  gets an entry; an entry that survives is a hole.
+  (`<package>:<test filter>`, `kani:<package>:<module::proofs::name>` or `hostile:<case>`) goes
+  red. A new guard gets an entry; an entry that survives is a hole.
 - Boots, which only a machine can check: `scripts/qemu-boot.sh <disk> [pattern]` on QEMU's
   `virt` with HVF for quick iteration, and limina's suite with `LIMINA_FIRMWARE` and
   `LIMINA_GOP_FIRMWARE` both pointing at the build.

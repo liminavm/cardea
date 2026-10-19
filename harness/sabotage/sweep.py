@@ -13,8 +13,10 @@ Entries match by substring of their name; with none, every entry runs. Every edi
 string replacement that must match once, and all targets are checked before anything builds, so
 a refactor that moves a target fails loudly instead of quietly testing nothing.
 
-A witness is `<package>:<cargo test filter>`, or `kani:<package>:<harness>` for one Kani proof,
-named as `cargo kani list` names it (`module::proofs::name`). A witness that runs past
+A witness is `<package>:<cargo test filter>`, `kani:<package>:<harness>` for one Kani proof,
+named as `cargo kani list` names it (`module::proofs::name`), or `hostile:<case>` for one case of
+the hostile loader (`harness/hostile`), run on a firmware built with the sabotage; a case the
+run never reaches, because the firmware died first, is caught too. A witness that runs past
 `WITNESS_TIMEOUT` is killed with everything it started and reported as `TIMEOUT`. A witness that
 runs nothing, a filter that matches no test or a harness name Kani does not know, is
 `NO-WITNESS`, never `RED`: both exit non-zero without checking anything.
@@ -34,6 +36,58 @@ WITNESS_TIMEOUT = 1800
 
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
+    (
+        'a closed file handle may still be used',
+        'firmware/src/fs.rs',
+        '    if !OPEN.with(|o| o.contains(&p.addr())) {\n        return None;\n    }\n',
+        '    if p.is_null() {\n        return None;\n    }\n',
+        'hostile:a_closed_file_reaches_nothing',
+    ),
+    (
+        'RegisterKeyNotify may take a null key',
+        'firmware/src/console.rs',
+        '(unsafe { abi::Out::new(handle) }, data.is_null(), f)',
+        '(unsafe { abi::Out::new(handle) }, false, f)',
+        'hostile:register_key_notify_needs_a_key_and_a_function',
+    ),
+    (
+        'RegisterKeyNotify may take a null function',
+        'firmware/src/console.rs',
+        'let (Some(mut handle), false, Some(_)) =',
+        'let (Some(mut handle), false, _) =',
+        'hostile:register_key_notify_needs_a_key_and_a_function',
+    ),
+    (
+        'UnregisterKeyNotify may remove what it never handed out',
+        'firmware/src/console.rs',
+        '        None => Status::INVALID_PARAMETER,\n    }\n}',
+        '        None => Status::SUCCESS,\n    }\n}',
+        'hostile:register_key_notify_needs_a_key_and_a_function',
+    ),
+    (
+        'the console may read its mode back from the image',
+        'firmware/src/console.rs',
+        '            let mut v = s.view;\n',
+        '            let mut v = s.view;\n            OUT.with(|o| v.mode = o.mode.mode as usize);\n',
+        'hostile:a_scribbled_console_mode_is_survived',
+    ),
+    (
+        'an empty WriteDisk may be refused for write protection',
+        'firmware/src/block.rs',
+        '    // write protection.\n    if size == 0 {\n        return Status::SUCCESS;\n    }',
+        '    // write protection.\n    if size == 0 && !d.media.read_only {\n        return Status::SUCCESS;\n    }',
+        'hostile:an_empty_disk_write_succeeds_on_read_only_media',
+    ),
+    (
+        'a ReadDisk past the end may fail as a device error',
+        'firmware/src/block.rs',
+        '    if let Err(r) = range::bytes(offset, size as u64, d.block_size(), d.media.last_block) {\n'
+        '        return refused(r);\n    }\n    // SAFETY: the caller\'s `size`-byte buffer (abi contract).\n'
+        '    let Some(b) = (unsafe { abi::slice_mut(',
+        '    // SAFETY: the caller\'s `size`-byte buffer (abi contract).\n'
+        '    let Some(b) = (unsafe { abi::slice_mut(',
+        'hostile:an_empty_disk_write_succeeds_on_read_only_media',
+    ),
     (
         'a volatile variable may be rewritten as non-volatile',
         'crates/varstore/src/stores.rs',
@@ -730,7 +784,16 @@ SABOTAGES = [
 ]
 
 
+# The firmware a `hostile:` witness builds and boots; never the image `scripts/build.sh` leaves
+# for people.
+HOSTILE_FD = 'out/sabotage.fd'
+
+
 def witness(w):
+    if w.startswith('hostile:'):
+        return ['bash', '-c', f'CARDEA_OUT={HOSTILE_FD} scripts/build.sh && '
+                f'CARDEA_FD={HOSTILE_FD} CARDEA_SERIAL=out/sabotage-serial.log '
+                'harness/hostile/run.sh 90']
     if w.startswith('kani:'):
         package, harness = w[5:].split(':', 1)
         return ['cargo', 'kani', '-p', package, '--harness', harness, '--exact']
@@ -743,6 +806,8 @@ def ran_something(w, out):
     least one test the filter selected."""
     if w.startswith('kani:'):
         return 'VERIFICATION:-' in out
+    if w.startswith('hostile:'):
+        return 'hostile: start' in out or 'could not compile' in out
     counts = re.findall(r'test result: \w+\. (\d+) passed; (\d+) failed', out)
     # A build that fails runs no test at all: that is the sabotage caught at compile time.
     return 'could not compile' in out or any(int(p) + int(f) > 0 for p, f in counts)
@@ -785,6 +850,9 @@ def main(patterns):
             verdict = 'TIMEOUT'
         elif not ran_something(w, out):
             verdict = 'NO-WITNESS'
+        elif w.startswith('hostile:'):
+            # The run as a whole may fail for another case; this one must not have passed.
+            verdict = 'SURVIVED' if f'hostile: PASS {w[8:]}' in out else 'RED'
         else:
             verdict = 'RED' if code != 0 else 'SURVIVED'
         print(f'{verdict:9} {name}  [{w}]', flush=True)

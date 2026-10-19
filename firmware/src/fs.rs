@@ -76,6 +76,11 @@ struct Volume {
 
 static VOLUMES: Global<Vec<Volume>> = Global::new(Vec::new());
 
+/// The file handles handed out and not yet closed or deleted. A `This` an image passes is one
+/// of these or nothing: a handle closed once is not a handle, whatever its memory still holds.
+/// (A new handle may reuse a closed one's address; the two are then the same handle.)
+static OPEN: Global<Vec<usize>> = Global::new(Vec::new());
+
 #[repr(C)]
 struct Sfs {
     proto: sfs::Protocol,
@@ -174,8 +179,13 @@ pub fn probe(dev: *mut BlockDevice) {
     crate::debug!("cardea: FAT volume on {:#x}", dev as usize);
 }
 
-fn new_handle(vol: usize, f: File) -> *mut file::Protocol {
-    Box::into_raw(Box::new(FileHandle {
+/// A protocol for `f`, recorded as open; None, with `f` closed, when the heap cannot record it.
+fn new_handle(vol: usize, f: File) -> Option<*mut file::Protocol> {
+    if OPEN.with(|o| o.try_reserve(1)).is_err() {
+        VOLUMES.with(|v| v.get_mut(vol).map(|v| v.fs.close(f)));
+        return None;
+    }
+    let p = Box::into_raw(Box::new(FileHandle {
         proto: file::Protocol {
             revision: file::REVISION,
             open,
@@ -195,15 +205,20 @@ fn new_handle(vol: usize, f: File) -> *mut file::Protocol {
         },
         vol,
         file: Some(f),
-    })) as *mut file::Protocol
+    }));
+    OPEN.with(|o| o.push(p.addr()));
+    Some(p as *mut file::Protocol)
 }
 
-/// The handle behind a caller's `This`, or None when it is null or misaligned.
+/// The handle behind a caller's `This`, or None when it is not an open handle.
 fn handle<'a>(this: *mut file::Protocol) -> Option<&'a mut FileHandle> {
     let p = this.cast::<FileHandle>();
-    // SAFETY: non-null and aligned; the caller's word that it is a protocol this driver handed
-    // out (abi contract), which is the first field of a `FileHandle`.
-    (!p.is_null() && p.is_aligned()).then(|| unsafe { &mut *p })
+    if !OPEN.with(|o| o.contains(&p.addr())) {
+        return None;
+    }
+    // SAFETY: a `FileHandle` `new_handle` leaked and `release` has not taken back: live, and
+    // the driver's alone between calls.
+    Some(unsafe { &mut *p })
 }
 
 /// The volume behind a caller's simple file system `This`, or None when it is null or
@@ -235,7 +250,10 @@ unsafe extern "efiapi" fn open_volume(
     };
     match VOLUMES.with(|v| v.get_mut(vol).map(|v| v.fs.root())) {
         Some(f) => {
-            root.set(new_handle(vol, f));
+            let Some(h) = new_handle(vol, f) else {
+                return Status::OUT_OF_RESOURCES;
+            };
+            root.set(h);
             Status::SUCCESS
         }
         None => Error::VolumeGone.into(),
@@ -271,7 +289,10 @@ unsafe extern "efiapi" fn open(
     };
     match with_file(this, |fs, from| fs.open(from, path, mode, attributes as u8)) {
         Some(Ok(f)) => {
-            new.set(new_handle(vol, f));
+            let Some(h) = new_handle(vol, f) else {
+                return Status::OUT_OF_RESOURCES;
+            };
+            new.set(h);
             Status::SUCCESS
         }
         Some(Err(e)) => Error::from(e).into(),
@@ -282,6 +303,9 @@ unsafe extern "efiapi" fn open(
 /// Take back the handle behind a caller's `This`, which Close and Delete consume.
 fn release(this: *mut file::Protocol) -> Option<(usize, File)> {
     let p: *mut FileHandle = handle(this)?;
+    OPEN.with(|o| o.retain(|&a| a != p.addr()));
+    // SAFETY: an open handle, which `new_handle` leaked from a Box and which is now no longer
+    // recorded, so this is the only time it is taken back.
     let h = unsafe { Box::from_raw(p) };
     let vol = h.vol;
     h.file.map(|f| (vol, f))

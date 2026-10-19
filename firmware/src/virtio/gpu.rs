@@ -56,9 +56,9 @@ const PIXEL: usize = core::mem::size_of::<gop::BltPixel>();
 enum Error {
     /// No display, or no such mode, for SetMode.
     Unsupported,
-    /// Arguments the display cannot honour, or no display, for QueryMode and Blt.
+    /// Arguments the display cannot honour, or no display for QueryMode.
     Invalid,
-    /// The device refused a command.
+    /// The device refused a command, or has no display for Blt.
     Device,
     OutOfResources,
 }
@@ -431,7 +431,8 @@ unsafe extern "efiapi" fn blt(
     }
     let buf = buf as *mut u8;
     let r: Result<(), Error> = GPU.with(|g| {
-        let g = g.as_mut().filter(|g| g.live).ok_or(Error::Invalid)?;
+        // No framebuffer to blit to: the device's failure, not the caller's arguments.
+        let g = g.as_mut().filter(|g| g.live).ok_or(Error::Device)?;
         let fw = g.width as usize;
         // Every index below comes from the plan: inside the display, and no offset wraps.
         let p = blt::plan(op, sx, sy, dx, dy, w, h, delta, fw, g.height as usize)

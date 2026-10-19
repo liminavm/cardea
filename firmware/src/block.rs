@@ -335,6 +335,9 @@ unsafe extern "efiapi" fn read_disk(
     if buf.is_null() {
         return Status::INVALID_PARAMETER;
     }
+    if let Err(r) = range::bytes(offset, size as u64, d.block_size(), d.media.last_block) {
+        return refused(r);
+    }
     // SAFETY: the caller's `size`-byte buffer (abi contract).
     let Some(b) = (unsafe { abi::slice_mut(buf as *mut u8, size) }) else {
         return Status::INVALID_PARAMETER;
@@ -355,14 +358,20 @@ unsafe extern "efiapi" fn write_disk(
     if media_id != d.media.media_id {
         return Status::MEDIA_CHANGED;
     }
-    if d.media.read_only {
-        return Status::WRITE_PROTECTED;
-    }
+    // WriteBlocks' order, which edk2's DiskIo inherits from the BlockIo below it: an empty
+    // write succeeds, the range is checked, and only a write that could happen is refused for
+    // write protection.
     if size == 0 {
         return Status::SUCCESS;
     }
     if buf.is_null() {
         return Status::INVALID_PARAMETER;
+    }
+    if let Err(r) = range::bytes(offset, size as u64, d.block_size(), d.media.last_block) {
+        return refused(r);
+    }
+    if d.media.read_only {
+        return Status::WRITE_PROTECTED;
     }
     // SAFETY: the caller's `size`-byte buffer (abi contract).
     let Some(b) = (unsafe { abi::slice(buf as *const u8, size) }) else {
