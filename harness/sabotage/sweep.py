@@ -37,6 +37,42 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a cache slot may allocate infallibly',
+        'crates/fat/src/cache.rs',
+        '        let data = try_vec(0u8, self.page_size).ok()?;\n',
+        '        let data = alloc::vec![0u8; self.page_size];\n',
+        'cardea-fat:a_slot_that_cannot_be_allocated_is_out_of_memory',
+    ),
+    (
+        'OutputString may copy its string to the heap',
+        'firmware/src/console.rs',
+        '        piece[..n].copy_from_slice(part);\n',
+        '        let heap = alloc::vec::Vec::from(part);\n        piece[..n].copy_from_slice(&heap);\n',
+        'hostile:starved_output_string_survives',
+    ),
+    (
+        'a file\'s long name may be read infallibly',
+        'crates/fat/src/fs.rs',
+        '                        long = Some(try_to_vec(&all[..len])?);',
+        '                        long = Some(all[..len].to_vec());',
+        'hostile:starved_file_services_survive',
+    ),
+    (
+        'the handle list may collect infallibly',
+        'crates/handles/src/db.rs',
+        '        try_collect(self.handles.keys()).map_err(|_| Error::OutOfResources)',
+        '        Ok(self.handles.keys().collect())',
+        'hostile:starved_handle_services_survive',
+    ),
+    (
+        'LoadImage may copy its path infallibly',
+        'firmware/src/efi/image.rs',
+        '    let Ok(full) = try_to_vec(unsafe { abi::device_path(path) }) else {\n'
+        '        return Status::OUT_OF_RESOURCES;\n    };\n',
+        '    let full = unsafe { abi::device_path(path) }.to_vec();\n',
+        'hostile:starved_load_image_survives',
+    ),
+    (
         'a block read may run past its device',
         'crates/blockdev/src/lib.rs',
         '        range::blocks(lba, buf.len() as u64, m.block_size, m.last_block)?;\n'

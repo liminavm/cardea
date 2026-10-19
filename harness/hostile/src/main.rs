@@ -429,6 +429,242 @@ fn a_scribbled_block_size_changes_nothing() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Every page and pool byte the firmware could hand out, held by this app until `release`.
+struct Exhausted {
+    pages: [(efi::PhysicalAddress, usize); 256],
+    npages: usize,
+    pools: [*mut c_void; 1024],
+    npools: usize,
+}
+
+static mut HELD: Exhausted = Exhausted {
+    pages: [(0, 0); 256],
+    npages: 0,
+    pools: [null_mut(); 1024],
+    npools: 0,
+};
+
+/// Take all free memory: pages in halving runs, then the pool memory the firmware's own heap
+/// draws from (boot-services data). Err when memory could not be taken to the last byte.
+fn exhaust() -> Result<(), &'static str> {
+    // SAFETY: the app is single-threaded and no other code touches HELD.
+    let h = unsafe { &mut *core::ptr::addr_of_mut!(HELD) };
+    let mut run = 1usize << 20;
+    while run > 0 {
+        let mut a: efi::PhysicalAddress = 0;
+        // SAFETY: AllocatePages with an out-parameter.
+        let s = unsafe {
+            (bs().allocate_pages)(efi::ALLOCATE_ANY_PAGES, efi::LOADER_DATA, run, &mut a)
+        };
+        if s == Status::SUCCESS {
+            if h.npages == h.pages.len() {
+                return Err("too many page runs to hold");
+            }
+            h.pages[h.npages] = (a, run);
+            h.npages += 1;
+        } else {
+            run /= 2;
+        }
+    }
+    let mut size = 1usize << 16;
+    while size > 0 {
+        let mut p: *mut c_void = null_mut();
+        // SAFETY: AllocatePool with an out-parameter.
+        let s = unsafe { (bs().allocate_pool)(efi::BOOT_SERVICES_DATA, size, &mut p) };
+        if s == Status::SUCCESS {
+            if h.npools == h.pools.len() {
+                return Err("too many pool blocks to hold");
+            }
+            h.pools[h.npools] = p;
+            h.npools += 1;
+        } else {
+            size /= 2;
+        }
+    }
+    Ok(())
+}
+
+fn release() {
+    // SAFETY: as in `exhaust`.
+    let h = unsafe { &mut *core::ptr::addr_of_mut!(HELD) };
+    for &p in &h.pools[..h.npools] {
+        // SAFETY: a pool block this app allocated and still holds.
+        unsafe { (bs().free_pool)(p) };
+    }
+    for &(a, n) in &h.pages[..h.npages] {
+        // SAFETY: a page run this app allocated and still holds.
+        unsafe { (bs().free_pages)(a, n) };
+    }
+    h.npools = 0;
+    h.npages = 0;
+}
+
+/// Run `f` with no memory left for the firmware, then give the memory back. A service may
+/// answer OUT_OF_RESOURCES or succeed; what it must not do is halt, which ends the run before
+/// `done`. Nothing is printed while memory is held: printing allocates too.
+fn starved<R>(f: impl FnOnce() -> R) -> Result<R, &'static str> {
+    let e = exhaust();
+    let r = if e.is_ok() { Some(f()) } else { None };
+    release();
+    e?;
+    r.ok_or("unreachable")
+}
+
+fn survives(s: Status) -> Result<(), &'static str> {
+    if s == Status::SUCCESS || s == Status::OUT_OF_RESOURCES {
+        Ok(())
+    } else {
+        Err("a starved service answered neither SUCCESS nor OUT_OF_RESOURCES")
+    }
+}
+
+fn starved_output_string_survives() -> Result<(), &'static str> {
+    let mut text = utf16::<8>("x\r\n");
+    let out = st().con_out;
+    // SAFETY: the firmware's ConOut and a NUL-terminated string.
+    survives(starved(|| unsafe {
+        ((*out).output_string)(out, text.as_mut_ptr())
+    })?)
+}
+
+fn starved_file_services_survive() -> Result<(), &'static str> {
+    let dev = device().ok_or("no boot device")?;
+    let fs = protocol::<sfs::Protocol>(dev, &sfs::PROTOCOL_GUID).ok_or("no file system")?;
+    let mut root: *mut file::Protocol = null_mut();
+    // SAFETY: the firmware's file system protocol and an out-parameter.
+    if unsafe { ((*fs).open_volume)(fs, &mut root) } != Status::SUCCESS {
+        return Err("OpenVolume failed");
+    }
+    // Opened with memory, used without: the services on an open file must answer too.
+    let f = open_self(root)?;
+    let mut statuses = [Status::SUCCESS; 4];
+    starved(|| {
+        let mut again: *mut file::Protocol = null_mut();
+        let mut name = utf16::<32>("\\EFI\\BOOT\\BOOTAA64.EFI");
+        // SAFETY: an open directory, a NUL-terminated name and an out-parameter.
+        statuses[0] =
+            unsafe { ((*root).open)(root, &mut again, name.as_mut_ptr(), file::MODE_READ, 0) };
+        if statuses[0] == Status::SUCCESS {
+            // SAFETY: the file just opened.
+            unsafe { ((*again).close)(again) };
+        }
+        statuses[1] = read_two(f);
+        let mut info = [0u64; 64];
+        let mut size = core::mem::size_of_val(&info);
+        let mut guid = file::INFO_ID;
+        // SAFETY: an open file, the info GUID and a buffer of `size` bytes.
+        statuses[2] = unsafe { ((*f).get_info)(f, &mut guid, &mut size, info.as_mut_ptr().cast()) };
+        let mut size = core::mem::size_of_val(&info);
+        let mut guid = file::SYSTEM_INFO_ID;
+        // SAFETY: as above, for the volume's information.
+        statuses[3] = unsafe { ((*f).get_info)(f, &mut guid, &mut size, info.as_mut_ptr().cast()) };
+    })?;
+    // SAFETY: the open file and directory.
+    unsafe {
+        ((*f).close)(f);
+        ((*root).close)(root);
+    }
+    statuses.into_iter().try_for_each(survives)
+}
+
+fn starved_handle_services_survive() -> Result<(), &'static str> {
+    let mut statuses = [Status::SUCCESS; 4];
+    starved(|| {
+        let (mut n, mut buf): (usize, *mut Handle) = (0, null_mut());
+        // SAFETY: LocateHandleBuffer for every handle, with out-parameters.
+        statuses[0] = unsafe {
+            (bs().locate_handle_buffer)(efi::ALL_HANDLES, null_mut(), null_mut(), &mut n, &mut buf)
+        };
+        if statuses[0] == Status::SUCCESS {
+            // SAFETY: the pool buffer the firmware returned.
+            unsafe { (bs().free_pool)(buf.cast()) };
+        }
+        let mut guid = Guid::from_fields(0x5a5a_5a5a, 0x5a5a, 0x5a5a, 0x5a, 0x5a, &[0x5a; 6]);
+        let mut h: Handle = null_mut();
+        // SAFETY: a new handle with a NULL interface for a GUID nobody else uses.
+        statuses[1] = unsafe {
+            (bs().install_protocol_interface)(&mut h, &mut guid, efi::NATIVE_INTERFACE, null_mut())
+        };
+        if statuses[1] == Status::SUCCESS {
+            // SAFETY: the interface just installed.
+            statuses[2] = unsafe { (bs().uninstall_protocol_interface)(h, &mut guid, null_mut()) };
+        }
+        let mut ev: efi::Event = null_mut();
+        // SAFETY: CreateEvent with no notification and an out-parameter.
+        statuses[3] =
+            unsafe { (bs().create_event)(0, efi::TPL_APPLICATION, None, null_mut(), &mut ev) };
+        if statuses[3] == Status::SUCCESS {
+            // SAFETY: the event just created.
+            unsafe { (bs().close_event)(ev) };
+        }
+    })?;
+    statuses.into_iter().try_for_each(survives)
+}
+
+fn starved_variable_services_survive() -> Result<(), &'static str> {
+    let mut statuses = [Status::SUCCESS; 3];
+    let rt = st().runtime_services;
+    starved(|| {
+        let mut name = utf16::<16>("HostileStarved");
+        let mut guid = Guid::from_fields(0x5a5a_5a5b, 0x5a5a, 0x5a5a, 0x5a, 0x5a, &[0x5a; 6]);
+        let mut data = [0x5au8; 64];
+        let attrs = efi::VARIABLE_BOOTSERVICE_ACCESS;
+        // SAFETY: SetVariable with a NUL-terminated name and a buffer of the size given.
+        statuses[0] = unsafe {
+            ((*rt).set_variable)(
+                name.as_mut_ptr(),
+                &mut guid,
+                attrs,
+                data.len(),
+                data.as_mut_ptr().cast(),
+            )
+        };
+        let mut size = data.len();
+        // SAFETY: GetVariable with out-parameters and a buffer of `size` bytes.
+        let s = unsafe {
+            ((*rt).get_variable)(
+                name.as_mut_ptr(),
+                &mut guid,
+                null_mut(),
+                &mut size,
+                data.as_mut_ptr().cast(),
+            )
+        };
+        statuses[1] = if s == Status::NOT_FOUND && statuses[0] != Status::SUCCESS {
+            Status::SUCCESS
+        } else {
+            s
+        };
+        if statuses[0] == Status::SUCCESS {
+            // SAFETY: SetVariable with no data deletes it.
+            statuses[2] =
+                unsafe { ((*rt).set_variable)(name.as_mut_ptr(), &mut guid, attrs, 0, null_mut()) };
+        }
+    })?;
+    statuses.into_iter().try_for_each(survives)
+}
+
+fn starved_load_image_survives() -> Result<(), &'static str> {
+    // SAFETY: IMAGE is the app's own handle.
+    let me = unsafe { IMAGE };
+    let lidp = protocol::<r_efi::protocols::device_path::Protocol>(
+        me,
+        &r_efi::protocols::loaded_image_device_path::PROTOCOL_GUID,
+    )
+    .ok_or("no loaded image device path")?;
+    let mut s = Status::SUCCESS;
+    starved(|| {
+        let mut h: Handle = null_mut();
+        // SAFETY: LoadImage of this app's own file by its full path, with an out-parameter.
+        s = unsafe { (bs().load_image)(false.into(), me, lidp, null_mut(), 0, &mut h) };
+        if s == Status::SUCCESS {
+            // SAFETY: the image just loaded, never started.
+            unsafe { (bs().unload_image)(h) };
+        }
+    })?;
+    survives(s)
+}
+
 const CASES: &[(&str, Case)] = &[
     (
         "a_closed_file_reaches_nothing",
@@ -459,6 +695,23 @@ const CASES: &[(&str, Case)] = &[
         "a_scribbled_block_size_changes_nothing",
         a_scribbled_block_size_changes_nothing,
     ),
+    (
+        "starved_output_string_survives",
+        starved_output_string_survives,
+    ),
+    (
+        "starved_file_services_survive",
+        starved_file_services_survive,
+    ),
+    (
+        "starved_handle_services_survive",
+        starved_handle_services_survive,
+    ),
+    (
+        "starved_variable_services_survive",
+        starved_variable_services_survive,
+    ),
+    ("starved_load_image_survives", starved_load_image_survives),
     // Last: a firmware that dies here leaves the cases before it reported.
     (
         "a_scribbled_console_mode_is_survived",
