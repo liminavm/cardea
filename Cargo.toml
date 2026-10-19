@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/acpi",
+    "crates/blockdev",
     "crates/bootmgr",
     "crates/bounds",
     "crates/devpath",
@@ -21,6 +22,7 @@ members = [
 # no_std library whose tests run on the host.
 default-members = [
     "crates/acpi",
+    "crates/blockdev",
     "crates/bootmgr",
     "crates/bounds",
     "crates/devpath",
@@ -46,6 +48,7 @@ publish = false
 
 [workspace.dependencies]
 cardea-acpi = { path = "crates/acpi" }
+cardea-blockdev = { path = "crates/blockdev" }
 cardea-bootmgr = { path = "crates/bootmgr" }
 cardea-bounds = { path = "crates/bounds" }
 cardea-devpath = { path = "crates/devpath" }

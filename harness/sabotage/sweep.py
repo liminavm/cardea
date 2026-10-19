@@ -37,6 +37,46 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a partition may reach past its parent',
+        'crates/blockdev/src/lib.rs',
+        '            .filter(|&l| l <= p.last_block)\n',
+        '',
+        'cardea-blockdev:a_partition_must_lie_inside_its_parent',
+    ),
+    (
+        'a partition may read from the start of its disk',
+        'crates/blockdev/src/lib.rs',
+        '                    lba = start.checked_add(lba).ok_or(Error::OutOfRange)?;\n',
+        '                    let _ = start;\n',
+        'cardea-blockdev:a_partition_reads_its_blocks_of_the_disk',
+    ),
+    (
+        'a block write may ignore write protection',
+        'crates/blockdev/src/lib.rs',
+        '        range::blocks(lba, buf.len() as u64, m.block_size, m.last_block)?;\n'
+        '        if m.read_only {\n            return Err(Error::WriteProtected);\n        }\n',
+        '        range::blocks(lba, buf.len() as u64, m.block_size, m.last_block)?;\n',
+        'cardea-blockdev:a_write_is_refused_for_its_range_before_its_protection',
+    ),
+    (
+        'any address may name a device',
+        'crates/blockdev/src/lib.rs',
+        '            .find(|(a, _)| *a == addr)',
+        '            .find(|_| addr != 0)',
+        'cardea-blockdev:only_registered_interfaces_name_a_device',
+    ),
+    (
+        'a partial-block write may clobber the rest of its block',
+        'crates/blockdev/src/lib.rs',
+        '                self.read(k, lba, &mut bounce)?;\n'
+        '                let n = (bs as usize - within).min((end - pos) as usize);\n'
+        '                bounce[within..within + n].copy_from_slice(&buf[done..done + n]);',
+        '                bounce.fill(0);\n'
+        '                let n = (bs as usize - within).min((end - pos) as usize);\n'
+        '                bounce[within..within + n].copy_from_slice(&buf[done..done + n]);',
+        'cardea-blockdev:byte_access_matches_the_bytes_at_any_offset',
+    ),
+    (
         'a closed file handle may still be used',
         'firmware/src/fs.rs',
         '    if !OPEN.with(|o| o.contains(&p.addr())) {\n        return None;\n    }\n',
