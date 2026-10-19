@@ -4,11 +4,6 @@
 //! virtio-rng (virtio 1.2 §5.4) as EFI_RNG_PROTOCOL's raw algorithm: the kernel's EFI stub seeds
 //! KASLR and the RNG from it.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the ABI shim gives every entry point one documented translation"
-)]
-
 use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::ptr::null_mut;
@@ -17,6 +12,7 @@ use r_efi::efi::{Handle, Status};
 use r_efi::protocols::{device_path as dp, rng};
 
 use super::{Buf, Queue, Transport};
+use crate::abi::{self, InOut, status};
 use crate::efi::devpath::DevicePath;
 use crate::efi::handles;
 use crate::sync::Global;
@@ -29,34 +25,52 @@ struct Rng {
 
 static QUEUE: Global<Option<Queue>> = Global::new(None);
 
+/// Why the device could not fill a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// There is no virtio-rng device.
+    NoDevice,
+    /// The device failed a request or returned no bytes.
+    Device,
+}
+
+impl From<Error> for Status {
+    fn from(e: Error) -> Status {
+        match e {
+            Error::NoDevice | Error::Device => Status::DEVICE_ERROR,
+        }
+    }
+}
+
 unsafe extern "efiapi" fn get_info(
     _this: *mut rng::Protocol,
     size: *mut usize,
     list: *mut rng::Algorithm,
 ) -> Status {
-    if size.is_null() {
+    // SAFETY: the caller's in/out size (abi contract).
+    let Some(mut size) = (unsafe { InOut::new(size) }) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
     let need = core::mem::size_of::<rng::Algorithm>();
-    // SAFETY: non-null; the caller's word for the rest.
-    let have = unsafe { *size };
-    unsafe { *size = need };
+    let have = size.get();
+    size.set(need);
     if have < need {
         return Status::BUFFER_TOO_SMALL;
     }
-    if list.is_null() {
+    // SAFETY: the caller's list, which it said holds `have >= need` bytes (abi contract); bytes
+    // need no alignment, so a list at any address is written as before.
+    let Some(list) = (unsafe { abi::slice_mut(list as *mut u8, need) }) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: non-null and at least `need` bytes, by the check above.
-    unsafe { list.write_unaligned(rng::ALGORITHM_RAW) };
+    };
+    list.copy_from_slice(rng::ALGORITHM_RAW.as_bytes());
     Status::SUCCESS
 }
 
 /// Fill `out` from the device.
-pub fn fill(out: &mut [u8]) -> bool {
+pub fn fill(out: &mut [u8]) -> Result<(), Error> {
     QUEUE.with(|q| {
         let Some(q) = q else {
-            return false;
+            return Err(Error::NoDevice);
         };
         let len = out.len();
         let mut done = 0;
@@ -65,10 +79,10 @@ pub fn fill(out: &mut [u8]) -> bool {
             let chunk_len = chunk.len();
             match q.request(&[Buf::device_writes(chunk)]) {
                 Ok(n) if n > 0 => done += (n as usize).min(chunk_len),
-                _ => return false,
+                _ => return Err(Error::Device),
             }
         }
-        true
+        Ok(())
     })
 }
 
@@ -78,20 +92,15 @@ unsafe extern "efiapi" fn get_rng(
     len: usize,
     buf: *mut u8,
 ) -> Status {
-    if buf.is_null() || len == 0 {
+    // SAFETY: the caller's `len`-byte buffer (abi contract).
+    let (Some(out), true) = (unsafe { abi::slice_mut(buf, len) }, len != 0) else {
         return Status::INVALID_PARAMETER;
-    }
-    // SAFETY: non-null; the caller's word that it points at an algorithm GUID.
-    if !algo.is_null() && unsafe { algo.read_unaligned() } != rng::ALGORITHM_RAW {
+    };
+    // SAFETY: the caller's optional algorithm GUID (abi contract).
+    if unsafe { abi::read(algo) }.is_some_and(|a| a != rng::ALGORITHM_RAW) {
         return Status::UNSUPPORTED;
     }
-    // SAFETY: non-null; the caller's word for `len` bytes.
-    let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    if fill(out) {
-        Status::SUCCESS
-    } else {
-        Status::DEVICE_ERROR
-    }
+    status(fill(out))
 }
 
 pub fn add(t: Transport) {
