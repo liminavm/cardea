@@ -158,8 +158,7 @@ fn units(name: &str, out: &mut [u16; 64]) -> Option<usize> {
     Some(n)
 }
 
-/// A variable's data, for the firmware itself (boot services only); None also without the
-/// memory for the copy.
+/// A variable's data, for the firmware itself (boot services only).
 pub fn read(name: &str, guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
     let mut buf = [0u16; 64];
     let n = units(name, &mut buf)?;
@@ -167,11 +166,16 @@ pub fn read(name: &str, guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
 }
 
 /// [`read`] for a name in UTF-16, without its NUL.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "boot-time: read by the measurements, the boot manager and the monotonic counter, \
+              never inside an image's call; a variable must not read as absent for want of memory"
+)]
 pub fn read16(name: &[u16], guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
     let g = guid_bytes(guid);
     STORES.with(|s| {
         let v = s.as_ref()?.variable(name, &g, Phase::BootServices).ok()?;
-        cardea_fallible::try_to_vec(v.data).ok()
+        Some(v.data.to_vec())
     })
 }
 
