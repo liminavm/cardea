@@ -1,0 +1,18 @@
+[package]
+name = "cardea-bootmgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cardea-devpath = { workspace = true, features = ["alloc"] }
+cardea-varstore.workspace = true
+
+[dev-dependencies]
+cardea-varstore = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true

@@ -22,6 +22,7 @@ cardea-partition = { path = "../crates/partition" }
 cardea-fuzz-storage = { path = "support/storage" }
 cardea-tpm = { path = "../crates/tpm", features = ["mock"] }
 cardea-acpi = { path = "../crates/acpi" }
+cardea-bootmgr = { path = "../crates/bootmgr" }
 cardea-bounds = { path = "../crates/bounds" }
 cardea-devpath = { path = "../crates/devpath", features = ["alloc"] }
 cardea-virtqueue = { path = "../crates/virtqueue" }
@@ -188,6 +189,13 @@ bench = false
 [[bin]]
 name = "devpath"
 path = "fuzz_targets/devpath.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bootmgr"
+path = "fuzz_targets/bootmgr.rs"
 test = false
 doc = false
 bench = false

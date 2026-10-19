@@ -35,6 +35,55 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'BootNext may still be there while its option runs',
+        'crates/bootmgr/src/lib.rs',
+        '        p.delete("BootNext");\n        if let Some(n) = boot_next(&next) {\n            try_option(p, n);\n        }',
+        '        if let Some(n) = boot_next(&next) {\n            try_option(p, n);\n        }\n        p.delete("BootNext");',
+        'cardea-bootmgr:boot_next_goes_first_and_is_removed_before_it_runs',
+    ),
+    (
+        'an inactive boot option may run',
+        'crates/bootmgr/src/lib.rs',
+        '        if !lo.is_active() {\n            return Err(Skip::Inactive);\n        }\n',
+        '',
+        'cardea-bootmgr:options_the_boot_manager_must_not_run_are_skipped',
+    ),
+    (
+        'an application load option may run as a boot option',
+        'crates/bootmgr/src/lib.rs',
+        '        if lo.category() != LOAD_OPTION_CATEGORY_BOOT {\n            return Err(Skip::NotBoot);\n        }\n',
+        '',
+        'cardea-bootmgr:options_the_boot_manager_must_not_run_are_skipped',
+    ),
+    (
+        'a short hard-drive path may match another partition',
+        'crates/bootmgr/src/lib.rs',
+        '                    .is_some_and(|h| h.identity() == want)',
+        '                    .is_some_and(|h| h.number == want.0)',
+        'cardea-bootmgr:a_short_hard_drive_path_finds_its_partition_on_any_disk',
+    ),
+    (
+        'a device-only path may boot file systems on other devices',
+        'crates/bootmgr/src/lib.rs',
+        '        .filter(|fs| devpath::prefix_len(device, fs).is_some())\n',
+        '',
+        'cardea-bootmgr:a_path_that_names_a_device_boots_its_default_loaders',
+    ),
+    (
+        'the default loaders may keep running after one booted',
+        'crates/bootmgr/src/lib.rs',
+        '        if p.launch(&default_loader_on(&fs), &[], "the default loader") {\n            break;\n        }',
+        '        p.launch(&default_loader_on(&fs), &[], "the default loader");',
+        'cardea-bootmgr:without_options_each_file_systems_default_loader_runs_until_one_boots',
+    ),
+    (
+        "the boot manager may overwrite the OS's settings",
+        'crates/bootmgr/src/lib.rs',
+        '        if keep && p.read(name).is_some() {',
+        '        if keep && p.read(name).is_none() {',
+        'cardea-bootmgr:globals_are_published_and_settings_kept',
+    ),
+    (
         'a device path node shorter than its header may be walked',
         'crates/devpath/src/lib.rs',
         '        if len < 4 || len > self.rest.len() {',

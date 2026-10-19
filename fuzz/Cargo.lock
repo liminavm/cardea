@@ -25,6 +25,14 @@ name = "cardea-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "cardea-bootmgr"
+version = "0.1.0"
+dependencies = [
+ "cardea-devpath",
+ "cardea-varstore",
+]
+
+[[package]]
 name = "cardea-bounds"
 version = "0.1.0"
 
@@ -42,6 +50,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "cardea-acpi",
+ "cardea-bootmgr",
  "cardea-bounds",
  "cardea-devpath",
  "cardea-fat",
