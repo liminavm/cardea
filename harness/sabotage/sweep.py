@@ -165,12 +165,14 @@ SABOTAGES = [
     ),
     (
         'a ReadDisk past the end may fail as a device error',
-        'firmware/src/block.rs',
-        '    if let Err(r) = range::bytes(offset, size as u64, d.block_size(), d.media.last_block) {\n'
-        '        return refused(r);\n    }\n    // SAFETY: the caller\'s `size`-byte buffer (abi contract).\n'
-        '    let Some(b) = (unsafe { abi::slice_mut(',
-        '    // SAFETY: the caller\'s `size`-byte buffer (abi contract).\n'
-        '    let Some(b) = (unsafe { abi::slice_mut(',
+        'crates/blockdev/src/lib.rs',
+        '    pub fn read_bytes(&mut self, k: Key, offset: u64, buf: &mut [u8]) -> Result<(), Error> {\n'
+        '        let m = *self.media(k);\n'
+        '        range::bytes(offset, buf.len() as u64, m.block_size, m.last_block)?;\n',
+        '    pub fn read_bytes(&mut self, k: Key, offset: u64, buf: &mut [u8]) -> Result<(), Error> {\n'
+        '        let m = *self.media(k);\n'
+        '        range::bytes(offset, buf.len() as u64, m.block_size, m.last_block)\n'
+        '            .map_err(|_| Error::Device)?;\n',
         'hostile:an_empty_disk_write_succeeds_on_read_only_media',
     ),
     (
