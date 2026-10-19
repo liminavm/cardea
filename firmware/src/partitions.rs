@@ -5,41 +5,38 @@
 //! what order (GPT, then El Torito, then MBR, as edk2's PartitionDxe), is `cardea_partition`'s;
 //! this module publishes what it found.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "a partition reads through its parent device's raw pointer until devices have one \
-              owner"
-)]
-
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
+use cardea_blockdev::Key;
 use cardea_partition::{BlockRead, MediaNode, Partition, TableKind};
 use r_efi::efi::Handle;
-use r_efi::protocols::block_io;
 
-use crate::block::{self, Backend, BlockDevice};
+use crate::block::{self, DEVICES, Interfaces};
 use crate::efi::devpath::{self, DevicePath};
 use crate::{fs, tcg};
 
-struct Reader(*mut BlockDevice);
+/// A device as the partition scanner reads it.
+struct Reader(Key);
 
 impl BlockRead for Reader {
     fn block_size(&self) -> u32 {
-        unsafe { (*self.0).block_size() }
+        DEVICES.with(|d| d.media(self.0).block_size())
     }
     fn num_blocks(&self) -> u64 {
-        unsafe { (*self.0).blocks() }
+        DEVICES.with(|d| d.media(self.0).blocks().get())
     }
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), cardea_partition::IoError> {
-        unsafe { (*self.0).read(lba, buf) }.map_err(|_| cardea_partition::IoError::Device)
+        DEVICES
+            .with(|d| d.read(self.0, lba, buf))
+            .map_err(|_| cardea_partition::IoError::Device)
     }
 }
 
 /// Discover a disk's partitions, publish them, and mount the file systems on them (or on the
 /// disk itself when it has no partition table), as edk2's PartitionDxe and FatDxe do.
-pub fn connect(disk: *mut BlockDevice) {
+pub fn connect(disk: Key) {
     let Ok(table) = cardea_partition::scan(&mut Reader(disk)) else {
         fs::probe(disk);
         return;
@@ -48,10 +45,12 @@ pub fn connect(disk: *mut BlockDevice) {
         fs::probe(disk);
         return;
     }
-    unsafe { (*disk).gpt = matches!(table.kind, TableKind::Gpt { .. }) };
+    let gpt = matches!(table.kind, TableKind::Gpt { .. });
+    DEVICES.with(|d| d.payload_mut(disk).gpt = gpt);
     for p in &table.partitions {
-        let c = publish(disk, child(p));
-        fs::probe(c);
+        if let Some(c) = publish(disk, child(p)) {
+            fs::probe(c);
+        }
     }
 }
 
@@ -86,20 +85,15 @@ fn child(p: &Partition) -> Child {
 
 /// Measure the GPT of the disk under the file system on `device` (PCR 5, once per boot).
 pub fn measure_gpt_of(device: Handle) {
-    let Some(dev) = fs::block_device(device) else {
+    let Some(parent) = fs::block_device(device).and_then(|k| DEVICES.with(|d| d.parent(k))) else {
         return;
     };
-    let Backend::Partition { parent, .. } = (unsafe { &(*dev).backend }) else {
-        return;
-    };
-    let parent = *parent;
-    if !unsafe { (*parent).gpt } {
+    if !DEVICES.with(|d| d.payload(parent).gpt) {
         return;
     }
-    let p = unsafe { &mut *parent };
-    let bs = p.block_size() as usize;
+    let bs = DEVICES.with(|d| d.media(parent).block_size()) as usize;
     let mut header = vec![0u8; bs];
-    if p.read(1, &mut header).is_err() {
+    if DEVICES.with(|d| d.read(parent, 1, &mut header)).is_err() {
         return;
     }
     let entries_lba = u64::from_le_bytes(header[72..80].try_into().unwrap_or_default());
@@ -109,7 +103,10 @@ pub fn measure_gpt_of(device: Handle) {
         return;
     };
     let mut entries = vec![0u8; bytes.div_ceil(bs) * bs];
-    if p.read(entries_lba, &mut entries).is_err() {
+    if DEVICES
+        .with(|d| d.read(parent, entries_lba, &mut entries))
+        .is_err()
+    {
         return;
     }
     tcg::measure_gpt(&header, &entries[..bytes]);
@@ -125,30 +122,13 @@ pub struct Child {
     pub node: DevicePath,
 }
 
-/// Publish a child BlockIo for a partition of `parent`.
-pub fn publish(parent: *mut BlockDevice, child: Child) -> *mut BlockDevice {
-    let p = unsafe { &*parent };
-    let media = block_io::Media {
-        media_id: p.media.media_id,
-        removable_media: p.media.removable_media,
-        media_present: true,
-        logical_partition: true,
-        read_only: p.media.read_only,
-        write_caching: false,
-        block_size: p.media.block_size,
-        io_align: 0,
-        last_block: child.blocks.get() - 1,
-        lowest_aligned_lba: 0,
-        logical_blocks_per_physical_block: 1,
-        optimal_transfer_length_granularity: 0,
-    };
-    let path = p.path.clone().append(child.node.as_bytes());
-    block::publish(
-        Backend::Partition {
-            parent,
-            start: child.start,
-        },
-        media,
-        path,
-    )
+/// Publish a child BlockIo for a partition of `parent`; None when it does not lie inside it.
+pub fn publish(parent: Key, child: Child) -> Option<Key> {
+    let k = DEVICES.with(|d| {
+        let path = d.payload(parent).path.clone().append(child.node.as_bytes());
+        d.add_partition(parent, child.start, child.blocks, Interfaces::new(path))
+    });
+    let k = k.ok()?;
+    block::install(k).ok()?;
+    Some(k)
 }

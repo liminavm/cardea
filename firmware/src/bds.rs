@@ -39,13 +39,9 @@ impl Platform for Firmware {
     }
 
     fn block_devices(&mut self) -> Vec<Vec<u8>> {
-        block::DEVICES.with(|v| {
-            v.iter()
-                .map(|&d| {
-                    // SAFETY: every pointer in DEVICES is a leaked Box that lives for the boot.
-                    let d = unsafe { &*d };
-                    d.path.as_bytes().to_vec()
-                })
+        block::DEVICES.with(|d| {
+            d.keys()
+                .map(|k| d.payload(k).path.as_bytes().to_vec())
                 .collect()
         })
     }

@@ -37,6 +37,20 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'an unknown BlockIo This may name a device',
+        'firmware/src/block.rs',
+        '    DEVICES.with(|d| d.by_interface(this.addr()))\n',
+        '    DEVICES.with(|d| d.by_interface(this.addr()).or_else(|| d.keys().next()))\n',
+        'hostile:a_forged_block_io_is_refused',
+    ),
+    (
+        'an unknown simple file system This may name a volume',
+        'firmware/src/fs.rs',
+        '.find(|&&(a, _)| a == this.addr())',
+        '.find(|_| !this.is_null())',
+        'hostile:a_forged_file_system_is_refused',
+    ),
+    (
         'a partition may reach past its parent',
         'crates/blockdev/src/lib.rs',
         '            .filter(|&l| l <= p.last_block)\n',

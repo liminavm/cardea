@@ -269,6 +269,160 @@ fn an_empty_disk_write_succeeds_on_read_only_media() -> Result<(), &'static str>
     Ok(())
 }
 
+use r_efi::protocols::block_io;
+
+/// The boot device's BlockIo and DiskIo.
+fn boot_block_io() -> Result<(*mut block_io::Protocol, *mut disk_io::Protocol), &'static str> {
+    let dev = device().ok_or("no boot device")?;
+    let bio = protocol::<block_io::Protocol>(dev, &block_io::PROTOCOL_GUID).ok_or("no BlockIo")?;
+    let dio = protocol::<disk_io::Protocol>(dev, &disk_io::PROTOCOL_GUID).ok_or("no DiskIo")?;
+    Ok((bio, dio))
+}
+
+/// Run `f` with the boot device's `Media` scribbled by `scribble`, then put it back.
+fn with_scribbled_media<R>(
+    bio: *mut block_io::Protocol,
+    scribble: impl FnOnce(&mut block_io::Media),
+    f: impl FnOnce() -> R,
+) -> R {
+    // SAFETY: the firmware's BlockIo and its media, which is plain memory the image is handed:
+    // r-efi types it `*const`, and writing it anyway is the case under test.
+    let media = unsafe { &mut *((*bio).media as *mut block_io::Media) };
+    let saved = *media;
+    scribble(media);
+    let r = f();
+    *media = saved;
+    r
+}
+
+/// A `This` the firmware never handed out is refused, whatever it points at: here, a copy of a
+/// real BlockIo in the app's own memory, followed by zeroes.
+fn a_forged_block_io_is_refused() -> Result<(), &'static str> {
+    let (bio, _) = boot_block_io()?;
+    #[repr(C, align(16))]
+    struct Forged([u8; 4096]);
+    let mut forged = Forged([0; 4096]);
+    // SAFETY: copying the protocol structure's bytes out of the firmware's interface.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bio as *const u8,
+            forged.0.as_mut_ptr(),
+            core::mem::size_of::<block_io::Protocol>(),
+        )
+    };
+    let fake = forged.0.as_mut_ptr() as *mut block_io::Protocol;
+    let mut buf = [0u8; 4096];
+    // SAFETY: the real ReadBlocks, deliberately given the forged `This`; a media id nothing
+    // has, so a firmware that reads the forgery's zeroes stops at the media check.
+    let s = unsafe { ((*bio).read_blocks)(fake, 0x5a5a, 0, 512, buf.as_mut_ptr().cast()) };
+    if s != Status::INVALID_PARAMETER {
+        return Err("ReadBlocks took a forged This");
+    }
+    Ok(())
+}
+
+/// The same for a simple file system: OpenVolume through a forged `This` is refused.
+fn a_forged_file_system_is_refused() -> Result<(), &'static str> {
+    let dev = device().ok_or("no boot device")?;
+    let fs = protocol::<sfs::Protocol>(dev, &sfs::PROTOCOL_GUID).ok_or("no file system")?;
+    #[repr(C, align(16))]
+    struct Forged([u8; 4096]);
+    let mut forged = Forged([0xff; 4096]);
+    // SAFETY: copying the protocol structure's bytes out of the firmware's interface.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            fs as *const u8,
+            forged.0.as_mut_ptr(),
+            core::mem::size_of::<sfs::Protocol>(),
+        )
+    };
+    let fake = forged.0.as_mut_ptr() as *mut sfs::Protocol;
+    let mut root: *mut file::Protocol = null_mut();
+    // SAFETY: the real OpenVolume, deliberately given the forged `This`.
+    let s = unsafe { ((*fs).open_volume)(fake, &mut root) };
+    if s != Status::INVALID_PARAMETER {
+        return Err("OpenVolume took a forged This");
+    }
+    Ok(())
+}
+
+/// A partition's `Media->LastBlock` grown by the image does not let a read leave the partition.
+fn a_scribbled_last_block_does_not_extend_the_device() -> Result<(), &'static str> {
+    let (bio, _) = boot_block_io()?;
+    // SAFETY: the firmware's BlockIo and its media.
+    let m = unsafe { *(*bio).media };
+    if !m.logical_partition {
+        return Err("run.sh boots from a partition; this device is a whole disk");
+    }
+    let mut buf = [0u8; 4096];
+    let len = m.block_size as usize;
+    let s = with_scribbled_media(
+        bio,
+        |media| media.last_block += 1 << 20,
+        // SAFETY: the firmware's ReadBlocks, one block past the partition's real end.
+        || unsafe {
+            ((*bio).read_blocks)(
+                bio,
+                m.media_id,
+                m.last_block + 1,
+                len,
+                buf.as_mut_ptr().cast(),
+            )
+        },
+    );
+    if s != Status::INVALID_PARAMETER {
+        return Err("a read past the partition's end was served");
+    }
+    Ok(())
+}
+
+/// Read-only media stays read-only when the image clears `Media->ReadOnly`.
+fn a_scribbled_read_only_flag_does_not_unprotect() -> Result<(), &'static str> {
+    let (bio, _) = boot_block_io()?;
+    // SAFETY: the firmware's BlockIo and its media.
+    let m = unsafe { *(*bio).media };
+    let mut buf = [0u8; 4096];
+    let len = m.block_size as usize;
+    let s = with_scribbled_media(
+        bio,
+        |media| media.read_only = false,
+        // SAFETY: the firmware's WriteBlocks, one block.
+        || unsafe { ((*bio).write_blocks)(bio, m.media_id, 0, len, buf.as_mut_ptr().cast()) },
+    );
+    if s != Status::WRITE_PROTECTED {
+        return Err("a write to read-only media was not refused for the protection");
+    }
+    Ok(())
+}
+
+/// The block size is the device's, not what `Media->BlockSize` says now: a one-byte read
+/// through DiskIo still returns the right byte.
+fn a_scribbled_block_size_changes_nothing() -> Result<(), &'static str> {
+    let (bio, dio) = boot_block_io()?;
+    // SAFETY: the firmware's BlockIo and its media.
+    let m = unsafe { *(*bio).media };
+    let mut want = 0u8;
+    // SAFETY: the firmware's ReadDisk, one byte.
+    let s = unsafe { ((*dio).read_disk)(dio, m.media_id, 3, 1, (&mut want as *mut u8).cast()) };
+    if s != Status::SUCCESS {
+        return Err("a one-byte ReadDisk failed");
+    }
+    let mut got = [0xaau8; 3];
+    let s = with_scribbled_media(
+        bio,
+        |media| media.block_size = 1,
+        // SAFETY: as above, into the middle byte, with a canary either side.
+        || unsafe { ((*dio).read_disk)(dio, m.media_id, 3, 1, (&mut got[1] as *mut u8).cast()) },
+    );
+    if s != Status::SUCCESS || got[1] != want {
+        return Err("a read with a scribbled block size did not return the device's byte");
+    }
+    if got[0] != 0xaa || got[2] != 0xaa {
+        return Err("a read with a scribbled block size wrote outside its buffer");
+    }
+    Ok(())
+}
+
 const CASES: &[(&str, Case)] = &[
     (
         "a_closed_file_reaches_nothing",
@@ -281,6 +435,23 @@ const CASES: &[(&str, Case)] = &[
     (
         "an_empty_disk_write_succeeds_on_read_only_media",
         an_empty_disk_write_succeeds_on_read_only_media,
+    ),
+    ("a_forged_block_io_is_refused", a_forged_block_io_is_refused),
+    (
+        "a_forged_file_system_is_refused",
+        a_forged_file_system_is_refused,
+    ),
+    (
+        "a_scribbled_last_block_does_not_extend_the_device",
+        a_scribbled_last_block_does_not_extend_the_device,
+    ),
+    (
+        "a_scribbled_read_only_flag_does_not_unprotect",
+        a_scribbled_read_only_flag_does_not_unprotect,
+    ),
+    (
+        "a_scribbled_block_size_changes_nothing",
+        a_scribbled_block_size_changes_nothing,
     ),
     // Last: a firmware that dies here leaves the cases before it reported.
     (

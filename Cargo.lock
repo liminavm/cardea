@@ -45,6 +45,7 @@ name = "cardea"
 version = "0.1.0"
 dependencies = [
  "cardea-acpi",
+ "cardea-blockdev",
  "cardea-bootmgr",
  "cardea-bounds",
  "cardea-devpath",

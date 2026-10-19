@@ -4,12 +4,6 @@
 //! Simple file systems: FAT volumes on block devices, as EFI_SIMPLE_FILE_SYSTEM_PROTOCOL and
 //! EFI_FILE_PROTOCOL (UEFI 2.10 §13.4, §13.5), with cardea-fat.
 
-#![expect(
-    clippy::undocumented_unsafe_blocks,
-    reason = "the block device behind a volume and a closing file handle are raw pointers \
-              until devices and handles have one owner"
-)]
-
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -20,35 +14,43 @@ use r_efi::efi::{self, Guid, Handle, Status};
 use r_efi::protocols::{file, simple_file_system as sfs};
 
 use crate::abi::{self, InOut, Out};
-use crate::block::BlockDevice;
 use crate::efi::handles;
 use crate::sync::Global;
 use crate::{block, runtime};
+use cardea_blockdev::Key;
 
 /// A block device as cardea-fat sees it.
-struct Disk(*mut BlockDevice);
+struct Disk(Key);
+
+fn fat_error(e: cardea_blockdev::Error) -> cardea_fat::IoError {
+    match e {
+        cardea_blockdev::Error::WriteProtected => cardea_fat::IoError::WriteProtected,
+        _ => cardea_fat::IoError::Device,
+    }
+}
 
 impl cardea_fat::BlockDevice for Disk {
     fn block_size(&self) -> u32 {
-        unsafe { (*self.0).block_size() }
+        block::DEVICES.with(|d| d.media(self.0).block_size())
     }
     fn num_blocks(&self) -> u64 {
-        unsafe { (*self.0).blocks() }
+        block::DEVICES.with(|d| d.media(self.0).blocks().get())
     }
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), cardea_fat::IoError> {
-        unsafe { (*self.0).read(lba, buf) }.map_err(|_| cardea_fat::IoError::Device)
+        block::DEVICES
+            .with(|d| d.read(self.0, lba, buf))
+            .map_err(fat_error)
     }
     fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> Result<(), cardea_fat::IoError> {
-        if self.is_read_only() {
-            return Err(cardea_fat::IoError::WriteProtected);
-        }
-        unsafe { (*self.0).write(lba, buf) }.map_err(|_| cardea_fat::IoError::Device)
+        block::DEVICES
+            .with(|d| d.write(self.0, lba, buf))
+            .map_err(fat_error)
     }
     fn flush(&mut self) -> Result<(), cardea_fat::IoError> {
-        unsafe { (*self.0).flush() }.map_err(|_| cardea_fat::IoError::Device)
+        block::DEVICES.with(|d| d.flush(self.0)).map_err(fat_error)
     }
     fn is_read_only(&self) -> bool {
-        unsafe { (*self.0).media.read_only }
+        block::DEVICES.with(|d| d.media(self.0).read_only)
     }
 }
 
@@ -76,16 +78,14 @@ struct Volume {
 
 static VOLUMES: Global<Vec<Volume>> = Global::new(Vec::new());
 
+/// The simple file system interfaces handed out, and their volumes: a `This` an image passes is
+/// one of these or nothing.
+static FILE_SYSTEMS: Global<Vec<(usize, usize)>> = Global::new(Vec::new());
+
 /// The file handles handed out and not yet closed or deleted. A `This` an image passes is one
 /// of these or nothing: a handle closed once is not a handle, whatever its memory still holds.
 /// (A new handle may reuse a closed one's address; the two are then the same handle.)
 static OPEN: Global<Vec<usize>> = Global::new(Vec::new());
-
-#[repr(C)]
-struct Sfs {
-    proto: sfs::Protocol,
-    vol: usize,
-}
 
 #[repr(C)]
 struct FileHandle {
@@ -159,24 +159,26 @@ impl From<Error> for Status {
 const NAME_MAX: usize = 0x8000;
 
 /// Mount a FAT volume on `dev` if it holds one, and give its handle a simple file system.
-pub fn probe(dev: *mut BlockDevice) {
+pub fn probe(dev: Key) {
     let Ok(fs) = FileSystem::mount(Disk(dev), Rtc, MountOptions::default()) else {
         return;
     };
-    let mut handle = unsafe { (*dev).handle };
+    let mut handle = block::DEVICES.with(|d| d.payload(dev).handle);
+    if FILE_SYSTEMS.with(|f| f.try_reserve(1)).is_err() {
+        return;
+    }
     let vol = VOLUMES.with(|v| {
         v.push(Volume { fs, handle });
         v.len() - 1
     });
-    let s = Box::into_raw(Box::new(Sfs {
-        proto: sfs::Protocol {
-            revision: sfs::REVISION,
-            open_volume,
-        },
-        vol,
+    // Leaked: a volume's interface lives for the boot.
+    let s = Box::into_raw(Box::new(sfs::Protocol {
+        revision: sfs::REVISION,
+        open_volume,
     }));
+    FILE_SYSTEMS.with(|f| f.push((s.addr(), vol)));
     let _ = handles::install_many(&mut handle, &[(sfs::PROTOCOL_GUID, s as *mut c_void)]);
-    crate::debug!("cardea: FAT volume on {:#x}", dev as usize);
+    crate::debug!("cardea: FAT volume on device {dev:?}");
 }
 
 /// A protocol for `f`, recorded as open; None, with `f` closed, when the heap cannot record it.
@@ -221,13 +223,9 @@ fn handle<'a>(this: *mut file::Protocol) -> Option<&'a mut FileHandle> {
     Some(unsafe { &mut *p })
 }
 
-/// The volume behind a caller's simple file system `This`, or None when it is null or
-/// misaligned.
+/// The volume behind a caller's simple file system `This`, if it is one `probe` installed.
 fn volume_of(this: *mut sfs::Protocol) -> Option<usize> {
-    let p = this.cast::<Sfs>();
-    // SAFETY: non-null and aligned; the caller's word that it is the interface `probe`
-    // installed (abi contract), the first field of an `Sfs`, which is never freed.
-    (!p.is_null() && p.is_aligned()).then(|| unsafe { (*p).vol })
+    FILE_SYSTEMS.with(|f| f.iter().find(|&&(a, _)| a == this.addr()).map(|&(_, v)| v))
 }
 
 /// Run `f` on a handle's volume and file.
@@ -758,6 +756,6 @@ pub fn file_systems() -> Vec<Handle> {
 }
 
 /// The block device behind a handle.
-pub fn block_device(h: Handle) -> Option<*mut BlockDevice> {
-    block::DEVICES.with(|v| v.iter().copied().find(|&d| unsafe { (*d).handle } == h))
+pub fn block_device(h: Handle) -> Option<Key> {
+    block::by_handle(h)
 }

@@ -92,6 +92,11 @@ impl VirtioBlk {
     }
 
     fn rw(&mut self, kind: u32, sector: u64, addr: u64, len: usize) -> Result<(), IoError> {
+        // The device transfers whole sectors (virtio 1.2 §5.2.6): anything else is a caller's
+        // mistake, refused here rather than sent.
+        if !len.is_multiple_of(512) {
+            return Err(IoError);
+        }
         let queue = self.queue.as_mut().ok_or(IoError)?;
         let mut done = 0usize;
         while done < len {

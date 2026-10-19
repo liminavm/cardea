@@ -177,10 +177,7 @@ impl<B, P> Devices<B, P> {
         read_only: bool,
         payload: Box<P>,
     ) -> Result<Key, AddError> {
-        if !block_size.is_power_of_two() || block_size < SECTOR {
-            return Err(AddError::BlockSize);
-        }
-        let last_block = range::last_block(sectors, block_size).ok_or(AddError::Capacity)?;
+        let last_block = check_disk(block_size, sectors)?;
         let media = Media {
             media_id: 0,
             removable: false,
@@ -394,6 +391,16 @@ impl<B: Backend, P> Devices<B, P> {
         }
         Ok(())
     }
+}
+
+/// The last block of a disk of `sectors` 512-byte sectors in blocks of `block_size` bytes, or why
+/// the table refuses it: what [`Devices::add_disk`] checks, for a caller that must handle the
+/// refusal before giving up its backend.
+pub fn check_disk(block_size: u32, sectors: u64) -> Result<u64, AddError> {
+    if !block_size.is_power_of_two() || block_size < SECTOR {
+        return Err(AddError::BlockSize);
+    }
+    range::last_block(sectors, block_size).ok_or(AddError::Capacity)
 }
 
 fn bounce_block(block_size: u32) -> Result<Vec<u8>, Error> {

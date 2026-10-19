@@ -14,6 +14,7 @@ bench = false
 
 [dependencies]
 cardea-acpi.workspace = true
+cardea-blockdev.workspace = true
 cardea-bootmgr.workspace = true
 cardea-bounds.workspace = true
 cardea-devpath = { workspace = true, features = ["alloc"] }
