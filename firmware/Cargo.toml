@@ -21,6 +21,7 @@ cardea-devpath = { workspace = true, features = ["alloc"] }
 cardea-fallible.workspace = true
 cardea-handles.workspace = true
 cardea-fat.workspace = true
+cardea-fdt.workspace = true
 cardea-gfx.workspace = true
 cardea-memmap.workspace = true
 cardea-mmu.workspace = true
@@ -30,7 +31,6 @@ cardea-time.workspace = true
 cardea-tpm.workspace = true
 cardea-varstore.workspace = true
 cardea-virtqueue.workspace = true
-fdt.workspace = true
 r-efi.workspace = true
 sha2.workspace = true
 talc.workspace = true

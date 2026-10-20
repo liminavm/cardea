@@ -19,6 +19,7 @@ arbitrary = { version = "1.4.2", features = ["derive"] }
 cardea-memmap = { path = "../crates/memmap" }
 cardea-time = { path = "../crates/time" }
 cardea-fat = { path = "../crates/fat" }
+cardea-fdt = { path = "../crates/fdt", features = ["builder"] }
 cardea-partition = { path = "../crates/partition" }
 cardea-fuzz-storage = { path = "support/storage" }
 cardea-tpm = { path = "../crates/tpm", features = ["mock"] }
@@ -213,6 +214,13 @@ bench = false
 [[bin]]
 name = "blockdev"
 path = "fuzz_targets/blockdev.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fdt_parse"
+path = "fuzz_targets/fdt_parse.rs"
 test = false
 doc = false
 bench = false

@@ -51,6 +51,7 @@ dependencies = [
  "cardea-devpath",
  "cardea-fallible",
  "cardea-fat",
+ "cardea-fdt",
  "cardea-gfx",
  "cardea-handles",
  "cardea-memmap",
@@ -61,7 +62,6 @@ dependencies = [
  "cardea-tpm",
  "cardea-varstore",
  "cardea-virtqueue",
- "fdt",
  "r-efi",
  "sha2",
  "talc",
@@ -109,6 +109,10 @@ version = "0.1.0"
 dependencies = [
  "cardea-fallible",
 ]
+
+[[package]]
+name = "cardea-fdt"
+version = "0.1.0"
 
 [[package]]
 name = "cardea-gfx"
@@ -326,12 +330,6 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
-
-[[package]]
-name = "fdt"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
 
 [[package]]
 name = "ff"

@@ -5,7 +5,7 @@
 //!
 //! Read once, before the MMU and the heap exist, into fixed-size storage.
 
-use fdt::Fdt;
+use cardea_fdt::Node;
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 /// The largest device tree read: QEMU's and libkrun's are well under 1 MiB, and the header's
@@ -81,11 +81,11 @@ unsafe fn be32(addr: u64) -> u32 {
     u32::from_be(unsafe { core::ptr::read_volatile(addr as *const u32) })
 }
 
-fn first_reg(node: fdt::node::FdtNode) -> Option<Range> {
-    let r = node.reg()?.next()?;
+fn first_reg(node: Node) -> Option<Range> {
+    let r = node.reg().next()?;
     Some(Range {
-        base: r.starting_address as u64,
-        size: r.size.unwrap_or(0) as u64,
+        base: r.address,
+        size: r.size,
     })
 }
 
@@ -101,7 +101,7 @@ impl Machine {
         }
         // SAFETY: the VMM wrote `size` bytes of device tree at `addr`, bounded above.
         let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
-        let fdt = Fdt::new(bytes).ok()?;
+        let fdt = cardea_fdt::parse(bytes).ok()?;
         let mut m = Machine {
             fdt: Range {
                 base: addr,
@@ -109,8 +109,8 @@ impl Machine {
             },
             ..Default::default()
         };
-        for node in fdt.all_nodes() {
-            if node.name.starts_with("memory") && m.ram_end == 0 {
+        for node in fdt.nodes() {
+            if node.name().starts_with("memory") && m.ram_end == 0 {
                 if let Some(r) = first_reg(node)
                     && let Some(end) = r.base.checked_add(r.size)
                 {
@@ -119,19 +119,13 @@ impl Machine {
                 }
                 continue;
             }
-            let Some(compat) = node.compatible() else {
-                continue;
-            };
-            for c in compat.all() {
+            for c in node.compatible() {
                 match c {
                     "arm,pl011" => m.uart = m.uart.or(first_reg(node).map(|r| r.base)),
                     "arm,pl031" => m.rtc = first_reg(node).map(|r| r.base),
                     "tcg,tpm-tis-mmio" => m.tpm = first_reg(node).map(|r| r.base),
                     "arm,psci" | "arm,psci-0.2" | "arm,psci-1.0" => {
-                        m.psci_hvc = node
-                            .property("method")
-                            .and_then(|p| p.as_str())
-                            .is_some_and(|s| s == "hvc");
+                        m.psci_hvc = node.str_property("method") == Some("hvc");
                     }
                     "virtio,mmio" => {
                         if let Some(r) = first_reg(node)
@@ -151,8 +145,7 @@ impl Machine {
         // The console the VMM chose wins over the first UART found.
         if let Some(path) = fdt
             .find_node("/chosen")
-            .and_then(|c| c.property("stdout-path"))
-            .and_then(|p| p.as_str())
+            .and_then(|c| c.str_property("stdout-path"))
             && let Some(node) = fdt.find_node(path.split(':').next().unwrap_or(path))
             && let Some(r) = first_reg(node)
         {
@@ -160,8 +153,7 @@ impl Machine {
         }
         if let Some(args) = fdt
             .find_node("/chosen")
-            .and_then(|c| c.property("libkrun,extra-bootargs"))
-            .and_then(|p| p.as_str())
+            .and_then(|c| c.str_property("libkrun,extra-bootargs"))
             .filter(|a| !a.is_empty() && a.len() <= MAX_EXTRA_BOOTARGS)
         {
             m.extra_bootargs[..args.len()].copy_from_slice(args.as_bytes());

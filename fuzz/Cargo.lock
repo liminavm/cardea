@@ -37,6 +37,7 @@ name = "cardea-bootmgr"
 version = "0.1.0"
 dependencies = [
  "cardea-devpath",
+ "cardea-fallible",
  "cardea-varstore",
 ]
 
@@ -63,6 +64,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cardea-fdt"
+version = "0.1.0"
+
+[[package]]
 name = "cardea-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -73,6 +78,7 @@ dependencies = [
  "cardea-bounds",
  "cardea-devpath",
  "cardea-fat",
+ "cardea-fdt",
  "cardea-fuzz-storage",
  "cardea-gfx",
  "cardea-handles",

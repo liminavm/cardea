@@ -1,0 +1,17 @@
+[package]
+name = "cardea-fdt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# `Builder`, which writes a tree: for tests and the fuzz targets, never the firmware.
+builder = []
+
+[dependencies]
+
+[lints]
+workspace = true
