@@ -20,7 +20,7 @@ pub struct Range {
     pub size: u64,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Machine {
     pub fdt: Range,
     pub ram_start: u64,
@@ -34,6 +34,33 @@ pub struct Machine {
     pub virtio_count: usize,
     pub efi_vars: Option<Range>,
     pub acpi_tables: Option<Range>,
+    /// What the VMM adds to a Linux kernel's command line (`/chosen/libkrun,extra-bootargs`),
+    /// copied out of the tree; longer than the buffer, it is not used at all.
+    extra_bootargs: [u8; MAX_EXTRA_BOOTARGS],
+    extra_bootargs_len: usize,
+}
+
+/// The longest `libkrun,extra-bootargs` kept.
+const MAX_EXTRA_BOOTARGS: usize = 256;
+
+impl Default for Machine {
+    fn default() -> Self {
+        Machine {
+            fdt: Range::default(),
+            ram_start: 0,
+            ram_end: 0,
+            uart: None,
+            rtc: None,
+            tpm: None,
+            psci_hvc: false,
+            virtio: [Range::default(); MAX_VIRTIO],
+            virtio_count: 0,
+            efi_vars: None,
+            acpi_tables: None,
+            extra_bootargs: [0; MAX_EXTRA_BOOTARGS],
+            extra_bootargs_len: 0,
+        }
+    }
 }
 
 pub fn looks_like_fdt(addr: u64) -> bool {
@@ -131,10 +158,25 @@ impl Machine {
         {
             m.uart = Some(r.base);
         }
+        if let Some(args) = fdt
+            .find_node("/chosen")
+            .and_then(|c| c.property("libkrun,extra-bootargs"))
+            .and_then(|p| p.as_str())
+            .filter(|a| !a.is_empty() && a.len() <= MAX_EXTRA_BOOTARGS)
+        {
+            m.extra_bootargs[..args.len()].copy_from_slice(args.as_bytes());
+            m.extra_bootargs_len = args.len();
+        }
         if m.ram_end == 0 {
             return None;
         }
         Some(m)
+    }
+
+    /// What the VMM asked to add to a Linux kernel's command line, if anything.
+    pub fn extra_bootargs(&self) -> Option<&str> {
+        let args = &self.extra_bootargs[..self.extra_bootargs_len];
+        core::str::from_utf8(args).ok().filter(|a| !a.is_empty())
     }
 
     pub fn virtio(&self) -> &[Range] {

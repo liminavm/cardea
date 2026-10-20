@@ -36,6 +36,22 @@ pub use sha2::digest;
 /// `IMAGE_FILE_MACHINE_ARM64`.
 pub const MACHINE_AARCH64: u16 = 0xAA64;
 
+/// Where a Linux kernel's EFI image keeps its magic: in the DOS header's reserved bytes, at the
+/// boot header's offset (Linux `Documentation/arch/arm64/booting.rst`).
+const LINUX_MAGIC_OFFSET: usize = 0x38;
+/// The arm64 boot header's magic, `ARM\x64`: a plain `Image` built with the EFI stub.
+const LINUX_ARM64_MAGIC: [u8; 4] = *b"ARM\x64";
+/// `LINUX_PE_MAGIC` (Linux `include/linux/pe.h`): a compressed EFI zboot image, which is how
+/// distributions ship arm64 kernels; its own stub reads the load options.
+const LINUX_PE_MAGIC: [u8; 4] = 0x8182_23cd_u32.to_le_bytes();
+
+/// Whether an image is an arm64 Linux kernel, from its first bytes.
+pub fn is_linux_arm64(image: &[u8]) -> bool {
+    image
+        .get(LINUX_MAGIC_OFFSET..LINUX_MAGIC_OFFSET + 4)
+        .is_some_and(|m| m == LINUX_ARM64_MAGIC || m == LINUX_PE_MAGIC)
+}
+
 /// `EFI_IMAGE_SUBSYSTEM_EFI_APPLICATION`.
 pub const SUBSYSTEM_EFI_APPLICATION: u16 = 10;
 /// `EFI_IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER`.

@@ -84,6 +84,7 @@ name = "cardea-bootmgr"
 version = "0.1.0"
 dependencies = [
  "cardea-devpath",
+ "cardea-fallible",
  "cardea-varstore",
 ]
 

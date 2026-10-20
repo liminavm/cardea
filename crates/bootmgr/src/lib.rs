@@ -26,6 +26,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use cardea_fallible::OutOfMemory;
+
 use cardea_devpath::{
     self as devpath, DevicePath, HardDrive, MEDIA_FILEPATH, MEDIA_HARDDRIVE, TYPE_MEDIA,
 };
@@ -108,6 +110,29 @@ impl BootOption {
 }
 
 /// `Boot####`.
+/// Load options with `extra` appended to the command line they carry: UCS-2 text with a space
+/// before `extra`, NUL-terminated, as a Linux kernel's EFI stub reads them. Options that are not
+/// whole UCS-2 units come back as they were.
+pub fn append_to_options(options: &[u8], extra: &str) -> Result<Vec<u8>, OutOfMemory> {
+    if !options.len().is_multiple_of(2) {
+        return cardea_fallible::try_to_vec(options);
+    }
+    let units: &[u8] = {
+        let mut end = options.len();
+        while end >= 2 && options[end - 2..end] == [0, 0] {
+            end -= 2;
+        }
+        &options[..end]
+    };
+    let separator = (!units.is_empty()).then_some(u16::from(b' '));
+    let text = separator
+        .into_iter()
+        .chain(extra.encode_utf16())
+        .chain(core::iter::once(0))
+        .flat_map(u16::to_le_bytes);
+    cardea_fallible::try_collect(units.iter().copied().chain(text))
+}
+
 pub fn option_name(number: u16) -> String {
     alloc::format!("Boot{number:04X}")
 }

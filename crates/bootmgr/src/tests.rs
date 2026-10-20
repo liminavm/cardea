@@ -329,3 +329,29 @@ fn globals_are_published_and_settings_kept() {
             .contains(&"note cardea: AuditMode could not be published".to_string())
     );
 }
+
+fn ucs2(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+#[test]
+fn appended_options_keep_the_command_line_and_add_a_space() {
+    let got = append_to_options(&ucs2("root=/dev/vda3 quiet"), "console=ttyAMA0").unwrap();
+    assert_eq!(got, ucs2("root=/dev/vda3 quiet console=ttyAMA0"));
+}
+
+#[test]
+fn options_without_a_terminator_or_with_none_at_all_still_append() {
+    let mut bare = ucs2("ro");
+    bare.truncate(bare.len() - 2);
+    assert_eq!(append_to_options(&bare, "x=1").unwrap(), ucs2("ro x=1"));
+    assert_eq!(append_to_options(&[], "x=1").unwrap(), ucs2("x=1"));
+}
+
+#[test]
+fn options_that_are_not_ucs2_text_are_left_alone() {
+    assert_eq!(append_to_options(&[1, 2, 3], "x=1").unwrap(), vec![1, 2, 3]);
+}

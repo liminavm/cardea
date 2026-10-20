@@ -382,6 +382,7 @@ pub unsafe extern "efiapi" fn start_image(
     let Some(entry) = entry else {
         return Status::INVALID_PARAMETER;
     };
+    add_kernel_args(handle);
     let pushed = RUNNING.with(|r| handles::push(r, handle));
     if pushed.is_err() {
         IMAGES.with(|v| {
@@ -425,6 +426,53 @@ pub unsafe extern "efiapi" fn start_image(
         });
     }
     status
+}
+
+/// Add what the VMM asked for (`libkrun,extra-bootargs`) to a Linux kernel's command line. A
+/// loader sets the load options between LoadImage and StartImage, so they are final only here.
+fn add_kernel_args(handle: Handle) {
+    let m = crate::machine();
+    let Some(extra) = m.extra_bootargs() else {
+        return;
+    };
+    let Some((loaded, base)) = IMAGES.with(|v| {
+        v.iter()
+            .find(|i| i.handle == handle)
+            .map(|i| (i.loaded, i.base))
+    }) else {
+        return;
+    };
+    // SAFETY: the image's pages start with its headers (`peload` copies them), at least a page,
+    // and stay until it is unloaded.
+    let header = unsafe { core::slice::from_raw_parts(base as *const u8, 0x40) };
+    if !cardea_pe::is_linux_arm64(header) {
+        return;
+    }
+    // SAFETY: the loaded-image protocol `load` built for this image; the options are the
+    // loader's buffer of the size it gave, or none.
+    let current = unsafe {
+        match (*loaded).load_options.is_null() {
+            true => &[][..],
+            false => core::slice::from_raw_parts(
+                (*loaded).load_options as *const u8,
+                (*loaded).load_options_size as usize,
+            ),
+        }
+    };
+    let Ok(options) = cardea_bootmgr::append_to_options(current, extra) else {
+        return;
+    };
+    let Ok(size) = u32::try_from(options.len()) else {
+        return;
+    };
+    let options = options.leak();
+    // SAFETY: as above; the image has not started, so nothing else reads the options yet, and
+    // the new buffer is leaked to last as long as the image.
+    unsafe {
+        (*loaded).load_options = options.as_mut_ptr() as *mut c_void;
+        (*loaded).load_options_size = size;
+    }
+    println!("cardea: adding `{extra}` to the kernel's command line");
 }
 
 pub unsafe extern "efiapi" fn exit(

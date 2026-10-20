@@ -866,3 +866,24 @@ fn fixture_headers_and_load() {
         assert!(ranges.iter().any(|r| r.writable && r.no_execute()));
     }
 }
+
+#[test]
+fn a_linux_kernel_is_recognised_by_its_boot_header() {
+    let mut kernel = vec![0u8; 0x40];
+    kernel[..2].copy_from_slice(b"MZ");
+    kernel[0x38..0x3c].copy_from_slice(b"ARM\x64");
+    assert!(is_linux_arm64(&kernel));
+    let mut other = kernel.clone();
+    other[0x38..0x3c].copy_from_slice(&[0; 4]);
+    assert!(!is_linux_arm64(&other));
+    assert!(!is_linux_arm64(&kernel[..0x3a]));
+}
+
+#[test]
+fn a_compressed_zboot_kernel_is_recognised_too() {
+    let mut zboot = vec![0u8; 0x40];
+    zboot[..2].copy_from_slice(b"MZ");
+    zboot[4..8].copy_from_slice(b"zimg");
+    zboot[0x38..0x3c].copy_from_slice(&[0xcd, 0x23, 0x82, 0x81]);
+    assert!(is_linux_arm64(&zboot));
+}
