@@ -217,15 +217,16 @@ impl<'a> Bmp<'a> {
     }
 }
 
-/// The top-left corner that centres a `width` x `height` image on `fb`, or `None` if it does
-/// not fit (edk2's `BootLogoEnableLogo`, `EdkiiPlatformLogoDisplayAttributeCenter`).
-pub fn center_position<F: Framebuffer + ?Sized>(
-    fb: &F,
-    width: u32,
-    height: u32,
-) -> Option<(u32, u32)> {
-    let x = fb.width().checked_sub(width)? / 2;
-    let y = fb.height().checked_sub(height)? / 2;
+/// Where the boot logo goes on a `screen_w` x `screen_h` screen: centred across, its centre
+/// 38.2% of the way down, the place Windows asks of a BGRT logo and the one plymouth's `bgrt`
+/// theme re-centres a logo to. Publishing exactly this keeps the splash that follows from moving
+/// it. A logo taller than twice the space above that line is centred instead; `None` if it does
+/// not fit. (The bottom never overflows: with `height <= screen_h`, 0.382·H − h/2 ≤ H − h.)
+pub fn logo_position(screen_w: u32, screen_h: u32, width: u32, height: u32) -> Option<(u32, u32)> {
+    let x = screen_w.checked_sub(width)? / 2;
+    let room = screen_h.checked_sub(height)?;
+    let golden = (u64::from(screen_h) * 382 / 1000) as u32;
+    let y = golden.checked_sub(height / 2).unwrap_or(room / 2);
     Some((x, y))
 }
 
@@ -263,12 +264,10 @@ pub fn draw_bmp<F: Framebuffer + ?Sized>(
     result
 }
 
-/// [`draw_bmp`] at the [`center_position`].
-pub fn draw_bmp_centered<F: Framebuffer + ?Sized>(
-    fb: &mut F,
-    bmp: &Bmp<'_>,
-) -> Result<Rect, BmpError> {
-    let (x, y) = center_position(fb, bmp.width(), bmp.height()).ok_or(BmpError::DoesNotFit)?;
+/// [`draw_bmp`] at the [`logo_position`].
+pub fn draw_logo<F: Framebuffer + ?Sized>(fb: &mut F, bmp: &Bmp<'_>) -> Result<Rect, BmpError> {
+    let (x, y) = logo_position(fb.width(), fb.height(), bmp.width(), bmp.height())
+        .ok_or(BmpError::DoesNotFit)?;
     draw_bmp(fb, bmp, x, y)
 }
 
@@ -482,22 +481,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn draw_centered_and_flush() {
+    fn draw_logo_and_flush() {
         let data = build(2, -1, 24, &[], &[vec![0, 0, 0xFF, 0xFF, 0, 0]]);
         let bmp = Bmp::parse(&data).unwrap();
         let mut buf = vec![Pixel::BLACK; 6 * 5];
         let mut flushes = Vec::new();
         let mut fb = LinearFramebuffer::with_flush(&mut buf, 6, 5, 6, |r| flushes.push(r)).unwrap();
-        let r = draw_bmp_centered(&mut fb, &bmp).unwrap();
-        assert_eq!(r, Rect::new(2, 2, 2, 1));
-        assert_eq!(fb.pixel(2, 2), Some(RED));
-        assert_eq!(fb.pixel(3, 2), Some(BLUE));
-        assert_eq!(fb.pixel(1, 2), Some(Pixel::BLACK));
+        let r = draw_logo(&mut fb, &bmp).unwrap();
+        // 0.382 * 5 = 1.91: row 1.
+        assert_eq!(r, Rect::new(2, 1, 2, 1));
+        assert_eq!(fb.pixel(2, 1), Some(RED));
+        assert_eq!(fb.pixel(3, 1), Some(BLUE));
+        assert_eq!(fb.pixel(1, 1), Some(Pixel::BLACK));
         assert_eq!(draw_bmp(&mut fb, &bmp, 5, 0), Err(BmpError::DoesNotFit));
         assert_eq!(flushes, [r]);
 
         let mut small = vec![Pixel::BLACK; 1];
         let mut fb = LinearFramebuffer::new(&mut small, 1, 1, 1).unwrap();
-        assert_eq!(draw_bmp_centered(&mut fb, &bmp), Err(BmpError::DoesNotFit));
+        assert_eq!(draw_logo(&mut fb, &bmp), Err(BmpError::DoesNotFit));
+    }
+
+    #[test]
+    fn the_logo_sits_centred_across_and_at_the_golden_section_down() {
+        // limina's 256x256 logo on a 1280x800 window: plymouth's re-centring puts it at
+        // 0.382 * 800 - 128 = 177.6, so publishing 177 keeps it where it is.
+        assert_eq!(logo_position(1280, 800, 256, 256), Some((512, 177)));
+        assert_eq!(logo_position(2560, 1440, 512, 512), Some((1024, 294)));
+        // Odd sizes round down, as the centring does.
+        assert_eq!(logo_position(1281, 801, 255, 255), Some((513, 178)));
+    }
+
+    #[test]
+    fn a_logo_too_tall_for_the_golden_section_is_centred_and_one_too_big_is_refused() {
+        // 0.382 * 100 = 38, less than half of 90: centred in the 10 rows left.
+        assert_eq!(logo_position(100, 100, 50, 90), Some((25, 5)));
+        assert_eq!(logo_position(100, 100, 100, 100), Some((0, 0)));
+        assert_eq!(logo_position(100, 100, 101, 10), None);
+        assert_eq!(logo_position(100, 100, 10, 101), None);
+        assert_eq!(
+            logo_position(u32::MAX, u32::MAX, 2, 2),
+            Some((u32::MAX / 2 - 1, 1_640_677_505))
+        );
     }
 }

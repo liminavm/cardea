@@ -13,8 +13,9 @@
 //! - [`font`]: 8x16 glyphs from Spleen 8x16 by Frederic Cambus
 //!   (<https://github.com/fcambus/spleen>, BSD-2-Clause; the licence is in
 //!   `fonts/LICENSE-spleen`, the BDF source in `fonts/`, the converter in `tools/bdf2rs.py`).
-//! - [`bmp`]: BMP parsing/decoding and centred drawing for the logo; the raw file stays
+//! - [`bmp`]: BMP parsing/decoding and the boot logo's placement; the raw file stays
 //!   available for the ACPI BGRT table.
+//! - [`quiet`]: quiet boot, the logo kept on the display while loaders print.
 
 #![no_std]
 
@@ -24,7 +25,9 @@ pub mod bmp;
 pub mod console;
 pub mod font;
 pub mod framebuffer;
+pub mod quiet;
 
-pub use bmp::{Bmp, BmpError, center_position, draw_bmp, draw_bmp_centered};
+pub use bmp::{Bmp, BmpError, draw_bmp, draw_logo, logo_position};
 pub use console::{ConsoleError, ModeState, Output, TextConsole, TextMode};
 pub use framebuffer::{Coalescer, Damage, Framebuffer, LinearFramebuffer, Pixel, Rect};
+pub use quiet::{QuietBoot, TextGrid};

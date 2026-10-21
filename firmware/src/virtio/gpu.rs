@@ -184,6 +184,9 @@ pub struct Gpu {
     fb: Option<mem::Pages>,
     /// Drawing not shown yet.
     pending: Coalescer,
+    /// A loader has drawn on the display itself (a graphical menu): what is on it is the
+    /// loader's, not the firmware's.
+    loader_drew: bool,
 }
 
 #[repr(C)]
@@ -295,7 +298,9 @@ impl Gpu {
         self.height = height;
         self.fb = Some(fb);
         self.pending = Coalescer::new(SHOW_INTERVAL_US);
-        self.send(Area::new(0, 0, width, height));
+        // A black screen is not a picture yet: it goes out with the first drawing on it (the
+        // logo, at boot), so the host never shows the empty frame in between.
+        self.pending.hold(Area::new(0, 0, width, height));
         true
     }
 
@@ -365,6 +370,11 @@ pub fn present() {
 /// its kernel after clearing the screen) and would otherwise leave the old picture up.
 pub fn present_due() {
     with_display(Gpu::show_due);
+}
+
+/// Whether a loader has drawn on the display through Blt rather than the text console.
+pub fn loader_drew() -> bool {
+    GPU.with(|g| g.as_ref().is_some_and(|g| g.loader_drew))
 }
 
 /// Run `f` on the display, if there is one.
@@ -539,6 +549,7 @@ unsafe extern "efiapi" fn blt(
             }
         }
         if op != Op::VideoToBuffer {
+            g.loader_drew = true;
             g.damage(v.x as u32, v.y as u32, w as u32, h as u32);
         }
         Ok(())
@@ -570,6 +581,7 @@ pub fn add(t: Transport) {
         height: 0,
         fb: None,
         pending: Coalescer::new(SHOW_INTERVAL_US),
+        loader_drew: false,
     };
     let preferred = g.display_size().unwrap_or(DEFAULT_MODE);
     g.modes.push(preferred);

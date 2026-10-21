@@ -99,6 +99,7 @@ pub fn boot() -> ! {
     tcg::secure_boot_policy();
     loop {
         bootmgr::run(&mut fw);
+        console::reveal("no bootable device");
         console::print("\r\nCardea: no bootable device found. Press any key to try again.\r\n");
         console::wait_key();
     }

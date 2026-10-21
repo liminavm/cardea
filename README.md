@@ -37,8 +37,15 @@ scripts/build.sh            # out/cardea.fd
 ```
 
 `CARDEA_LOGO=<file.bmp>` embeds a boot logo (24- or 32-bit, or 8-bit palettised,
-uncompressed), shown centred on the display and handed to an ACPI OS in the BGRT; without it the
-firmware shows none. `CARDEA_DEBUG=1` makes the firmware log its progress on the serial line.
+uncompressed), shown centred across the display with its centre 38.2% of the way down (where
+plymouth's `bgrt` theme keeps it) and handed to an ACPI OS in the BGRT; without it the firmware
+shows none. `CARDEA_DEBUG=1` makes the firmware log its progress on the serial line.
+
+The boot is quiet: loaders' text goes to the serial line, and the display keeps the logo until a
+person is needed. The text is shown, from then on and with what was printed while quiet, when a
+keystroke reaches a loader, when a loader keeps reading the keyboard for half a second (a menu, a
+prompt), or when the firmware finds nothing to boot. A loader that draws its own screen (GRUB's
+graphical menu) keeps it.
 
 ## The machine contract
 

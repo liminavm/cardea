@@ -3,12 +3,17 @@
 
 //! The graphical text console on the GOP display: a [`TextSink`] that draws cells with
 //! cardea-gfx's font and palette, in the text modes cardea-gfx lays out for the screen size.
+//!
+//! While the boot is quiet (`cardea_gfx::quiet`) the sink draws nothing: the text goes into a
+//! [`TextGrid`] and the display keeps the logo, until [`TextSink::reveal`] paints the grid.
 
 use alloc::vec::Vec;
 
-use cardea_gfx::console::PALETTE;
+use cardea_gfx::console::{DEFAULT_ATTRIBUTE, PALETTE};
 use cardea_gfx::font::{self, GLYPH_HEIGHT, GLYPH_WIDTH};
-use cardea_gfx::{Damage, Framebuffer, LinearFramebuffer, Pixel, Rect, TextConsole, TextMode};
+use cardea_gfx::{
+    Damage, Framebuffer, LinearFramebuffer, Pixel, Rect, TextConsole, TextGrid, TextMode,
+};
 
 use cardea_fallible::{OutOfMemory, try_collect};
 
@@ -21,6 +26,8 @@ struct GfxSink {
     mode: usize,
     cursor: Option<(usize, usize)>,
     damage: Damage,
+    /// The text while the boot is quiet; `None` once it is shown.
+    hidden: Option<TextGrid>,
 }
 
 /// Draw on the display's framebuffer.
@@ -36,6 +43,15 @@ fn with_fb<R>(f: impl FnOnce(&mut LinearFramebuffer<'_>) -> R) -> Option<R> {
 impl GfxSink {
     fn current(&self) -> &TextMode {
         &self.modes[self.mode]
+    }
+
+    /// A grid for the current mode's text, or an empty one without the memory for it: the text
+    /// is then on the serial line only, and a reveal shows a cleared screen.
+    fn grid(&self, attr: u8) -> TextGrid {
+        let m = self.current();
+        TextGrid::new(m.columns as usize, m.rows as usize, attr)
+            .or_else(|_| TextGrid::new(0, 0, attr))
+            .expect("an empty grid needs no memory")
     }
 
     fn cell(&self, col: usize, row: usize) -> Rect {
@@ -69,25 +85,8 @@ impl GfxSink {
         });
         self.damage.add(line);
     }
-}
 
-impl TextSink for GfxSink {
-    fn modes(&self) -> Result<Vec<(usize, usize)>, OutOfMemory> {
-        try_collect(
-            self.modes
-                .iter()
-                .map(|m| (m.columns as usize, m.rows as usize)),
-        )
-    }
-
-    fn set_mode(&mut self, mode: usize) {
-        if self.modes.get(mode).is_some_and(|m| m.columns != 0) {
-            self.mode = mode;
-        }
-        self.cursor = None;
-    }
-
-    fn put(&mut self, c: u16, attr: u8, col: usize, row: usize) {
+    fn draw_cell(&mut self, c: u16, attr: u8, col: usize, row: usize) {
         let m = self.current();
         if col >= m.columns as usize || row >= m.rows as usize {
             return;
@@ -111,7 +110,50 @@ impl TextSink for GfxSink {
         self.damage.add(r);
     }
 
+    fn draw_clear(&mut self, attr: u8) {
+        let bg = PALETTE[((attr >> 4) & 0x07) as usize];
+        self.cursor = None;
+        if let Some(r) = with_fb(|fb| {
+            let all = fb.bounds();
+            fb.fill_rect(all, bg);
+            all
+        }) {
+            self.damage.add(r);
+        }
+    }
+}
+
+impl TextSink for GfxSink {
+    fn modes(&self) -> Result<Vec<(usize, usize)>, OutOfMemory> {
+        try_collect(
+            self.modes
+                .iter()
+                .map(|m| (m.columns as usize, m.rows as usize)),
+        )
+    }
+
+    fn set_mode(&mut self, mode: usize) {
+        if self.modes.get(mode).is_some_and(|m| m.columns != 0) {
+            self.mode = mode;
+        }
+        self.cursor = None;
+        if let Some(g) = &self.hidden {
+            self.hidden = Some(self.grid(g.background()));
+        }
+    }
+
+    fn put(&mut self, c: u16, attr: u8, col: usize, row: usize) {
+        match &mut self.hidden {
+            Some(g) => g.put(c, attr, col, row),
+            None => self.draw_cell(c, attr, col, row),
+        }
+    }
+
     fn scroll_up(&mut self, attr: u8) {
+        if let Some(g) = &mut self.hidden {
+            g.scroll_up(attr);
+            return;
+        }
         self.toggle_cursor();
         self.cursor = None;
         let area = self.current().area();
@@ -141,18 +183,17 @@ impl TextSink for GfxSink {
     }
 
     fn clear(&mut self, attr: u8) {
-        let bg = PALETTE[((attr >> 4) & 0x07) as usize];
-        self.cursor = None;
-        if let Some(r) = with_fb(|fb| {
-            let all = fb.bounds();
-            fb.fill_rect(all, bg);
-            all
-        }) {
-            self.damage.add(r);
+        match &mut self.hidden {
+            Some(g) => g.clear(attr),
+            None => self.draw_clear(attr),
         }
     }
 
     fn cursor(&mut self, col: usize, row: usize, visible: bool) {
+        // No cursor over the logo; the reveal places it.
+        if self.hidden.is_some() {
+            return;
+        }
         let want = visible.then_some((col, row));
         if want == self.cursor {
             return;
@@ -160,6 +201,23 @@ impl TextSink for GfxSink {
         self.toggle_cursor();
         self.cursor = want;
         self.toggle_cursor();
+    }
+
+    fn reveal(&mut self) {
+        let Some(g) = self.hidden.take() else {
+            return;
+        };
+        // A loader drawing its own screen (GRUB's graphical menu) prints nothing worth painting
+        // over it: the text console only picks up from here.
+        if gpu::loader_drew() {
+            return;
+        }
+        self.draw_clear(g.background());
+        for (col, row, cell) in g.cells() {
+            if cell.c != b' ' as u16 || cell.attr != g.background() {
+                self.draw_cell(cell.c, cell.attr, col, row);
+            }
+        }
     }
 
     fn flush(&mut self) {
@@ -181,19 +239,28 @@ pub fn attach() {
     let Ok(modes) = try_collect((0..tc.max_mode()).filter_map(|i| tc.mode_info(i).copied())) else {
         return;
     };
-    let Ok(sink) = mem::try_box(GfxSink {
+    let mut sink = GfxSink {
         modes,
         mode: 0,
         cursor: None,
         damage: Damage::new(),
-    }) else {
+        hidden: None,
+    };
+    if console::is_quiet() {
+        sink.hidden = Some(sink.grid(DEFAULT_ATTRIBUTE));
+    }
+    let Ok(sink) = mem::try_box(sink) else {
         return;
     };
     let _ = console::add_sink(sink);
 }
 
-/// The display changed mode: the console's geometry follows the new size.
+/// The display changed mode: the console's geometry follows the new size, and a quiet boot
+/// keeps its logo on the cleared screen.
 pub fn resized() {
     console::remove_sinks();
     attach();
+    if console::is_quiet() {
+        crate::logo::redraw();
+    }
 }

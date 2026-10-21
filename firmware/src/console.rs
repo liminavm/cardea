@@ -13,6 +13,7 @@ use core::fmt::{self, Write};
 use core::ptr::null_mut;
 
 use cardea_fallible::{OutOfMemory, TryVec, try_push_back};
+use cardea_gfx::QuietBoot;
 
 use r_efi::efi::{self, Boolean, Event, Handle, Status};
 use r_efi::protocols::{
@@ -33,6 +34,8 @@ pub trait TextSink {
     fn scroll_up(&mut self, attr: u8);
     fn clear(&mut self, attr: u8);
     fn cursor(&mut self, col: usize, row: usize, visible: bool);
+    /// The boot stopped being quiet: show the text kept while it was.
+    fn reveal(&mut self);
     fn flush(&mut self);
 }
 
@@ -77,6 +80,8 @@ struct State {
     notify_registrations: usize,
     /// The registrations not yet removed.
     key_notifies: Vec<usize>,
+    /// Whether the displays show the text, or keep the logo while it goes to the serial line.
+    quiet: QuietBoot,
 }
 
 static STATE: Global<Option<State>> = Global::new(None);
@@ -585,11 +590,57 @@ fn pop_key() -> Option<stix::KeyData> {
     // A loader polling for a key has finished drawing for now.
     crate::virtio::gpu::present();
     poll_inputs();
-    with(|s, _| s.keys.pop_front()).flatten()
+    with(|s, m| {
+        let key = s.keys.pop_front();
+        // A keystroke is a person at the keyboard; reading on and on is a loader waiting for one.
+        let reveal = match key {
+            Some(k) if k.key.scan_code != 0 || k.key.unicode_char != 0 => {
+                s.quiet.key().then_some("a keystroke")
+            }
+            _ => s
+                .quiet
+                .read(arch::micros())
+                .then_some("a loader reading keys"),
+        };
+        if let Some(why) = reveal {
+            show_text(s, m, why);
+        }
+        key
+    })
+    .flatten()
+}
+
+/// The console is no longer quiet: every display shows the text from here on.
+fn show_text(s: &mut State, m: &mut View, why: &str) {
+    crate::debug!("cardea: console shown for {why}");
+    for k in s.sinks.iter_mut() {
+        k.reveal();
+        k.cursor(m.col, m.row, m.visible);
+        k.flush();
+    }
+}
+
+/// Whether the displays keep the logo rather than show the text.
+pub fn is_quiet() -> bool {
+    with(|s, _| s.quiet.is_quiet()).unwrap_or(false)
+}
+
+/// Show the text on the displays for the rest of the boot: the firmware has something to say.
+pub fn reveal(why: &str) {
+    with(|s, m| {
+        if s.quiet.reveal() {
+            show_text(s, m, why);
+        }
+    });
 }
 
 unsafe extern "efiapi" fn wait_for_key_notify(event: Event, _ctx: *mut c_void) {
     poll_inputs();
+    with(|s, m| {
+        if s.quiet.read(arch::micros()) {
+            show_text(s, m, "a loader waiting for keys");
+        }
+    });
     if with(|s, _| !s.keys.is_empty()).unwrap_or(false) {
         events::signal(event);
     }
@@ -729,6 +780,7 @@ pub fn init() {
         toggle_state: 0,
         notify_registrations: 0,
         key_notifies: Vec::new(),
+        quiet: QuietBoot::new(false),
     }));
     let wait = events::create(
         efi::EVT_NOTIFY_WAIT,

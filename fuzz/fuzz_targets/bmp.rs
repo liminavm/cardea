@@ -5,7 +5,7 @@
 
 #![no_main]
 
-use cardea_gfx::{Bmp, LinearFramebuffer, Pixel, draw_bmp, draw_bmp_centered};
+use cardea_gfx::{Bmp, LinearFramebuffer, Pixel, draw_bmp, draw_logo};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_PIXELS: u64 = 1 << 22;
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(decoded.is_ok(), rows_ok);
     let mut buf = vec![Pixel::BLACK; 64 * 48];
     let mut fb = LinearFramebuffer::new(&mut buf, 64, 48, 64).unwrap();
-    let _ = draw_bmp_centered(&mut fb, &bmp);
+    let _ = draw_logo(&mut fb, &bmp);
     let _ = draw_bmp(&mut fb, &bmp, 60, 40);
     let _ = draw_bmp(&mut fb, &bmp, 0, 0);
 });

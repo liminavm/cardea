@@ -178,6 +178,13 @@ impl Coalescer {
         self.due(now)
     }
 
+    /// Records `rect` without showing it, however long it has been: drawing that is not a
+    /// picture yet, such as a freshly cleared screen the boot logo is about to go on. The next
+    /// draw or wait shows it with whatever followed.
+    pub fn hold(&mut self, rect: Rect) {
+        self.damage.add(rect);
+    }
+
     /// What is pending, if it has waited out the interval: for a caller that is busy rather
     /// than waiting, such as a loader reading its kernel after clearing the screen.
     pub fn due(&mut self, now: u64) -> Option<Rect> {
@@ -523,6 +530,20 @@ mod tests {
         assert_eq!(c.due(10), None);
         assert_eq!(c.due(16), Some(a));
         assert_eq!(c.due(40), None);
+    }
+
+    #[test]
+    fn coalescer_hold_shows_nothing_until_the_next_draw_shows_both() {
+        let mut c = Coalescer::new(16);
+        let screen = Rect::new(0, 0, 64, 48);
+        let logo = Rect::new(16, 8, 8, 8);
+        c.hold(screen);
+        // Nothing has been shown, so a draw would be due at once, but a hold never shows.
+        c.hold(screen);
+        assert_eq!(c.add(logo, 1000), Some(screen));
+        let mut c = Coalescer::new(16);
+        c.hold(screen);
+        assert_eq!(c.take(5), Some(screen));
     }
 
     #[test]
