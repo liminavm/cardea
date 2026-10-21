@@ -279,6 +279,10 @@ extern "C" fn boot_services_phase() -> ! {
     vars::init(&m);
     runtime::load_monotonic_high();
     console::init();
+    if m.boot_menu {
+        // Before the displays attach, so they open on the text: no logo to tear down.
+        console::reveal("the VMM asked for the boot menu");
+    }
     if let Some(tpm) = m.tpm {
         let (start, _) = image_range();
         let end = core::ptr::addr_of!(__image_end) as u64;
@@ -288,7 +292,8 @@ extern "C" fn boot_services_phase() -> ! {
         tcg::init(tpm, image);
     }
     devices::connect(&m);
-    let logo = logo::show(&m);
+    // A boot that opens on the text console shows no logo, and so publishes none.
+    let logo = if m.boot_menu { None } else { logo::show(&m) };
     acpi::install(&m, logo);
     if smbios_size().is_some() {
         efi::tables::install_config_table(uefi::SMBIOS3_TABLE_GUID, SMBIOS_ADDR as *mut _);

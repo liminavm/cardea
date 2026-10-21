@@ -36,6 +36,8 @@ pub struct Machine {
     pub acpi_tables: Option<Range>,
     /// A boot logo the VMM chose (`libkrun,boot-logo`): a BMP, untrusted until parsed.
     pub boot_logo: Option<Range>,
+    /// The VMM asked for the console and the loader's menu this boot (`libkrun,boot-menu`).
+    pub boot_menu: bool,
     /// What the VMM adds to a Linux kernel's command line (`/chosen/libkrun,extra-bootargs`),
     /// copied out of the tree; longer than the buffer, it is not used at all.
     extra_bootargs: [u8; MAX_EXTRA_BOOTARGS],
@@ -60,6 +62,7 @@ impl Default for Machine {
             efi_vars: None,
             acpi_tables: None,
             boot_logo: None,
+            boot_menu: false,
             extra_bootargs: [0; MAX_EXTRA_BOOTARGS],
             extra_bootargs_len: 0,
         }
@@ -163,6 +166,10 @@ impl Machine {
             m.extra_bootargs[..args.len()].copy_from_slice(args.as_bytes());
             m.extra_bootargs_len = args.len();
         }
+        m.boot_menu = fdt
+            .find_node("/chosen")
+            .and_then(|c| c.property("libkrun,boot-menu"))
+            .is_some();
         if m.ram_end == 0 {
             return None;
         }
