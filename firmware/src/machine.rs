@@ -34,6 +34,8 @@ pub struct Machine {
     pub virtio_count: usize,
     pub efi_vars: Option<Range>,
     pub acpi_tables: Option<Range>,
+    /// A boot logo the VMM chose (`libkrun,boot-logo`): a BMP, untrusted until parsed.
+    pub boot_logo: Option<Range>,
     /// What the VMM adds to a Linux kernel's command line (`/chosen/libkrun,extra-bootargs`),
     /// copied out of the tree; longer than the buffer, it is not used at all.
     extra_bootargs: [u8; MAX_EXTRA_BOOTARGS],
@@ -57,6 +59,7 @@ impl Default for Machine {
             virtio_count: 0,
             efi_vars: None,
             acpi_tables: None,
+            boot_logo: None,
             extra_bootargs: [0; MAX_EXTRA_BOOTARGS],
             extra_bootargs_len: 0,
         }
@@ -137,6 +140,7 @@ impl Machine {
                     }
                     "libkrun,efi-variable-store" => m.efi_vars = first_reg(node),
                     "libkrun,acpi-tables" => m.acpi_tables = first_reg(node),
+                    "libkrun,boot-logo" => m.boot_logo = first_reg(node),
                     _ => continue,
                 }
                 break;

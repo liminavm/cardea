@@ -387,6 +387,24 @@ pub fn add_window(
     Ok(Window { base, size })
 }
 
+/// Copy the VMM's read-only window at `base` into `out`, if it lies in the low memory the
+/// identity map makes normal (below `arch::LOW_NORMAL_END`, above the null page): anywhere else
+/// is a device, or RAM the map hands out.
+pub fn copy_low_window(base: u64, out: &mut [u8]) -> Result<(), Error> {
+    let end = base
+        .checked_add(out.len() as u64)
+        .ok_or(Error::InvalidParameter)?;
+    if base < PAGE || end > crate::arch::LOW_NORMAL_END {
+        return Err(Error::InvalidParameter);
+    }
+    // SAFETY: `out.len()` bytes at `base`, inside the low memory the identity map makes normal
+    // and the VMM backs, only read; `out` is the firmware's own memory, allocated from RAM, so
+    // the two do not overlap.
+    let window = unsafe { core::slice::from_raw_parts(base as *const u8, out.len()) };
+    out.copy_from_slice(window);
+    Ok(())
+}
+
 pub fn allocate_pool(kind: u32, size: usize) -> Result<*mut u8, Error> {
     MEMORY.with(|m| m.allocate_pool(kind, size))
 }

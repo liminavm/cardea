@@ -156,7 +156,7 @@ static mut L2_LOW: Table = Table([0; 512]);
 
 /// The low region holding firmware-owned memory (flash or loaded image, variable store, ACPI
 /// tables); everything else in the first GiB is MMIO.
-const LOW_NORMAL_END: u64 = 0x0800_0000;
+pub const LOW_NORMAL_END: u64 = 0x0800_0000;
 
 fn block(addr: u64, normal: bool) -> u64 {
     let attrs = if normal {
