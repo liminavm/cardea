@@ -11,7 +11,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Buf, Queue, Transport};
+use super::{Queue, Received, Transport};
 use crate::console;
 use crate::sync::Global;
 
@@ -27,12 +27,11 @@ struct Event {
     value: u32,
 }
 
-/// One keyboard: its queue and the event buffers the device fills. The buffers live with the
-/// queue and the keyboard is never dropped before its device is reset, which is what the
-/// device needs of them.
+/// One keyboard: its queue and the event buffers the device fills, which are never freed: a
+/// device that ignored its reset could still write them.
 struct Keyboard {
     queue: Queue,
-    events: Vec<Event>,
+    events: Received<Event>,
 }
 
 static KEYBOARDS: Global<Vec<Keyboard>> = Global::new(Vec::new());
@@ -73,13 +72,11 @@ pub fn add(t: Transport) {
         return;
     };
     t.driver_ok();
-    let mut events = alloc::vec![Event::default(); queue.size() as usize];
-    let bufs: Vec<Buf<'_>> = events.iter_mut().map(Buf::device_writes).collect();
-    if queue.post_receive(&bufs).is_err() {
+    let buffers = alloc::vec![Event::default(); queue.size() as usize].leak();
+    let Ok(events) = queue.post_receive(buffers) else {
         queue.shutdown();
         return;
-    }
-    drop(bufs);
+    };
     KEYBOARDS.with(|k| k.push(Keyboard { queue, events }));
 }
 
@@ -179,7 +176,7 @@ pub fn poll() {
                         break;
                     };
                     if len as usize >= core::mem::size_of::<Event>()
-                        && let Some(e) = k.events.get(i as usize).copied()
+                        && let Some(e) = k.events.get(i)
                         && e.kind == EV_KEY
                     {
                         pressed[n] = (e.code, e.value);

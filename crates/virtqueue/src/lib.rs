@@ -13,9 +13,12 @@
 //! The device is trusted in intent and parsed like anything else. A used entry naming a
 //! descriptor the driver did not post, or a length longer than the buffers it could have
 //! written, is [`Error::Malformed`]; a request that does not complete in time is
-//! [`Error::Timeout`]. Either way the queue resets the device, so no DMA can land in a buffer
-//! after the call that lent it returns, and the queue is dead: every later call answers
-//! [`Error::Dead`] without touching the ring.
+//! [`Error::Timeout`]. Either way the queue resets the device, and the queue is dead: every later
+//! call answers [`Error::Dead`] without touching the ring.
+//!
+//! No DMA lands in memory its lender has back. A request's buffers are lent until it returns, and
+//! it panics rather than return while a device that ignored its reset could still write them.
+//! Buffers the device fills at its own pace are lent for good ([`Received`]).
 
 #![no_std]
 
@@ -99,8 +102,8 @@ impl Layout {
 }
 
 /// One buffer of a request. The borrow it was made from lasts as long as the `Buf`, and a
-/// request holds its buffers until the device completed it or was reset, so the device never
-/// writes a buffer its lender has taken back.
+/// request holds its buffers until the device completed it or acknowledged a reset, so the device
+/// never writes a buffer its lender has taken back.
 #[derive(Clone, Copy)]
 pub struct Buf<'a> {
     addr: u64,
@@ -131,17 +134,6 @@ impl<'a> Buf<'a> {
         }
     }
 
-    /// A buffer at an address and length the caller vouches for (the firmware's block buffers
-    /// are a caller's, lent through the UEFI ABI).
-    pub fn raw(addr: u64, len: u32, device_writes: bool) -> Buf<'a> {
-        Buf {
-            addr,
-            len,
-            device_writes,
-            borrow: PhantomData,
-        }
-    }
-
     pub fn addr(&self) -> u64 {
         self.addr
     }
@@ -156,6 +148,17 @@ impl<'a> Buf<'a> {
 
     pub fn is_device_written(&self) -> bool {
         self.device_writes
+    }
+}
+
+/// Buffers lent to the device for good: it may fill any it holds at any moment until it
+/// acknowledges a reset, so there is no way to have their memory back, only to read them.
+pub struct Received<T: 'static>(&'static mut [T]);
+
+impl<T: Copy> Received<T> {
+    /// What buffer `i` holds, if there is one.
+    pub fn get(&self, i: u16) -> Option<T> {
+        self.0.get(usize::from(i)).copied()
     }
 }
 
@@ -257,10 +260,22 @@ impl Queue {
     }
 
     /// Reset the device and refuse everything from now on. Returns the error it was given, so
-    /// a failing path reads `return self.kill(dev, e)`.
+    /// a failing path reads `return self.kill(dev, e)`. Not for a request, whose buffers go
+    /// back to their lender: that is [`Queue::fail_request`].
     fn kill(&mut self, dev: &mut impl Device, e: Error) -> Error {
         self.state = State::Dead;
         dev.reset();
+        e
+    }
+
+    /// [`Queue::kill`] for a request, whose caller has its buffers back when it returns: with a
+    /// device that may still write them there is nothing safe to return to.
+    fn fail_request(&mut self, dev: &mut impl Device, e: Error) -> Error {
+        self.state = State::Dead;
+        assert!(
+            dev.reset(),
+            "a virtio device did not acknowledge its reset ({e:?}) and may still write a request's buffers"
+        );
         e
     }
 
@@ -330,7 +345,7 @@ impl Queue {
     /// Submit one request (a chain of `bufs` at descriptors `0..bufs.len()`) and wait up to
     /// `timeout_us` for the device to complete it. Returns the bytes the device wrote. The
     /// buffers stay lent until this returns, and it returns only once the device completed the
-    /// request or was reset.
+    /// request or acknowledged a reset; it panics when the device does neither.
     pub fn request<'a>(
         &mut self,
         dev: &mut impl Device,
@@ -358,7 +373,7 @@ impl Queue {
                 break e;
             }
             if dev.micros().wrapping_sub(start) > timeout_us {
-                return Err(self.kill(dev, Error::Timeout));
+                return Err(self.fail_request(dev, Error::Timeout));
             }
             core::hint::spin_loop();
         };
@@ -369,27 +384,30 @@ impl Queue {
             id == 0 && self.holds(0),
             writable,
         ) {
-            return Err(self.kill(dev, Error::Malformed(m)));
+            return Err(self.fail_request(dev, Error::Malformed(m)));
         }
         self.set_held(0, false);
         Ok(len)
     }
 
     /// Give the device buffers to fill at its own pace (input events): descriptor `i` is
-    /// `bufs[i]`, each its own chain. The buffers must outlive the queue; the device keeps
-    /// their addresses until it is reset.
-    pub fn post_receive(&mut self, dev: &mut impl Device, bufs: &[Buf<'_>]) -> Result<(), Error> {
+    /// `bufs[i]`, each its own chain.
+    pub fn post_receive<T>(
+        &mut self,
+        dev: &mut impl Device,
+        bufs: &'static mut [T],
+    ) -> Result<Received<T>, Error> {
         self.live()?;
         if bufs.len() > self.layout.size as usize {
             return Err(Error::BadRequest);
         }
-        for (k, b) in bufs.iter().enumerate() {
+        for (k, b) in bufs.iter_mut().enumerate() {
             let i = k as u16;
-            self.write_desc(dev, i, b, None);
+            self.write_desc(dev, i, &Buf::device_writes(b), None);
             self.set_held(i, true);
             self.publish(dev, i);
         }
-        Ok(())
+        Ok(Received(bufs))
     }
 
     /// A buffer the device has filled since the last call: (descriptor index, bytes written),

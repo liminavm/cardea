@@ -145,7 +145,7 @@ fuzz_target!(|data: &[u8]| {
         clock: Cell::new(0),
     };
     let mut q = Queue::new(0, layout);
-    let mut events = vec![[0u8; 8]; size as usize];
+    let events = Box::into_raw(vec![[0u8; 8]; size as usize].into_boxed_slice());
     let header = [0u8; 16];
     let mut data_buf = [0u8; 64];
     let mut dead = false;
@@ -163,8 +163,9 @@ fuzz_target!(|data: &[u8]| {
                 q.request(&mut dev, &bufs[..n], 8).map(|_| ())
             }
             1 if !posted => {
-                let bufs: Vec<Buf<'_>> = events.iter_mut().map(Buf::device_writes).collect();
-                let r = q.post_receive(&mut dev, &bufs);
+                // SAFETY: made below for this run, borrowed only here, and freed after the
+                // queue and the fake device, which holds no more than addresses.
+                let r = q.post_receive(&mut dev, unsafe { &mut *events }).map(|_| ());
                 posted = r.is_ok();
                 r
             }
@@ -188,4 +189,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(q.is_live(), !dead);
         assert_eq!(dev.resets, u32::from(dead));
     }
+    // SAFETY: made above; the one borrow of it ended with the call it was lent to.
+    drop(unsafe { Box::from_raw(events) });
 });

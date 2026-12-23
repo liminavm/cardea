@@ -17,7 +17,7 @@ pub mod rng;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
-pub use cardea_virtqueue::{Buf, Error};
+pub use cardea_virtqueue::{Buf, Error, Received};
 use cardea_virtqueue::{Device, Layout};
 use r_efi::efi;
 
@@ -273,7 +273,8 @@ impl Queue {
     /// Submit one request and wait for the device to complete it. Returns the number of bytes
     /// the device wrote. Requests are serialised: the firmware never has two in flight on a
     /// queue. The buffers stay lent until this returns, and it returns only once the device
-    /// completed the request or was reset, so no DMA lands in them afterwards.
+    /// completed the request or acknowledged a reset, so no DMA lands in them afterwards; it
+    /// panics when the device does neither.
     pub fn request(&mut self, bufs: &[Buf<'_>]) -> Result<u32, Error> {
         let r = self.queue.request(&mut self.ring, bufs, TIMEOUT_US);
         self.ring.transport.ack_interrupts();
@@ -287,8 +288,8 @@ impl Queue {
     }
 
     /// Give the device buffers to fill at its own pace (input events): descriptor `i` is
-    /// buffer `i`. The buffers must live as long as the device holds them: until it is reset.
-    pub fn post_receive(&mut self, bufs: &[Buf<'_>]) -> Result<(), Error> {
+    /// buffer `i`.
+    pub fn post_receive<T>(&mut self, bufs: &'static mut [T]) -> Result<Received<T>, Error> {
         self.queue.post_receive(&mut self.ring, bufs)
     }
 

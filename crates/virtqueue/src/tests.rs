@@ -37,6 +37,8 @@ struct Fake {
     used_idx: u16,
     notifies: u32,
     resets: u32,
+    /// Whether a reset is acknowledged; the device may still write its buffers when not.
+    acknowledges: bool,
     /// Advances on every read, so a device that never answers runs out of time.
     clock: Cell<u64>,
     /// Heads the device took from the available ring, in order.
@@ -54,6 +56,7 @@ impl Fake {
             used_idx: 0,
             notifies: 0,
             resets: 0,
+            acknowledges: true,
             clock: Cell::new(0),
             taken: Vec::new(),
         }
@@ -140,7 +143,7 @@ impl Device for Fake {
     }
     fn reset(&mut self) -> bool {
         self.resets += 1;
-        true
+        self.acknowledges
     }
     fn micros(&self) -> u64 {
         let now = self.clock.get();
@@ -241,6 +244,19 @@ fn a_timeout_resets_the_device_and_kills_the_queue() {
     assert_eq!(dev.resets, 1, "and resets the device once");
 }
 
+/// A device that does not acknowledge its reset may still write the request's buffers, which the
+/// caller has back once the request returns: it must not return.
+#[test]
+#[should_panic(expected = "did not acknowledge its reset")]
+fn a_request_never_returns_buffers_the_device_may_still_write() {
+    let mut dev = Fake::new(8, Answer::Never);
+    dev.acknowledges = false;
+    let mut q = Queue::new(0, dev.layout);
+    let header = [1u8; 16];
+    let mut data = [0u8; 64];
+    let _ = q.request(&mut dev, &blk_like(&header, &mut data), TIMEOUT);
+}
+
 #[test]
 fn a_used_entry_naming_a_foreign_descriptor_is_malformed() {
     let mut dev = Fake::new(8, Answer::WithId(5));
@@ -310,7 +326,8 @@ fn a_length_beyond_the_writable_bytes_is_malformed() {
 fn a_request_cannot_exceed_the_ring() {
     let mut dev = Fake::new(2, Answer::Complete);
     let mut q = Queue::new(0, dev.layout);
-    let bufs = [Buf::raw(0x1000, 16, false); 3];
+    let header = [1u8; 16];
+    let bufs = [Buf::device_reads(&header); 3];
     assert_eq!(q.request(&mut dev, &bufs, TIMEOUT), Err(Error::BadRequest));
     assert_eq!(q.request(&mut dev, &[], TIMEOUT), Err(Error::BadRequest));
     assert!(q.is_live(), "the caller's mistake is not the device's");
@@ -345,9 +362,8 @@ fn the_used_index_wraps_past_65535() {
 fn receive_buffers_are_polled_and_recycled() {
     let mut dev = Fake::new(4, Answer::Never);
     let mut q = Queue::new(0, dev.layout);
-    let mut events = [[0u8; 8]; 4];
-    let bufs: Vec<Buf<'_>> = events.iter_mut().map(Buf::device_writes).collect();
-    q.post_receive(&mut dev, &bufs).unwrap();
+    let events = Vec::leak([[0u8; 8]; 4].to_vec());
+    q.post_receive(&mut dev, events).unwrap();
     assert_eq!(dev.taken, [0, 1, 2, 3]);
     assert_eq!(q.poll_used(&mut dev), Ok(None));
     // The device fills 2, then 0.
@@ -377,9 +393,8 @@ fn receive_buffers_are_polled_and_recycled() {
 fn a_device_completing_a_buffer_it_does_not_hold_is_malformed() {
     let mut dev = Fake::new(4, Answer::Never);
     let mut q = Queue::new(0, dev.layout);
-    let mut events = [[0u8; 8]; 2];
-    let bufs: Vec<Buf<'_>> = events.iter_mut().map(Buf::device_writes).collect();
-    q.post_receive(&mut dev, &bufs).unwrap();
+    let events = Vec::leak([[0u8; 8]; 2].to_vec());
+    q.post_receive(&mut dev, events).unwrap();
     // Descriptor 3 exists in the ring but was never posted.
     dev.push_used(3, 8);
     assert_eq!(
@@ -393,9 +408,8 @@ fn a_device_completing_a_buffer_it_does_not_hold_is_malformed() {
 fn a_device_completing_the_same_buffer_twice_is_malformed() {
     let mut dev = Fake::new(4, Answer::Twice);
     let mut q = Queue::new(0, dev.layout);
-    let mut events = [[0u8; 8]; 1];
-    let bufs: Vec<Buf<'_>> = events.iter_mut().map(Buf::device_writes).collect();
-    q.post_receive(&mut dev, &bufs).unwrap();
+    let events = Vec::leak([[0u8; 8]; 1].to_vec());
+    q.post_receive(&mut dev, events).unwrap();
     assert_eq!(q.poll_used(&mut dev), Ok(Some((0, 8))));
     assert_eq!(
         q.poll_used(&mut dev),

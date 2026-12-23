@@ -91,48 +91,55 @@ impl VirtioBlk {
         self.transport.base
     }
 
-    fn rw(&mut self, kind: u32, sector: u64, addr: u64, len: usize) -> Result<(), IoError> {
-        // The device transfers whole sectors (virtio 1.2 §5.2.6): anything else is a caller's
-        // mistake, refused here rather than sent.
-        if !len.is_multiple_of(512) {
+    /// Move one request's `data`, the `index`-th [`MAX_REQUEST`] of a transfer from `sector`.
+    fn transfer(
+        &mut self,
+        kind: u32,
+        sector: u64,
+        index: usize,
+        data: Buf<'_>,
+    ) -> Result<(), IoError> {
+        let queue = self.queue.as_mut().ok_or(IoError)?;
+        let header = Header {
+            kind,
+            reserved: 0,
+            sector: sector
+                .checked_add((index * (MAX_REQUEST / 512)) as u64)
+                .ok_or(IoError)?,
+        };
+        let mut status = 0xffu8;
+        queue
+            .request(&[
+                Buf::device_reads(&header),
+                data,
+                Buf::device_writes(&mut status),
+            ])
+            .map_err(|_| IoError)?;
+        if status == S_OK { Ok(()) } else { Err(IoError) }
+    }
+
+    /// Read `buf.len()` bytes starting at 512-byte sector `sector`. The device transfers whole
+    /// sectors (virtio 1.2 §5.2.6): anything else is a caller's mistake, refused rather than
+    /// sent.
+    pub fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        if !buf.len().is_multiple_of(512) {
             return Err(IoError);
         }
-        let queue = self.queue.as_mut().ok_or(IoError)?;
-        let mut done = 0usize;
-        while done < len {
-            let chunk = (len - done).min(MAX_REQUEST);
-            let header = Header {
-                kind,
-                reserved: 0,
-                sector: sector.checked_add((done / 512) as u64).ok_or(IoError)?,
-            };
-            let mut status = 0xffu8;
-            let data = Buf::raw(addr + done as u64, chunk as u32, kind == T_IN);
-            queue
-                .request(&[
-                    Buf::device_reads(&header),
-                    data,
-                    Buf::device_writes(&mut status),
-                ])
-                .map_err(|_| IoError)?;
-            if status != S_OK {
-                return Err(IoError);
-            }
-            done += chunk;
+        for (i, chunk) in buf.chunks_mut(MAX_REQUEST).enumerate() {
+            self.transfer(T_IN, sector, i, Buf::device_writes(chunk))?;
         }
         Ok(())
     }
 
-    /// Read `buf.len()` bytes starting at 512-byte sector `sector`.
-    pub fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        self.rw(T_IN, sector, buf.as_mut_ptr() as u64, buf.len())
-    }
-
+    /// Write whole sectors, as [`VirtioBlk::read`] reads them.
     pub fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), IoError> {
-        if self.read_only {
+        if self.read_only || !buf.len().is_multiple_of(512) {
             return Err(IoError);
         }
-        self.rw(T_OUT, sector, buf.as_ptr() as u64, buf.len())
+        for (i, chunk) in buf.chunks(MAX_REQUEST).enumerate() {
+            self.transfer(T_OUT, sector, i, Buf::device_reads(chunk))?;
+        }
+        Ok(())
     }
 
     pub fn flush(&mut self) -> Result<(), IoError> {

@@ -1029,9 +1029,16 @@ SABOTAGES = [
     (
         'a request that timed out may leave the queue live',
         'crates/virtqueue/src/lib.rs',
-        '                return Err(self.kill(dev, Error::Timeout));',
+        '                return Err(self.fail_request(dev, Error::Timeout));',
         '                return Err(Error::Timeout);',
         'cardea-virtqueue:a_timeout_resets_the_device_and_kills_the_queue',
+    ),
+    (
+        'a request may return buffers a device that ignored its reset still writes',
+        'crates/virtqueue/src/lib.rs',
+        '            return Err(self.fail_request(dev, Error::Timeout));',
+        '            return Err(self.kill(dev, Error::Timeout));',
+        'cardea-virtqueue:a_request_never_returns_buffers_the_device_may_still_write',
     ),
     (
         'a device may offer fewer descriptors than one request needs',
