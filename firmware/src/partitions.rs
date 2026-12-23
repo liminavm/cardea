@@ -5,6 +5,8 @@
 //! what order (GPT, then El Torito, then MBR, as edk2's PartitionDxe), is `cardea_partition`'s;
 //! this module publishes what it found.
 
+#![forbid(unsafe_code)]
+
 use core::num::NonZeroU64;
 
 use cardea_fallible::try_vec;

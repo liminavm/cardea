@@ -12,7 +12,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::ptr::{addr_of_mut, null_mut};
+use core::ptr::null_mut;
 
 use cardea_tpm::events::Guid as TGuid;
 use cardea_tpm::tcg2::{self, Tcg2Error, Variables};
@@ -183,10 +183,7 @@ pub fn init(base: u64, firmware: &[u8]) {
     TCG.set(Some(boot));
 
     let mut h: Handle = null_mut();
-    let _ = handles::install_many(
-        &mut h,
-        &[(PROTOCOL_GUID, addr_of_mut!(PROTOCOL) as *mut c_void)],
-    );
+    let _ = handles::install_many(&mut h, &[(PROTOCOL_GUID, PROTOCOL.as_ptr() as *mut c_void)]);
     tables::install_config_table(FINAL_EVENTS_TABLE_GUID, final_base as *mut c_void);
     let _ = events::create(
         efi::EVT_NOTIFY_SIGNAL,
@@ -280,7 +277,7 @@ struct Protocol {
         unsafe extern "efiapi" fn(*mut Protocol, *mut u32, *mut u32) -> Status,
 }
 
-static mut PROTOCOL: Protocol = Protocol {
+static PROTOCOL: Global<Protocol> = Global::new(Protocol {
     get_capability,
     get_event_log,
     hash_log_extend_event,
@@ -288,7 +285,7 @@ static mut PROTOCOL: Protocol = Protocol {
     get_active_pcr_banks,
     set_active_pcr_banks,
     get_result_of_set_active_pcr_banks,
-};
+});
 
 unsafe extern "efiapi" fn get_capability(this: *mut Protocol, cap: *mut u8) -> Status {
     // SAFETY: the caller's EFI_TCG2_BOOT_SERVICE_CAPABILITY, whose first byte is its size

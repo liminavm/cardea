@@ -8,6 +8,8 @@
 //! window and parsed from the copy, and anything the BMP parser refuses gets the built-in logo
 //! instead.
 
+#![forbid(unsafe_code)]
+
 use cardea_gfx::{Bmp, LinearFramebuffer, Rect, draw_logo};
 use r_efi::efi;
 

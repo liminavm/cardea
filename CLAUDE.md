@@ -40,7 +40,12 @@ crate where a test can reach it.
 - `mem.rs` — the page allocator and the heap;
 - `sync.rs` — `Global`, the one way to hold mutable firmware state;
 - `abi.rs` — the caller contract, once: out-parameters, slices, GUID copies, pool buffers;
-- the UEFI ABI: each protocol's `extern "efiapi"` entry points, and the tables handed to the OS.
+- `virtio/mod.rs` — the virtqueues' memory, which devices read and write by DMA;
+- `machine.rs`, `peload.rs`, `main.rs` — the VMM's device tree, an image's pages while it is loaded,
+  and the hand-over from the reset path, with the SMBIOS tables found there;
+- the UEFI ABI: each protocol's `extern "efiapi"` entry points, the tables handed to the OS
+  (`acpi.rs` and the VMM's windows it reads them from among them), and the boot manager's
+  (`bds.rs`) use of installed interfaces.
 
 An entry point is a translation, like an FFI shim. It checks what the specification says it must
 (null, alignment, sizes, flag combinations), turns raw pointers into values through `abi.rs`
@@ -48,9 +53,7 @@ once, and calls safe code that never sees a pointer or an `efi::Status`. Every `
 `SAFETY:` comment naming the invariant and who upholds it. An `unsafe` block outside these places
 is a design failure: the types are wrong. The lints hold this: `firmware/Cargo.toml` denies
 `clippy::undocumented_unsafe_blocks` and `unsafe_op_in_unsafe_fn`, and a module with no business
-holding `unsafe` says `#![forbid(unsafe_code)]`. A module still waiting for its shim carries an
-`#![expect(clippy::undocumented_unsafe_blocks)]`, which fails once the module is clean, so the
-list only shrinks.
+holding `unsafe` says `#![forbid(unsafe_code)]`.
 
 **Device registers are touched only through `mmio.rs`.** A volatile access leaves the instruction
 to the compiler. It has picked a sign-extending load (`ldrsb`), which a hypervisor emulating the
@@ -88,9 +91,10 @@ while a device still DMAs into it. The fix is structural (one owner, everything 
 that fails on its own when the thing is gone), never another cleanup call at one more site. The
 test of a fix is whether a future call site can still get it wrong.
 
-**Mutable state lives in `Global`s, each owned by one module.** No `static mut`: a `Global` turns
+**Mutable state lives in `Global`s, each owned by one module.** No `static mut` but the
+translation tables in `arch.rs`, which the MMU itself walks: a `Global` turns
 a re-entrant access (an event notify or a loaded image calling back in) into a loud panic rather
-than two `&mut` to one thing. The only exceptions are structures whose address the OS is handed
+than two `&mut` to one thing. The only state reached around it is structures whose address the OS is handed
 and keeps (the system table, runtime services, protocol interfaces), which `Global::as_ptr`
 provides.
 

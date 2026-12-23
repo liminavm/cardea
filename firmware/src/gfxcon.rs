@@ -7,6 +7,8 @@
 //! While the boot is quiet (`cardea_gfx::quiet`) the sink draws nothing: the text goes into a
 //! [`TextGrid`] and the display keeps the logo, until [`TextSink::reveal`] paints the grid.
 
+#![forbid(unsafe_code)]
+
 use alloc::vec::Vec;
 
 use cardea_gfx::console::{DEFAULT_ATTRIBUTE, PALETTE};

@@ -13,6 +13,8 @@
 //! translated (`runtime.rs`); failures are the store's [`Error`], which `runtime.rs` answers as
 //! a status.
 
+#![forbid(unsafe_code)]
+
 pub use cardea_varstore::Status as Error;
 use cardea_varstore::{HeaderFormat, Phase, Stores, VarStore, VariableInfo, Volatility};
 use r_efi::efi::{self, Guid};
