@@ -13,6 +13,8 @@
 
 #![no_std]
 
+pub mod published;
+
 pub const PAGE: u64 = 4096;
 const PAGE_SHIFT: u32 = 12;
 

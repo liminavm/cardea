@@ -102,6 +102,20 @@ SABOTAGES = [
         'cardea-memmap:pages_being_freed_are_handed_to_nobody',
     ),
     (
+        'a table may be freed while the OS is still pointed at it',
+        'crates/memmap/src/published.rs',
+        '    let old = p.record(Some(new));\n    if !p.publish()\n',
+        '    let mut old = p.record(Some(new));\n    if let Some(t) = old.take() {\n        p.free(t);\n    }\n    if !p.publish()\n',
+        'cardea-memmap:a_table_replaced_while_it_is_announced_leaves_the_newest_one',
+    ),
+    (
+        'a table that could not be named may stay on record',
+        'crates/memmap/src/published.rs',
+        '        && let Some(unnamed) = p.record(None)\n',
+        '        && let Some(unnamed) = None\n',
+        'cardea-memmap:a_table_that_cannot_be_named_is_freed',
+    ),
+    (
         'a split block may lose its access flag',
         'crates/mmu/src/lib.rs',
         '            *e = (base + ((i as u64) << shift(child))) | attrs | kind;\n',

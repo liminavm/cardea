@@ -16,6 +16,7 @@
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
+use cardea_memmap::published::{self, Publisher};
 use cardea_mmu::{Access, Error, PAGE, Tables};
 use r_efi::efi::{self, Handle, PhysicalAddress, Status};
 use r_efi::protocols::memory_attribute as ma;
@@ -263,14 +264,30 @@ pub fn install_table() {
     buf[0..4].copy_from_slice(&efi::MEMORY_ATTRIBUTES_TABLE_VERSION.to_le_bytes());
     buf[4..8].copy_from_slice(&(n as u32).to_le_bytes());
     buf[8..12].copy_from_slice(&(DESCRIPTOR_SIZE as u32).to_le_bytes());
-    if tables::install_config_table(efi::MEMORY_ATTRIBUTES_TABLE_GUID, p as *mut c_void)
-        != Status::SUCCESS
-    {
-        let _ = mem::free_pool(p);
-        return;
+    published::replace(&mut Published, (p, described));
+}
+
+/// The memory attributes table as the OS finds it: recorded in `TABLE`, named in the
+/// configuration table, freed to the pool.
+struct Published;
+
+impl Publisher for Published {
+    type Table = (*mut u8, u64);
+
+    fn record(&mut self, table: Option<Self::Table>) -> Option<Self::Table> {
+        TABLE.with(|t| core::mem::replace(t, table))
     }
-    if let Some((old, _)) = TABLE.with(|t| t.replace((p, described))) {
-        let _ = mem::free_pool(old);
+
+    fn publish(&mut self) -> bool {
+        let Some((p, _)) = TABLE.with(|t| *t) else {
+            return false;
+        };
+        tables::install_config_table(efi::MEMORY_ATTRIBUTES_TABLE_GUID, p as *mut c_void)
+            == Status::SUCCESS
+    }
+
+    fn free(&mut self, (p, _): Self::Table) {
+        let _ = mem::free_pool(p);
     }
 }
 
