@@ -392,7 +392,7 @@ SABOTAGES = [
     (
         'a protocol held BY_DRIVER may be uninstalled',
         'crates/handles/src/db.rs',
-        '        if ps[i].held() {\n            return Err(Error::InUse);\n        }\n',
+        '            if i.held() {\n                return Err(Error::InUse);\n            }\n',
         '',
         'cardea-handles:a_protocol_held_by_driver_is_not_removed_until_its_agent_is_gone',
     ),
