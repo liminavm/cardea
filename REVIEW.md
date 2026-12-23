@@ -63,8 +63,24 @@ is a mismatch.
   Cardea has no Secure Boot. *Pinned by* `attribute_rules`.
 - **Active PCR banks that Cardea cannot hash are left alone**, with a message on the serial line.
   edk2 would reallocate the banks and reset the machine. *No test* of the choice itself.
-- **A variable read before any image runs halts when memory is short**, instead of answering "absent":
-  a wrong measurement is worse than a stopped boot (e2ab535). *No test.*
+- **The boot manager and the variable reads it makes halt when memory is short**, before the first
+  image and between images: a variable answered "absent" for want of memory would be measured wrong
+  or boot the wrong option, and a boot manager without memory cannot go on (e2ab535). An image can
+  bring this about by keeping the firmware's memory when it returns. *No test.*
+- **SetWatchdogTimer answers SUCCESS and arms nothing.** A VM has no watchdog, and the boot
+  manager's five-minute default would only reset a guest that is slow. A loader that hangs after
+  arming it is not reset. *No test.*
+- **RegisterKeyNotify accepts a registration and never calls it.** No loader depends on hot keys.
+  `register_key_notify_needs_a_key_and_a_function` pins the arguments and the handle, not the
+  silence.
+- **ConnectController and DisconnectController only check the handle.** The firmware binds its own
+  drivers when it finds the devices, and an image's driver binding is never called. *No test.*
+- **LoadImage by path reads only the volumes the firmware mounted.** A path on a file system an image
+  installed is NOT_FOUND, and neither LoadFile nor LoadFile2 is looked for. *No test.*
+- **SetVirtualAddressMap and ConvertPointer are UNSUPPORTED**, which the RT properties table tells the
+  OS; edk2 supports both. Linux then keeps a 1:1 mapping for runtime calls. *No test.*
+- **A variable store that does not parse is left as it is** and the boot runs on RAM; see "A refusal
+  that destroys" above. Repairing or replacing it is the VMM's to do.
 - **The framebuffer is leaked at shutdown** (18f9d21). *No test:* the sign of a regression is the
   serial line "an ExitBootServices notification changed the memory map".
 - **InstallMultipleProtocolInterfaces and UninstallMultipleProtocolInterfaces take at most 15 pairs**
