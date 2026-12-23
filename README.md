@@ -23,6 +23,13 @@ boot manager → OS loader → runtime services.
 | `crates/mmu` | Per-page access attributes on the identity map, splitting blocks only where a change needs it |
 | `crates/tpm` | TPM 2.0 over TIS, and the TCG crypto-agile event log |
 | `crates/gfx` | Framebuffer text console, font, BMP decoding |
+| `crates/memmap` | The UEFI memory map: allocating, freeing and retyping pages |
+| `crates/virtqueue` | Split virtqueues, against a device that may answer badly |
+| `crates/acpi` | The VMM's ACPI tables: checking them and adding the BGRT |
+| `crates/fdt` | The flattened device tree |
+| `crates/time` | `EFI_TIME` and the seconds a real-time clock counts |
+| `crates/bounds` | The bounds checks on what a caller passes the protocol entry points |
+| `crates/fallible` | Allocation that reports failure instead of halting |
 | `harness/hostile` | A UEFI application that calls the firmware's services as a hostile image would |
 | `harness/fat-oom` | The FAT driver under an allocator that refuses the k-th and every later allocation |
 | `harness/handles-oom` | The handle database under the same allocator |
@@ -57,9 +64,14 @@ Cardea reads the machine from the device tree the VMM passes in `x0` (or finds a
 
 - RAM, the PL011 console, the PL031 RTC, PSCI and its conduit, virtio-mmio devices, a TPM TIS
   (`tcg,tpm-tis-mmio`);
-- `libkrun,efi-variable-store`: a file-backed range holding the variable store, kept across boots;
+- `libkrun,efi-variable-store`: a file-backed range holding the variable store, kept across boots.
+  A blank or erased range is formatted. One that holds anything else and does not parse is left
+  untouched: the boot then keeps its variables in RAM, and only the serial line says so;
 - `libkrun,acpi-tables`: a range holding ACPI tables, RSDP first. When present the OS gets ACPI
-  and not the device tree.
+  and not the device tree;
+- in `/chosen`, `libkrun,extra-bootargs`: a string of at most 256 bytes added to the command line of
+  a Linux kernel started through its EFI stub (a longer one is ignored), and `libkrun,boot-menu`:
+  when present, the boot opens on the text console, with no logo, so that a loader's menu shows.
 
 SMBIOS tables written by the VMM at `0x4000_F000` are passed through.
 

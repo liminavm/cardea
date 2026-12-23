@@ -133,8 +133,8 @@ Each property is held by the cheapest checker that can hold it, and every checke
   (`<package>:<test filter>`, `kani:<package>:<module::proofs::name>`, `oom:<harness>:<test
   filter>`, `lint:<package>` or `hostile:<case>`) goes red. A new guard gets an entry; an entry that survives is a hole.
 - Boots, which only a machine can check: `scripts/qemu-boot.sh <disk> [pattern]` on QEMU's
-  `virt` with HVF for quick iteration, and limina's suite with `LIMINA_FIRMWARE` and
-  `LIMINA_GOP_FIRMWARE` both pointing at the build.
+  `virt` with HVF for quick iteration, and limina's suite with `LIMINA_FIRMWARE` pointing at the
+  build.
   A proxy (a status, a log line) is not a boot; the guest reaching userspace, or the pixels on
   its display, is.
 
