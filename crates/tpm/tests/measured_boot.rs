@@ -444,6 +444,50 @@ fn an_image_that_cannot_be_measured_is_refused() {
     assert_eq!(kinds(boot.log().as_bytes()).len(), before.len() + 1);
 }
 
+/// A log with no room is not a reason to refuse an image: its PCR is extended and the log says it
+/// is truncated, so the image loads, as `DxeTpm2MeasureBootHandler` lets it. The caller of
+/// HashLogExtendEvent is still told.
+#[test]
+fn an_image_is_measured_when_the_log_is_full() {
+    let app = pe_image(10, 0, 0);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut boot = janus_boot(&mut buf, None);
+    let mut vars = Store::stock();
+    boot.measure_platform(&[], &[0xA5; 64], 0).unwrap();
+    boot.secure_boot_policy(&mut vars).unwrap();
+    boot.ready_to_boot(&mut vars).unwrap();
+    let big = tcg2_event(8, events::EV_IPL, &[0; 64 * 1024]);
+    assert_eq!(
+        boot.hash_log_extend_event(0, Some(b"x"), &big),
+        Err(Tcg2Error::LogFull)
+    );
+    let logged = boot.log().as_bytes().to_vec();
+    let before = boot.tpm().pcr_read(p(4), HashAlg::Sha256).unwrap();
+    assert_eq!(boot.measure_image(&app, &[]), Ok(()));
+    assert_ne!(
+        boot.tpm().pcr_read(p(4), HashAlg::Sha256).unwrap(),
+        before,
+        "the image is in PCR 4"
+    );
+    assert_eq!(boot.log().as_bytes(), logged);
+    assert!(boot.log().truncated());
+
+    // The final events table, which every event also goes to once the log was read, is full
+    // instead.
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut fin = vec![0u8; 16];
+    let mut boot = janus_boot(&mut buf, Some(&mut fin));
+    boot.measure_platform(&[], &[0xA5; 64], 0).unwrap();
+    boot.secure_boot_policy(&mut vars).unwrap();
+    boot.ready_to_boot(&mut vars).unwrap();
+    boot.event_log(tcg2::LOG_FORMAT_TCG_2).unwrap();
+    assert_eq!(boot.measure_image(&app, &[]), Ok(()));
+    assert_eq!(
+        kinds(boot.log().as_bytes()).last(),
+        Some(&(4, events::EV_EFI_BOOT_SERVICES_APPLICATION))
+    );
+}
+
 fn tcg2_event(pcr: u32, event_type: u32, data: &[u8]) -> Vec<u8> {
     let mut e = (18 + data.len() as u32).to_le_bytes().to_vec();
     e.extend_from_slice(&14u32.to_le_bytes());

@@ -873,6 +873,13 @@ SABOTAGES = [
         'cardea-tpm:an_image_that_cannot_be_measured_is_refused',
     ),
     (
+        'a full event log may keep every image from loading',
+        'crates/tpm/src/tcg2.rs',
+        '            Err(Tcg2Error::LogFull) => Ok(()),\n',
+        '',
+        'cardea-tpm:an_image_is_measured_when_the_log_is_full',
+    ),
+    (
         'HashLogExtendEvent may take a null DataToHash for an event that hashes it',
         'crates/tpm/src/tcg2.rs',
         '        if event_type != ev::EV_NO_ACTION && !data_present {',

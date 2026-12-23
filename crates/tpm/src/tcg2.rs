@@ -546,8 +546,9 @@ impl<'a, T: Transport> MeasuredBoot<'a, T> {
     /// `path` its whole device path. Applications go to PCR 4, drivers to PCR 2, by the PE
     /// subsystem; the digest is the Authenticode hash. An image that cannot be measured must
     /// not be loaded: `Unsupported` for one that is not a PE image or whose Authenticode ranges
-    /// do not make sense (edk2's `MeasurePeImageAndExtend`), a TPM or log error otherwise. An
-    /// application before the first ReadyToBoot is out of order.
+    /// do not make sense (edk2's `MeasurePeImageAndExtend`), a TPM error otherwise. A log with no
+    /// room for the event is not one of these: the PCR was extended, and the log says it is
+    /// truncated. An application before the first ReadyToBoot is out of order.
     pub fn measure_image(&mut self, file: &[u8], path: &[u8]) -> Result<(), Tcg2Error<T::Error>> {
         self.expect(&[Phase::Platform, Phase::PolicyMeasured, Phase::Booting])?;
         let pe = PeImage::parse(file).map_err(|_| Tcg2Error::Unsupported)?;
@@ -574,7 +575,10 @@ impl<'a, T: Transport> MeasuredBoot<'a, T> {
             pe.image_base(),
             path,
         )?;
-        self.measure_digests(pcr, event_type, &digests, &data)
+        match self.measure_digests(pcr, event_type, &digests, &data) {
+            Err(Tcg2Error::LogFull) => Ok(()),
+            r => r,
+        }
     }
 
     /// `Tcg2HashLogExtendEvent`. `data` is `DataToHash` (`None` for a null address), `event`
