@@ -144,18 +144,22 @@ pub fn init() {
     FIRMWARE.set(h);
 }
 
-/// Name the image containing `addr`, for exception reports.
+/// Name the image containing `addr`, for exception reports: it needs no memory, and says nothing
+/// when the exception interrupted the image list itself.
 pub fn describe_address(addr: u64) {
-    let found = IMAGES.with(|v| {
+    let found = IMAGES.try_with(|v| {
         v.iter()
-            .find(|i| addr >= i.base && addr < i.base + i.pages * mem::PAGE)
+            .find(|i| addr >= i.base && addr - i.base < i.pages * mem::PAGE)
             .map(|i| (i.base, i.path))
     });
-    if let Some((base, path)) = found {
+    let Some((base, path)) = found.flatten() else {
+        return;
+    };
+    println!("  in the image at {base:#x}, +{:#x}", addr - base);
+    if !path.is_null() {
         // SAFETY: the path `load` built and leaked for this image, kept until it is unloaded.
         let p = unsafe { abi::device_path(path) };
-        let name = devpath::file_path_text(p);
-        println!("  in image at {base:#x} (+{:#x}) {name}", addr - base);
+        println!("  loaded from {}", devpath::file_path_text(p));
     }
 }
 

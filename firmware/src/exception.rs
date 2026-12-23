@@ -3,8 +3,13 @@
 
 //! Reporting an exception taken by the firmware or by an image running under it.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::arch::{at_el2, read_sysreg};
 use crate::println;
+
+/// The report has started on naming the image.
+static DESCRIBED: AtomicBool = AtomicBool::new(false);
 
 const KINDS: [&str; 4] = ["synchronous", "IRQ", "FIQ", "SError"];
 const ORIGINS: [&str; 4] = [
@@ -50,5 +55,9 @@ extern "C" fn cardea_exception(kind: u64, regs: *const u64) -> ! {
         );
     }
     println!("  x30 {:#018x}  sp  {:#018x}", regs[30], regs[31]);
+    // Last, and once: the image may have scribbled on what this reads, and fault again.
+    if !DESCRIBED.swap(true, Ordering::Relaxed) {
+        crate::efi::image::describe_address(elr);
+    }
     crate::halt()
 }

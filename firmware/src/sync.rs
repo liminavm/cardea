@@ -36,6 +36,12 @@ impl<T> Global<T> {
         r
     }
 
+    /// [`Global::with`], or None while the value is in use: for the exception report, which may
+    /// interrupt anything.
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        (!self.busy.get()).then(|| self.with(f))
+    }
+
     pub fn set(&self, value: T) {
         self.with(|v| *v = value);
     }
