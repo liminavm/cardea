@@ -377,10 +377,6 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn base(&self) -> u64 {
-        self.base
-    }
-
     /// The window's bytes, for good.
     pub fn into_static(self) -> &'static mut [u8] {
         // SAFETY: a range the map holds as its own region, outside RAM and every other region

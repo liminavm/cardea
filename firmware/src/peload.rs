@@ -98,11 +98,3 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, Error> {
         subsystem,
     })
 }
-
-/// Feed `file`'s Authenticode-hashed ranges to `update`. Returns the image's link-time base,
-/// or None if `file` is not a PE image.
-pub fn authenticode(file: &[u8], update: &mut dyn FnMut(&[u8])) -> Option<u64> {
-    let pe = PeImage::parse(file).ok()?;
-    pe.authenticode_update(update).ok()?;
-    Some(pe.image_base())
-}

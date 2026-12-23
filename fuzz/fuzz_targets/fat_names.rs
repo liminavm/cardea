@@ -7,7 +7,7 @@
 #![no_main]
 
 use cardea_fat::{
-    ATTR_DIRECTORY, Error, FatType, FileSystem, FixedClock, MountOptions, OpenMode, Timestamp,
+    ATTR_DIRECTORY, Error, FatType, FileSystem, FixedClock, OpenMode, Timestamp,
 };
 use cardea_fuzz_storage::{Cursor, MemDevice, fsck, mkfs};
 use libfuzzer_sys::fuzz_target;
@@ -31,8 +31,7 @@ fuzz_target!(|data: &[u8]| {
     let img = mkfs(FatType::Fat16, 16384, 1);
     let mut fs = FileSystem::mount(
         MemDevice::new(img, 512),
-        FixedClock(NOW),
-        MountOptions::default(),
+        FixedClock(NOW)
     )
     .unwrap();
     let root = fs.root();

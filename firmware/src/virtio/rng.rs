@@ -58,7 +58,7 @@ unsafe extern "efiapi" fn get_info(
         return Status::BUFFER_TOO_SMALL;
     }
     // SAFETY: the caller's list, which it said holds `have >= need` bytes (abi contract); bytes
-    // need no alignment, so a list at any address is written as before.
+    // need no alignment, so a list at any address is written.
     let Some(list) = (unsafe { abi::slice_mut(list as *mut u8, need) }) else {
         return Status::INVALID_PARAMETER;
     };

@@ -17,7 +17,7 @@ mod common;
 #[path = "../../refusing.rs"]
 mod refusing;
 
-use cardea_fat::{ATTR_DIRECTORY, Error, File, FileSystem, FixedClock, MountOptions, OpenMode};
+use cardea_fat::{ATTR_DIRECTORY, Error, File, FileSystem, FixedClock, OpenMode};
 use common::*;
 use refusing::refusing;
 
@@ -315,9 +315,8 @@ fn mount_answers_out_of_memory() {
     for (fat, img) in small_volumes() {
         for k in 0.. {
             let dev = MemDevice::new(img.clone(), 512);
-            let (result, refused) = refusing(k, || {
-                FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).map(drop)
-            });
+            let (result, refused) =
+                refusing(k, || FileSystem::mount(dev, FixedClock(NOW)).map(drop));
             if !refused {
                 assert_eq!(result, Ok(()), "{fat:?}");
                 assert!(k > 0, "{fat:?}: mount allocates nothing");

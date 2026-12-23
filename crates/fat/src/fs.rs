@@ -32,23 +32,8 @@ const ROOT: usize = 0;
 
 static NEXT_MOUNT_ID: AtomicU32 = AtomicU32::new(1);
 
-/// Mount-time settings.
-#[derive(Clone, Copy, Debug)]
-pub struct MountOptions {
-    /// Bytes of block cache (FAT, directories, partial data blocks).
-    pub cache_bytes: usize,
-    /// Refuse every modification even if the device accepts writes.
-    pub read_only: bool,
-}
-
-impl Default for MountOptions {
-    fn default() -> Self {
-        MountOptions {
-            cache_bytes: 1 << 20,
-            read_only: false,
-        }
-    }
-}
+/// Bytes of block cache (FAT, directories, partial data blocks).
+const CACHE_BYTES: usize = 1 << 20;
 
 /// How to open a file: `EFI_FILE_MODE_READ`, `READ | WRITE`, or `READ | WRITE | CREATE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,19 +170,19 @@ const DOTDOT: &[u16] = &[b'.' as u16, b'.' as u16];
 
 impl<D: BlockDevice, C: Clock> FileSystem<D, C> {
     /// Mount the FAT volume on `dev`.
-    pub fn mount(mut dev: D, clock: C, options: MountOptions) -> Result<Self> {
+    pub fn mount(mut dev: D, clock: C) -> Result<Self> {
         let bs = dev.block_size();
         if bs < 512 || !bs.is_power_of_two() || bs > 1 << 16 {
             return Err(Error::NotFat);
         }
-        let mut cache = Cache::new(bs, dev.num_blocks(), options.cache_bytes);
+        let mut cache = Cache::new(bs, dev.num_blocks(), CACHE_BYTES);
         let mut boot = [0u8; 512];
         cache.read(&mut dev, 0, &mut boot).map_err(|e| match e {
             Error::Io(crate::IoError::OutOfRange) => Error::NotFat,
             e => e,
         })?;
         let layout: Layout = bpb::parse(&boot, cache.device_bytes())?;
-        let read_only = options.read_only || dev.is_read_only();
+        let read_only = dev.is_read_only();
         let root_cluster = layout.root_cluster;
         let mut nodes = Vec::new();
         nodes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;

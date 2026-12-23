@@ -5,8 +5,6 @@
 
 #![no_std]
 #![no_main]
-// Bring-up: the UEFI core lands ahead of the drivers that use all of it.
-#![allow(dead_code)]
 
 extern crate alloc;
 

@@ -282,29 +282,6 @@ fn names_compare_whole() {
 }
 
 #[test]
-fn get_into_reports_size() {
-    let mut buf = vec![0u8; 4096];
-    let mut s = VarStore::format(
-        &mut buf,
-        HeaderFormat::Authenticated,
-        Volatility::NonVolatile,
-    )
-    .unwrap();
-    set(&mut s, &u("V"), &VENDOR, NV_BS, b"12345", BOOT).unwrap();
-    let mut small = [0u8; 4];
-    assert_eq!(
-        s.get_into(&u("V"), &VENDOR, BOOT, &mut small),
-        Err(Status::BufferTooSmall(5))
-    );
-    let mut out = [0u8; 8];
-    assert_eq!(
-        s.get_into(&u("V"), &VENDOR, BOOT, &mut out),
-        Ok((Attributes::NV_BS, 5))
-    );
-    assert_eq!(&out[..5], b"12345");
-}
-
-#[test]
 fn next_variable_name_semantics() {
     let mut buf = vec![0u8; 4096];
     let mut s = VarStore::format(

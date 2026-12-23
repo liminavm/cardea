@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cardea_fat::{
-    BlockDevice, Error, FatType, File, FileInfo, FileSystem, FixedClock, IoError, MountOptions,
-    OpenMode, Timestamp,
+    BlockDevice, Error, FatType, File, FileInfo, FileSystem, FixedClock, IoError, OpenMode,
+    Timestamp,
 };
 
 pub struct MemDevice {
@@ -164,7 +164,7 @@ pub const NOW: Timestamp = Timestamp {
 pub type Fs = FileSystem<MemDevice, FixedClock>;
 
 pub fn mount(dev: MemDevice) -> Fs {
-    FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap()
+    FileSystem::mount(dev, FixedClock(NOW)).unwrap()
 }
 
 pub fn u(s: &str) -> Vec<u16> {

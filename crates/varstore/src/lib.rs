@@ -661,6 +661,7 @@ impl<'a> VarStore<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn header_format(&self) -> HeaderFormat {
         self.format
     }
@@ -676,10 +677,6 @@ impl<'a> VarStore<'a> {
 
     pub fn limits(&self) -> Limits {
         self.limits
-    }
-
-    pub fn set_limits(&mut self, limits: Limits) {
-        self.limits = limits;
     }
 
     /// While read-only, [`set`](Self::set) and [`reclaim`](Self::reclaim) refuse with
@@ -877,23 +874,6 @@ impl<'a> VarStore<'a> {
             .find(name, guid, phase, false)
             .ok_or(Status::NotFound)?;
         self.variable(&r).ok_or(Status::NotFound)
-    }
-
-    /// `GetVariable` into a caller buffer: returns the attributes and the data length, or
-    /// `BufferTooSmall(needed)`.
-    pub fn get_into(
-        &self,
-        name: &[u16],
-        guid: &Guid,
-        phase: Phase,
-        out: &mut [u8],
-    ) -> Result<(Attributes, usize), Status> {
-        let v = self.get(name, guid, phase)?;
-        let dst = out
-            .get_mut(..v.data.len())
-            .ok_or(Status::BufferTooSmall(v.data.len()))?;
-        dst.copy_from_slice(v.data);
-        Ok((v.attributes, v.data.len()))
     }
 
     /// `GetNextVariableName`: the live variable after `name`/`guid` in store order, or the first

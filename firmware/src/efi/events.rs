@@ -48,10 +48,6 @@ pub fn close(id: Event) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn exists(id: Event) -> bool {
-    EVENTS.with(|e| e.event(id.addr()).is_some())
-}
-
 /// The key of an event that exists.
 pub fn existing(id: Event) -> Option<cardea_handles::Event> {
     EVENTS.with(|e| e.event(id.addr()))

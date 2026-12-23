@@ -10,7 +10,7 @@
 )]
 mod common;
 
-use cardea_fat::{Error, FatType, FileSystem, FixedClock, MountOptions, OpenMode};
+use cardea_fat::{Error, FatType, FileSystem, FixedClock, OpenMode};
 use common::{FileDevice, NOW, fixtures_dir, s, u};
 
 /// The reason these tests are ignored: the fixture is 500 MB and lives outside the tree.
@@ -21,7 +21,7 @@ fn esp() -> FileSystem<FileDevice, FixedClock> {
     let path = fixtures_dir().join("f44-esp.img");
     let dev = FileDevice::open(&path)
         .unwrap_or_else(|| panic!("{} not found: {IGNORED}", path.display()));
-    FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap()
+    FileSystem::mount(dev, FixedClock(NOW)).unwrap()
 }
 
 #[test]

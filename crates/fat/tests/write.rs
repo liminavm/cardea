@@ -12,7 +12,7 @@ mod common;
 
 use cardea_fat::{
     ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_READ_ONLY, Error, FatType, FileSystem,
-    FixedClock, MountOptions, OpenMode, Timestamp,
+    FixedClock, OpenMode, Timestamp,
 };
 use common::*;
 
@@ -506,7 +506,7 @@ fn read_only_volume() {
     let img = mkfs(FatType::Fat16, 32768, 1);
     let mut dev = MemDevice::new(img, 512);
     dev.read_only = true;
-    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW)).unwrap();
     assert!(fs.is_read_only());
     let root = fs.root();
     assert!(!root.is_writable());
@@ -582,12 +582,8 @@ fn handles_are_bound_to_their_filesystem_and_closures_are_clocks() {
             nanosecond: 0,
         }
     };
-    let mut b = FileSystem::mount(
-        MemDevice::new(mkfs(FatType::Fat12, 4096, 1), 512),
-        clock,
-        MountOptions::default(),
-    )
-    .unwrap();
+    let mut b =
+        FileSystem::mount(MemDevice::new(mkfs(FatType::Fat12, 4096, 1), 512), clock).unwrap();
     let ra = a.root();
     let rb = b.root();
     assert_eq!(
@@ -641,7 +637,7 @@ fn delete_refuses_in_edk2_order() {
     // On a read-only volume every handle is read-only, so the root is WriteProtected too.
     let mut dev = MemDevice::new(mkfs(FatType::Fat16, 32768, 1), 512);
     dev.read_only = true;
-    let mut ro = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut ro = FileSystem::mount(dev, FixedClock(NOW)).unwrap();
     let root = ro.root();
     assert_eq!(ro.delete(root).unwrap_err(), Error::WriteProtected);
 }

@@ -10,7 +10,7 @@
 )]
 mod common;
 
-use cardea_fat::{Error, FatType, FileSystem, FixedClock, MountOptions, OpenMode};
+use cardea_fat::{Error, FatType, FileSystem, FixedClock, OpenMode};
 use common::*;
 
 struct Geometry {
@@ -128,14 +128,8 @@ fn bad_links_and_sizes() {
 #[test]
 fn malformed_boot_sectors() {
     let good = mkfs(FatType::Fat16, 32768, 1);
-    let mount_err = |img: Vec<u8>| {
-        FileSystem::mount(
-            MemDevice::new(img, 512),
-            FixedClock(NOW),
-            MountOptions::default(),
-        )
-        .err()
-    };
+    let mount_err =
+        |img: Vec<u8>| FileSystem::mount(MemDevice::new(img, 512), FixedClock(NOW)).err();
     let mutate = |f: &dyn Fn(&mut Vec<u8>)| {
         let mut img = good.clone();
         f(&mut img);
@@ -350,11 +344,7 @@ fn fuzzed_images_never_panic() {
                     _ => img[off] = [0x00, 0xFF, 0xE5, 0x0F, 0x10, 0x2E][rng.below(6)],
                 }
             }
-            if let Ok(mut fs) = FileSystem::mount(
-                MemDevice::new(img, 512),
-                FixedClock(NOW),
-                MountOptions::default(),
-            ) {
+            if let Ok(mut fs) = FileSystem::mount(MemDevice::new(img, 512), FixedClock(NOW)) {
                 mounted += 1;
                 torture(&mut fs);
             }
@@ -436,7 +426,7 @@ fn cyclic_subdirectories_list_in_bounded_work() {
         name[1] = b'A' + i as u8;
         put_entry32(&mut dev, l.data_off + i as u64 * 32, &name, 0x10, c, 0);
     }
-    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW)).unwrap();
     let mut root = fs.root();
     let start = std::time::Instant::now();
     let mut count = 0;
@@ -460,7 +450,7 @@ fn cyclic_chain_under_a_huge_size_is_refused_cheaply() {
     dev.put(l.fat_off + 3 * 4, &5u32.to_le_bytes());
     dev.put(l.fat_off + 5 * 4, &3u32.to_le_bytes());
     put_entry32(&mut dev, l.data_off, b"CYC     BIN", 0x20, 3, u32::MAX);
-    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW)).unwrap();
     let root = fs.root();
     let mut f = fs.open(&root, &u("CYC.BIN"), OpenMode::Read, 0).unwrap();
     let mut b = [0u8; 1];
@@ -484,7 +474,7 @@ fn over_fragmented_chain_is_refused() {
     }
     dev.put(l.fat_off + c as u64 * 4, &0x0FFF_FFFFu32.to_le_bytes());
     put_entry32(&mut dev, l.data_off, b"FRAG    BIN", 0x20, 3, u32::MAX);
-    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW)).unwrap();
     let root = fs.root();
     let mut f = fs.open(&root, &u("FRAG.BIN"), OpenMode::Read, 0).unwrap();
     let mut b = [0u8; 1];
@@ -564,7 +554,7 @@ fn long_chains_cost_what_the_entry_addresses() {
     dev.put(l.fat_off + last as u64 * 4, &0x0FFF_FFFFu32.to_le_bytes());
     put_entry32(&mut dev, l.data_off, b"SMALL   BIN", 0x20, 3, 512);
     put_entry32(&mut dev, l.data_off + 32, b"SUBDIR     ", 0x10, 3, 0);
-    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW)).unwrap();
     let mut root = fs.root();
     let before = fs.device().reads;
     let mut f = fs.open(&root, &u("SMALL.BIN"), OpenMode::Read, 0).unwrap();

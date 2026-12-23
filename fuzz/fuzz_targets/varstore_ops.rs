@@ -145,12 +145,6 @@ fuzz_target!(|run: Run| {
                     let want = edk2_lookup(s.as_bytes(), &name, &VENDOR);
                     assert_eq!(got.ok(), want, "get disagrees with edk2's lookup");
                 }
-                let mut out = [0u8; 8];
-                match s.get_into(&name, &VENDOR, phase(runtime), &mut out) {
-                    Ok((_, n)) => assert!(n <= out.len()),
-                    Err(Status::BufferTooSmall(n)) => assert!(n > out.len()),
-                    Err(_) => {}
-                }
             }
             Op::Walk { runtime } => {
                 let ph = phase(runtime);

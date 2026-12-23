@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 
 use cardea_fallible::{OutOfMemory, TryVec, try_collect, try_vec};
-use cardea_fat::{self as fat, Clock, File, FileSystem, MountOptions, OpenMode, Timestamp};
+use cardea_fat::{self as fat, Clock, File, FileSystem, OpenMode, Timestamp};
 use r_efi::efi::{self, Guid, Handle, Status};
 use r_efi::protocols::{file, simple_file_system as sfs};
 
@@ -167,7 +167,7 @@ const NAME_MAX: usize = 0x8000;
 
 /// Mount a FAT volume on `dev` if it holds one, and give its handle a simple file system.
 pub fn probe(dev: Key) {
-    let Ok(fs) = FileSystem::mount(Disk(dev), Rtc, MountOptions::default()) else {
+    let Ok(fs) = FileSystem::mount(Disk(dev), Rtc) else {
         return;
     };
     let mut handle = block::DEVICES.with(|d| d.payload(dev).handle);

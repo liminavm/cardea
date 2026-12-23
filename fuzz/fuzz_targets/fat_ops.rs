@@ -9,7 +9,7 @@
 #![no_main]
 
 use cardea_fat::{
-    ATTR_DIRECTORY, ATTR_SETTABLE, FatType, File, FileSystem, FixedClock, MountOptions, OpenMode,
+    ATTR_DIRECTORY, ATTR_SETTABLE, FatType, File, FileSystem, FixedClock, OpenMode,
     Timestamp,
 };
 use cardea_fuzz_storage::{Cursor, MemDevice, fsck, mkfs};
@@ -54,8 +54,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut fs = FileSystem::mount(
         MemDevice::new(img, 512),
-        FixedClock(NOW),
-        MountOptions::default(),
+        FixedClock(NOW)
     )
     .unwrap();
     assert_eq!(fs.fat_type(), fat);
@@ -184,7 +183,7 @@ fuzz_target!(|data: &[u8]| {
         panic!("fsck: {e}");
     }
     // Everything the script left behind can be mounted and walked again.
-    let mut fs = FileSystem::mount(dev, FixedClock(NOW), MountOptions::default()).unwrap();
+    let mut fs = FileSystem::mount(dev, FixedClock(NOW)).unwrap();
     let mut root = fs.root();
     let mut n = 0;
     while let Some(e) = fs.read_dir(&mut root).unwrap() {

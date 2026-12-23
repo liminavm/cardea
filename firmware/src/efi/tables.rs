@@ -128,13 +128,3 @@ pub fn install(guid: Guid, table: *mut c_void) -> Result<(), Error> {
     crate::efi::events::signal_group(&guid);
     Ok(())
 }
-
-pub fn config_table(guid: &Guid) -> Option<*mut c_void> {
-    let n = ST.with(|st| st.number_of_table_entries);
-    CONFIG_TABLES.with(|tables| {
-        tables[..n]
-            .iter()
-            .find(|t| t.vendor_guid == *guid)
-            .map(|t| t.vendor_table)
-    })
-}

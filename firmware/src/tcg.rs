@@ -481,8 +481,3 @@ unsafe extern "efiapi" fn get_result_of_set_active_pcr_banks(
     }
     Status::UNSUPPORTED
 }
-
-/// Collected for the debug dump: the log as written.
-pub fn log_bytes() -> Option<Vec<u8>> {
-    with(|t| cardea_fallible::try_to_vec(t.log().as_bytes()).ok()).flatten()
-}

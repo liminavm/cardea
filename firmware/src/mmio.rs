@@ -25,16 +25,6 @@ pub fn read8(addr: u64) -> u8 {
     v as u8
 }
 
-pub fn read16(addr: u64) -> u16 {
-    let v: u32;
-    // SAFETY: a single load from a device register (module doc); `readonly` and `nostack`
-    // hold, and only `v` is written.
-    unsafe {
-        asm!("ldrh {v:w}, [{a}]", a = in(reg) addr, v = out(reg) v, options(nostack, readonly))
-    };
-    v as u16
-}
-
 pub fn read32(addr: u64) -> u32 {
     let v: u32;
     // SAFETY: a single load from a device register (module doc); `readonly` and `nostack`

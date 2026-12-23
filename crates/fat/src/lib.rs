@@ -27,7 +27,7 @@ mod fs;
 mod name;
 mod table;
 
-pub use fs::{File, FileInfo, FileSystem, MountOptions, OpenMode, VolumeInfo};
+pub use fs::{File, FileInfo, FileSystem, OpenMode, VolumeInfo};
 
 /// A failed block operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

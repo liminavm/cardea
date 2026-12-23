@@ -51,9 +51,7 @@ const STATUS_FAILED: u32 = 128;
 
 pub const F_VERSION_1: u64 = 1 << 32;
 
-pub const ID_NET: u32 = 1;
 pub const ID_BLOCK: u32 = 2;
-pub const ID_CONSOLE: u32 = 3;
 pub const ID_RNG: u32 = 4;
 pub const ID_GPU: u32 = 16;
 pub const ID_INPUT: u32 = 18;
@@ -181,13 +179,12 @@ impl Transport {
         let pages = mem::pages_for(layout.total as u64);
         let base =
             mem::allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, pages, 0).ok()?;
-        // SAFETY: `pages` fresh pages at `base`, ours until `free_pages`; the ring is zeroed
+        // SAFETY: `pages` fresh pages at `base`, ours for good; the ring is zeroed
         // before the device learns its address.
         unsafe { core::ptr::write_bytes(base as *mut u8, 0, (pages * mem::PAGE) as usize) };
         let ring = Ring {
             transport: *self,
             base,
-            pages,
         };
         self.w(QUEUE_NUM, layout.size as u32);
         self.w(QUEUE_DESC, base as u32);
@@ -212,7 +209,6 @@ impl Transport {
 struct Ring {
     transport: Transport,
     base: u64,
-    pages: u64,
 }
 
 impl Ring {
@@ -313,13 +309,5 @@ impl Queue {
     pub fn shutdown(self) -> bool {
         let Queue { mut ring, queue } = self;
         queue.shutdown(&mut ring)
-    }
-
-    /// Give the ring's pages back after a device that acknowledged its reset.
-    pub fn release(self) {
-        let Queue { mut ring, queue } = self;
-        if queue.shutdown(&mut ring) {
-            let _ = mem::free_pages(ring.base, ring.pages);
-        }
     }
 }
