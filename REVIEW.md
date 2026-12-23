@@ -23,6 +23,9 @@ is a mismatch.
 - **Out of memory reported as an answer.** A list cut short, or an empty one, stood for what could not
   be allocated, and a service answered SUCCESS or NOT_FOUND on it. *Closes it:* walk without
   allocating, or carry the error to the caller.
+- **Upkeep a caller must remember after a state change.** Clearing the memory attributes of freed
+  pages was a call beside each free, and the pool's free lacked it. *Closes it:* the state change
+  returns a value that only the upkeep's owner can finish with (`cardea_memmap::Freeing`).
 - **A transaction undone by hand.** A rollback that can fail left a handle destroyed or an interface
   installed. *Closes it:* check and reserve everything first, then commit with steps that cannot fail.
 - **A pointer or handle from an image, trusted.** An interface's `This` and its `Media` were followed

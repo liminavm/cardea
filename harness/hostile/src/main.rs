@@ -948,6 +948,60 @@ fn memory_attributes_read_back_what_was_set() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether the page at `at`, which was freed, comes back without attributes.
+fn page_is_clean(m: *mut ma::Protocol, at: u64) -> Result<(), &'static str> {
+    let mut a: efi::PhysicalAddress = at;
+    // SAFETY: AllocatePages at an address, with an out-parameter.
+    let s = unsafe { (bs().allocate_pages)(efi::ALLOCATE_ADDRESS, efi::LOADER_DATA, 1, &mut a) };
+    expect(
+        "a freed page could not be allocated again",
+        s,
+        Status::SUCCESS,
+    )?;
+    let attributes = get(m, at, PAGE);
+    // SAFETY: the page just allocated.
+    unsafe { (bs().free_pages)(at, 1) };
+    if attributes != Ok(0) {
+        return Err("a freed page kept its attributes");
+    }
+    Ok(())
+}
+
+/// Pages given back through FreePool lose their attributes as FreePages' do, and so does the
+/// rest of the granule a page of runtime memory is freed with.
+fn a_freed_pool_block_loses_its_attributes() -> Result<(), &'static str> {
+    let m = memory_attribute()?;
+    let mut p: *mut c_void = null_mut();
+    // SAFETY: AllocatePool with an out-parameter.
+    let s = unsafe { (bs().allocate_pool)(efi::LOADER_DATA, 4 * PAGE as usize, &mut p) };
+    expect("AllocatePool", s, Status::SUCCESS)?;
+    // The first page boundary in the block: a page that is the block's alone.
+    let page = (p as u64).next_multiple_of(PAGE);
+    let set_pool = set(m, page, PAGE, RO);
+    // SAFETY: the block just allocated.
+    let s = unsafe { (bs().free_pool)(p) };
+    expect("Set RO on a pool page", set_pool, Status::SUCCESS)?;
+    expect("FreePool", s, Status::SUCCESS)?;
+    page_is_clean(m, page)?;
+
+    let mut a: efi::PhysicalAddress = 0;
+    // SAFETY: AllocatePages with an out-parameter.
+    let s = unsafe {
+        (bs().allocate_pages)(
+            efi::ALLOCATE_ANY_PAGES,
+            efi::RUNTIME_SERVICES_DATA,
+            1,
+            &mut a,
+        )
+    };
+    expect("AllocatePages of runtime data", s, Status::SUCCESS)?;
+    let set_granule = set(m, a + PAGE, PAGE, RO);
+    // SAFETY: the page just allocated.
+    unsafe { (bs().free_pages)(a, 1) };
+    expect("Set RO in the granule", set_granule, Status::SUCCESS)?;
+    page_is_clean(m, a + PAGE)
+}
+
 /// With no memory for the tables a split needs, Set answers OUT_OF_RESOURCES and changes
 /// nothing, or succeeds; it never halts.
 fn starved_memory_attributes_survive() -> Result<(), &'static str> {
@@ -1233,6 +1287,10 @@ const CASES: &[(&str, Case)] = &[
     (
         "memory_attributes_read_back_what_was_set",
         memory_attributes_read_back_what_was_set,
+    ),
+    (
+        "a_freed_pool_block_loses_its_attributes",
+        a_freed_pool_block_loses_its_attributes,
     ),
     (
         "starved_memory_attributes_survive",

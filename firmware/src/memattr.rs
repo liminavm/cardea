@@ -52,8 +52,12 @@ impl Tables for Live {
     }
 
     fn free(&mut self, pa: u64) {
-        // Not `mem::free_pages`: that resets attributes, which would come back here.
-        let _ = mem::MEMORY.with(|m| m.map.free(pa, 1, mem::Origin::Firmware));
+        // Not `mem::free_pages`: that clears attributes, which would come back here. A page
+        // `alloc` returned has none.
+        let _ = mem::MEMORY.with(|m| {
+            let f = m.map.begin_free(pa, 1, mem::Origin::Firmware)?;
+            m.map.end_free(f)
+        });
     }
 
     fn replace_live(&mut self, table: u64, index: usize, new: u64) {
@@ -190,17 +194,12 @@ pub fn install() {
     }
 }
 
-/// Pages just returned to the free memory lose their attributes. When that would split a block
-/// and there is no memory for the table, they are taken back as boot-services data instead:
-/// leaked, never handed out read-only or unmapped.
-pub fn released(start: u64, pages: u64) {
-    if arch::mmu()
-        .change(&mut Live, start, pages * PAGE, Access::NONE, ALL)
-        .is_err()
-    {
-        crate::debug!("cardea: keeping {pages} freed page(s) at {start:#x}: their attributes stay");
-        let _ = mem::allocate_pages(efi::ALLOCATE_ADDRESS, efi::BOOT_SERVICES_DATA, pages, start);
-    }
+/// Clear every attribute of the pages at `start`, which are being freed. Whether it could: that
+/// may split a block, and there may be no memory for the table.
+pub fn clear_all(start: u64, len: u64) -> bool {
+    arch::mmu()
+        .change(&mut Live, start, len, Access::NONE, ALL)
+        .is_ok()
 }
 
 /// The table installed last, freed when a later one replaces it, and the runtime regions it
@@ -290,8 +289,9 @@ fn runtime_regions() -> u64 {
     })
 }
 
-/// An image allocated or freed memory: once a table is installed, it must keep describing
-/// every runtime region (as edk2 reinstalls it on runtime allocations after ReadyToBoot).
+/// An image allocated or freed memory, or one was loaded or unloaded: once a table is installed,
+/// it must keep describing every runtime region (as edk2 reinstalls it on runtime allocations
+/// after ReadyToBoot). It runs image code: never from inside an allocation.
 pub fn refresh() {
     if TABLE.with(|t| t.is_some_and(|(_, d)| d != runtime_regions())) {
         install_table();

@@ -4,7 +4,6 @@
 use super::*;
 
 const LOADER_DATA: u32 = 2;
-const BOOT_SERVICES_DATA: u32 = 4;
 const RAM: u64 = 0x4000_0000;
 const RAM_PAGES: u64 = 0x1000;
 const ATTRS: u64 = 0xf;
@@ -13,6 +12,17 @@ fn ram() -> MemoryMap<16> {
     let mut m = MemoryMap::new();
     m.add(RAM, RAM_PAGES, CONVENTIONAL_MEMORY, ATTRS).unwrap();
     m
+}
+
+/// Free pages that carry no memory attributes.
+fn free<const N: usize>(
+    m: &mut MemoryMap<N>,
+    start: u64,
+    pages: u64,
+    who: Origin,
+) -> Result<(), Error> {
+    let f = m.begin_free(start, pages, who)?;
+    m.end_free(f)
 }
 
 fn check<const N: usize>(m: &MemoryMap<N>) {
@@ -78,14 +88,17 @@ fn huge_free_counts_are_refused() {
         .allocate(Alloc::Any, LOADER_DATA, 2, Origin::Image)
         .unwrap();
     assert_eq!(
-        m.free(a + PAGE, 1 << 52, Origin::Image),
+        free(&mut m, a + PAGE, 1 << 52, Origin::Image),
         Err(Error::InvalidParameter)
     );
     assert_eq!(
-        m.free(a, u64::MAX, Origin::Image),
+        free(&mut m, a, u64::MAX, Origin::Image),
         Err(Error::InvalidParameter)
     );
-    assert_eq!(m.free(a, 0, Origin::Image), Err(Error::InvalidParameter));
+    assert_eq!(
+        free(&mut m, a, 0, Origin::Image),
+        Err(Error::InvalidParameter)
+    );
     assert_eq!(m.kind_of(a), Some(LOADER_DATA));
     assert_eq!(m.kind_of(a + PAGE), Some(LOADER_DATA));
     check(&m);
@@ -157,17 +170,20 @@ fn images_free_only_their_own_pages() {
         MEMORY_WB | MEMORY_RUNTIME,
     )
     .unwrap();
-    assert_eq!(m.free(fw, 4, Origin::Image), Err(Error::NotFound));
-    assert_eq!(m.free(0x0900_0000, 16, Origin::Image), Err(Error::NotFound));
+    assert_eq!(free(&mut m, fw, 4, Origin::Image), Err(Error::NotFound));
     assert_eq!(
-        m.free(0x0900_0000, 16, Origin::Firmware),
+        free(&mut m, 0x0900_0000, 16, Origin::Image),
         Err(Error::NotFound)
     );
-    assert_eq!(m.free(RAM, 1, Origin::Image), Err(Error::NotFound));
-    assert_eq!(m.free(img, 4, Origin::Firmware), Err(Error::NotFound));
-    assert_eq!(m.free(img, 4, Origin::Image), Ok(()));
+    assert_eq!(
+        free(&mut m, 0x0900_0000, 16, Origin::Firmware),
+        Err(Error::NotFound)
+    );
+    assert_eq!(free(&mut m, RAM, 1, Origin::Image), Err(Error::NotFound));
+    assert_eq!(free(&mut m, img, 4, Origin::Firmware), Err(Error::NotFound));
+    assert_eq!(free(&mut m, img, 4, Origin::Image), Ok(()));
     assert_eq!(m.kind_of(img), Some(CONVENTIONAL_MEMORY));
-    assert_eq!(m.free(fw, 4, Origin::Firmware), Ok(()));
+    assert_eq!(free(&mut m, fw, 4, Origin::Firmware), Ok(()));
     check(&m);
 }
 
@@ -182,7 +198,7 @@ fn conventional_memory_is_nobodys() {
         m.allocate(Alloc::Any, LOADER_DATA, 1, Origin::Free),
         Err(Error::InvalidParameter)
     );
-    assert_eq!(m.free(RAM, 1, Origin::Free), Err(Error::NotFound));
+    assert_eq!(free(&mut m, RAM, 1, Origin::Free), Err(Error::NotFound));
     check(&m);
 }
 
@@ -207,9 +223,9 @@ fn allocation_is_top_down_and_merges() {
         .unwrap();
     assert_eq!(c, b - PAGE);
     assert_eq!(m.regions().len(), 3);
-    m.free(a, 2, Origin::Image).unwrap();
-    m.free(b, 3, Origin::Image).unwrap();
-    m.free(c, 1, Origin::Firmware).unwrap();
+    free(&mut m, a, 2, Origin::Image).unwrap();
+    free(&mut m, b, 3, Origin::Image).unwrap();
+    free(&mut m, c, 1, Origin::Firmware).unwrap();
     assert_eq!(m.regions().len(), 1);
     check(&m);
 }
@@ -282,11 +298,11 @@ fn runtime_memory_comes_in_granules() {
     assert_eq!(r.pages(), RUNTIME_GRANULE / PAGE);
     assert_ne!(r.attrs & MEMORY_RUNTIME, 0);
     assert_eq!(
-        m.free(a + PAGE, 1, Origin::Image),
+        free(&mut m, a + PAGE, 1, Origin::Image),
         Err(Error::InvalidParameter)
     );
     // Freeing one page gives the whole granule back, without the runtime attribute.
-    m.free(a, 1, Origin::Image).unwrap();
+    free(&mut m, a, 1, Origin::Image).unwrap();
     assert_eq!(m.regions().len(), 1);
     assert_eq!(m.regions()[0].attrs, ATTRS);
     let b = m
@@ -352,7 +368,7 @@ fn the_map_key_tracks_changes() {
         Err(Error::NotFound)
     );
     assert_eq!(m.key, k);
-    m.free(a, 1, Origin::Image).unwrap();
+    free(&mut m, a, 1, Origin::Image).unwrap();
     assert_ne!(m.key, k);
 }
 
@@ -396,4 +412,56 @@ fn pages_and_addresses_are_bounded() {
     assert_eq!(PhysAddr::new(MAX_ADDRESS + 1), None);
     assert!(PhysAddr::new(RUNTIME_GRANULE).unwrap().is_granule_aligned());
     assert!(!PhysAddr::new(PAGE).unwrap().is_granule_aligned());
+}
+
+/// What is being freed is what the map gives back, not what was asked for: freeing one page of
+/// runtime memory frees its granule, and the pages next to it may carry attributes too.
+#[test]
+fn a_free_names_the_whole_extent_it_frees() {
+    let mut m = ram();
+    for (kind, asked, freed) in [
+        (LOADER_DATA, 3, 3),
+        (RUNTIME_SERVICES_DATA, 1, 16),
+        (RUNTIME_SERVICES_CODE, 17, 32),
+    ] {
+        let a = m.allocate(Alloc::Any, kind, asked, Origin::Image).unwrap();
+        let f = m.begin_free(a, asked, Origin::Image).unwrap();
+        assert_eq!((f.start(), f.pages()), (a, freed), "type {kind}");
+        assert_eq!(f.bytes(), freed * PAGE);
+        m.end_free(f).unwrap();
+        assert_eq!(m.kind_of(a + freed * PAGE - 1), Some(CONVENTIONAL_MEMORY));
+        check(&m);
+    }
+}
+
+/// Between the two halves of a free the pages may still be read-only or unmapped: nothing is
+/// allocated from them, and nobody frees them again.
+#[test]
+fn pages_being_freed_are_handed_to_nobody() {
+    let mut m = ram();
+    let a = m
+        .allocate(Alloc::Any, LOADER_DATA, 4, Origin::Image)
+        .unwrap();
+    let f = m.begin_free(a, 4, Origin::Image).unwrap();
+    check(&m);
+    for who in [Origin::Image, Origin::Firmware, Origin::Leaving] {
+        assert_eq!(m.begin_free(a, 4, who), Err(Error::NotFound));
+    }
+    assert_eq!(
+        m.allocate(Alloc::Address(a), LOADER_DATA, 1, Origin::Image),
+        Err(Error::NotFound)
+    );
+    while let Ok(p) = m.allocate(Alloc::Any, LOADER_DATA, 1, Origin::Image) {
+        assert!(p < a || p >= a + 4 * PAGE, "a page being freed went out");
+    }
+    m.end_free(f).unwrap();
+    assert_eq!(
+        m.allocate(Alloc::Address(a), LOADER_DATA, 4, Origin::Image),
+        Ok(a)
+    );
+    // No other call makes conventional memory of what someone holds.
+    assert_eq!(
+        m.retype(a, 4, LOADER_DATA, CONVENTIONAL_MEMORY, Origin::Free),
+        Err(Error::InvalidParameter)
+    );
 }

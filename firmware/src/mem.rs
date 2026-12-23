@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
-pub use cardea_memmap::{Alloc, Error, Origin, PAGE, RUNTIME_GRANULE, granular};
+pub use cardea_memmap::{Alloc, Error, Freeing, Origin, PAGE, RUNTIME_GRANULE, granular};
 use r_efi::efi;
 
 use crate::sync::Global;
@@ -162,7 +162,9 @@ impl Memory {
         Ok((b + HEADER) as *mut u8)
     }
 
-    pub fn free_pool(&mut self, p: *mut u8) -> Result<(), Error> {
+    /// Take a pool block back. A block of whole pages goes back to the map, which the caller ends
+    /// ([`give_back`]) once it has released `self`.
+    fn free_pool(&mut self, p: *mut u8) -> Result<Option<Freeing>, Error> {
         if p.is_null() || (p as usize) < HEADER {
             return Err(Error::InvalidParameter);
         }
@@ -177,7 +179,10 @@ impl Memory {
         // out; clearing the magic makes a second free of it fail the check above.
         unsafe { (b as *mut PoolHeader).write_volatile(PoolHeader { magic: 0, ..h }) };
         if h.class == u32::MAX {
-            return self.map.free(b as u64, h.pages as u64, Origin::Firmware);
+            return self
+                .map
+                .begin_free(b as u64, h.pages as u64, Origin::Firmware)
+                .map(Some);
         }
         let pool = self.pool(h.kind).ok_or(Error::InvalidParameter)?;
         let class = h.class as usize;
@@ -188,7 +193,7 @@ impl Memory {
         // becomes the free-list link.
         unsafe { (b as *mut usize).write(pool.free[class]) };
         pool.free[class] = b;
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -232,16 +237,28 @@ pub fn allocate_aligned(kind: u32, pages: u64, align: u64) -> Result<u64, Error>
 
 /// Free pages the firmware allocated.
 pub fn free_pages(start: u64, pages: u64) -> Result<(), Error> {
-    MEMORY.with(|m| m.map.free(start, pages, Origin::Firmware))?;
-    crate::memattr::released(start, pages);
-    Ok(())
+    give_back(MEMORY.with(|m| m.map.begin_free(start, pages, Origin::Firmware))?)
 }
 
 /// Free pages an image allocated (FreePages).
 pub fn free_image_pages(start: u64, pages: u64) -> Result<(), Error> {
-    MEMORY.with(|m| m.map.free(start, pages, Origin::Image))?;
-    crate::memattr::released(start, pages);
-    Ok(())
+    give_back(MEMORY.with(|m| m.map.begin_free(start, pages, Origin::Image))?)
+}
+
+/// End a free: the one place pages become conventional memory, once they have lost their memory
+/// attributes. Clearing those may allocate a translation table, so the pages are not to be had
+/// until it is done; when there is no memory for the table they are leaked, never handed out
+/// read-only or unmapped.
+fn give_back(f: Freeing) -> Result<(), Error> {
+    if !crate::memattr::clear_all(f.start(), f.bytes()) {
+        crate::debug!(
+            "cardea: keeping {} freed page(s) at {:#x}: their attributes stay",
+            f.pages(),
+            f.start()
+        );
+        return Ok(());
+    }
+    MEMORY.with(|m| m.map.end_free(f))
 }
 
 /// `Box::new`, failing instead of halting when there is no memory.
@@ -410,7 +427,10 @@ pub fn allocate_pool(kind: u32, size: usize) -> Result<*mut u8, Error> {
 }
 
 pub fn free_pool(p: *mut u8) -> Result<(), Error> {
-    MEMORY.with(|m| m.free_pool(p))
+    match MEMORY.with(|m| m.free_pool(p))? {
+        Some(f) => give_back(f),
+        None => Ok(()),
+    }
 }
 
 /// The firmware's own heap: boot-services pool memory. Runtime-services code must not use it.

@@ -24,10 +24,11 @@ fn seeded() -> MemoryMap<4> {
 }
 
 fn any_origin() -> Origin {
-    match kani::any::<u8>() % 4 {
+    match kani::any::<u8>() % 5 {
         0 => Origin::Free,
         1 => Origin::Firmware,
         2 => Origin::Platform,
+        3 => Origin::Leaving,
         _ => Origin::Image,
     }
 }
@@ -81,7 +82,10 @@ fn allocate_lowest_never_wraps_and_keeps_the_invariant() {
 #[kani::unwind(6)]
 fn free_never_wraps_and_keeps_the_invariant() {
     let mut m = seeded();
-    let _ = m.free(kani::any(), kani::any(), any_origin());
+    if let Ok(f) = m.begin_free(kani::any(), kani::any(), any_origin()) {
+        assert!(m.invariant());
+        let _ = m.end_free(f);
+    }
     assert!(m.invariant());
 }
 
@@ -108,7 +112,9 @@ fn images_cannot_free_firmware_or_platform_memory() {
     let fw = m
         .allocate(Alloc::Any, LOADER_DATA, 1, Origin::Firmware)
         .unwrap();
-    let _ = m.free(kani::any(), kani::any(), Origin::Image);
+    if let Ok(f) = m.begin_free(kani::any(), kani::any(), Origin::Image) {
+        let _ = m.end_free(f);
+    }
     assert_eq!(m.kind_of(fw), Some(LOADER_DATA));
     assert!(m.invariant());
 }

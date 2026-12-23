@@ -347,6 +347,8 @@ pub fn load(
         loaded.base,
         loaded.entry
     );
+    // A runtime driver's pages are runtime memory.
+    crate::memattr::refresh();
     Ok(h)
 }
 
@@ -551,4 +553,5 @@ fn unload(handle: Handle) {
         );
     }
     let _ = mem::free_pages(img.base, img.pages);
+    crate::memattr::refresh();
 }

@@ -133,7 +133,16 @@ fuzz_target!(|ops: Vec<Op>| {
                 Err(_) => false,
             },
             Op::Lowest { kind, pages } => m.allocate_lowest(kind, pages).is_ok(),
-            Op::Free { start, pages, who } => m.free(start, pages, who.into()).is_ok(),
+            Op::Free { start, pages, who } => match m.begin_free(start, pages, who.into()) {
+                Ok(f) => {
+                    assert!(m.invariant());
+                    assert!(f.start() == start && f.pages() >= pages);
+                    m.end_free(f).expect("a free that began ends");
+                    assert_eq!(m.kind_of(start), Some(7));
+                    true
+                }
+                Err(_) => false,
+            },
             Op::Retype {
                 start,
                 pages,

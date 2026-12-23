@@ -30,6 +30,7 @@ const MAX_PAGES: u64 = (MAX_ADDRESS + 1) >> PAGE_SHIFT;
 
 // The UEFI memory types the map reasons about (r_efi's values, repeated so the crate has no
 // dependency on the ABI crate).
+pub const BOOT_SERVICES_DATA: u32 = 4;
 pub const CONVENTIONAL_MEMORY: u32 = 7;
 pub const RUNTIME_SERVICES_CODE: u32 = 5;
 pub const RUNTIME_SERVICES_DATA: u32 = 6;
@@ -121,6 +122,8 @@ pub enum Origin {
     Platform,
     /// Allocated through AllocatePages by an image, which may free it.
     Image,
+    /// Given back by its owner and not handed out yet ([`Freeing`]).
+    Leaving,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +181,31 @@ pub enum Error {
     OutOfResources,
     NotFound,
     InvalidParameter,
+}
+
+/// Pages on their way back to conventional memory: the whole extent, which for runtime memory is
+/// more than was asked for. They keep whatever memory attributes their owner gave them until
+/// whoever frees them clears those, over exactly this range, and then ends the free with
+/// [`MemoryMap::end_free`]. Dropped instead, the pages are never handed out again.
+#[must_use = "the pages stay allocated until `end_free`"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Freeing {
+    start: PhysAddr,
+    pages: Pages,
+}
+
+impl Freeing {
+    pub const fn start(&self) -> u64 {
+        self.start.0
+    }
+
+    pub const fn pages(&self) -> u64 {
+        self.pages.0
+    }
+
+    pub const fn bytes(&self) -> u64 {
+        self.pages.bytes()
+    }
 }
 
 /// A memory map of at most `N` regions, in fixed storage: nothing here allocates, so the
@@ -297,7 +325,7 @@ impl<const N: usize> MemoryMap<N> {
     }
 
     /// Change the type of `[start, start + pages)`, which must lie within one region whose type
-    /// is `from`, to `to` owned by `origin`.
+    /// is `from`, to `to` owned by `origin`. Not to conventional memory: that is a free.
     pub fn retype(
         &mut self,
         start: u64,
@@ -306,8 +334,8 @@ impl<const N: usize> MemoryMap<N> {
         to: u32,
         origin: Origin,
     ) -> Result<(), Error> {
-        // Conventional memory is nobody's and everything else is someone's.
-        if (to == CONVENTIONAL_MEMORY) != (origin == Origin::Free) {
+        // Everything but conventional memory is someone's.
+        if to == CONVENTIONAL_MEMORY || matches!(origin, Origin::Free | Origin::Leaving) {
             return Err(Error::InvalidParameter);
         }
         let (start, pages) = Self::range(start, pages)?;
@@ -416,7 +444,7 @@ impl<const N: usize> MemoryMap<N> {
         pages: u64,
         origin: Origin,
     ) -> Result<u64, Error> {
-        if kind == CONVENTIONAL_MEMORY || origin == Origin::Free {
+        if kind == CONVENTIONAL_MEMORY || matches!(origin, Origin::Free | Origin::Leaving) {
             return Err(Error::InvalidParameter);
         }
         let pages = Self::request(how, pages)?;
@@ -458,7 +486,7 @@ impl<const N: usize> MemoryMap<N> {
         origin: Origin,
     ) -> Result<u64, Error> {
         if kind == CONVENTIONAL_MEMORY
-            || origin == Origin::Free
+            || matches!(origin, Origin::Free | Origin::Leaving)
             || !align.is_power_of_two()
             || align < PAGE
         {
@@ -505,7 +533,12 @@ impl<const N: usize> MemoryMap<N> {
     /// Free `[start, start + pages)`, which must have been allocated by `who`: an image's
     /// FreePages reaches only what images allocated, never the firmware's or the platform's
     /// memory (UEFI 2.10 §7.2.2: `EFI_NOT_FOUND` for pages not allocated with AllocatePages).
-    pub fn free(&mut self, start: u64, pages: u64, who: Origin) -> Result<(), Error> {
+    /// The pages are nobody's to use, and handed to nobody, until [`MemoryMap::end_free`]: the
+    /// only way back to conventional memory.
+    pub fn begin_free(&mut self, start: u64, pages: u64, who: Origin) -> Result<Freeing, Error> {
+        if !matches!(who, Origin::Firmware | Origin::Image) {
+            return Err(Error::NotFound);
+        }
         let (start, pages) = Self::range(start, pages)?;
         let end = start.0 + pages.bytes();
         let r = *self
@@ -513,7 +546,7 @@ impl<const N: usize> MemoryMap<N> {
             .iter()
             .find(|r| r.start <= start && end <= r.end())
             .ok_or(Error::NotFound)?;
-        if r.origin != who || who == Origin::Free || who == Origin::Platform {
+        if r.origin != who {
             return Err(Error::NotFound);
         }
         // Runtime memory went out in whole granules, and comes back the same way.
@@ -532,7 +565,19 @@ impl<const N: usize> MemoryMap<N> {
         if !attrs_ok {
             return Err(Error::NotFound);
         }
-        self.retype_checked(start, pages, r.kind, CONVENTIONAL_MEMORY, Origin::Free)
+        self.retype_checked(start, pages, r.kind, BOOT_SERVICES_DATA, Origin::Leaving)?;
+        Ok(Freeing { start, pages })
+    }
+
+    /// The pages of `f` carry no memory attributes any more: conventional memory again.
+    pub fn end_free(&mut self, f: Freeing) -> Result<(), Error> {
+        self.retype_checked(
+            f.start,
+            f.pages,
+            BOOT_SERVICES_DATA,
+            CONVENTIONAL_MEMORY,
+            Origin::Free,
+        )
     }
 
     pub fn kind_of(&self, addr: u64) -> Option<u32> {
