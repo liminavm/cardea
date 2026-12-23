@@ -18,8 +18,8 @@ use core::ptr::{null, null_mut};
 
 use r_efi::efi::{self, Guid, Handle, Status, SystemTable};
 use r_efi::protocols::{
-    disk_io, file, loaded_image, memory_attribute as ma, simple_file_system as sfs,
-    simple_text_input_ex as stix, simple_text_output as sto,
+    disk_io, file, graphics_output as gop, loaded_image, memory_attribute as ma,
+    simple_file_system as sfs, simple_text_input_ex as stix, simple_text_output as sto,
 };
 
 static mut ST: *mut SystemTable = null_mut();
@@ -342,6 +342,33 @@ fn a_forged_file_system_is_refused() -> Result<(), &'static str> {
     let s = unsafe { ((*fs).open_volume)(fake, &mut root) };
     if s != Status::INVALID_PARAMETER {
         return Err("OpenVolume took a forged This");
+    }
+    Ok(())
+}
+
+/// The same for a graphics output: SetMode through a copy of the protocol is refused, and what
+/// follows the copy, where the firmware's own structure keeps its mode, is left alone.
+fn a_forged_graphics_output_is_refused() -> Result<(), &'static str> {
+    let mut guid = gop::PROTOCOL_GUID;
+    let mut p: *mut c_void = null_mut();
+    // SAFETY: LocateProtocol with a GUID and an out-parameter.
+    let s = unsafe { (bs().locate_protocol)(&mut guid, null_mut(), &mut p) };
+    expect("LocateProtocol for the GOP", s, Status::SUCCESS)?;
+    let real = p as *mut gop::Protocol;
+    #[repr(C, align(16))]
+    struct Forged([u8; 4096]);
+    let mut forged = Forged([0x5a; 4096]);
+    let head = core::mem::size_of::<gop::Protocol>();
+    // SAFETY: copying the protocol structure's bytes out of the firmware's interface.
+    unsafe { core::ptr::copy_nonoverlapping(real as *const u8, forged.0.as_mut_ptr(), head) };
+    let fake = forged.0.as_mut_ptr() as *mut gop::Protocol;
+    // SAFETY: the real SetMode, deliberately given the forged `This`; mode 0 always exists.
+    let s = unsafe { ((*real).set_mode)(fake, 0) };
+    if s != Status::INVALID_PARAMETER {
+        return Err("SetMode took a forged This");
+    }
+    if forged.0[head..].iter().any(|&b| b != 0x5a) {
+        return Err("SetMode wrote past a copied protocol");
     }
     Ok(())
 }
@@ -1243,6 +1270,10 @@ const CASES: &[(&str, Case)] = &[
         an_empty_disk_write_succeeds_on_read_only_media,
     ),
     ("a_forged_block_io_is_refused", a_forged_block_io_is_refused),
+    (
+        "a_forged_graphics_output_is_refused",
+        a_forged_graphics_output_is_refused,
+    ),
     (
         "a_forged_file_system_is_refused",
         a_forged_file_system_is_refused,

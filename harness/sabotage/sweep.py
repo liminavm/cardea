@@ -233,6 +233,13 @@ SABOTAGES = [
         'hostile:a_forged_file_system_is_refused',
     ),
     (
+        'SetMode may write through a This nobody installed',
+        'firmware/src/virtio/gpu.rs',
+        '        if this.cast::<Gop>() != g.interface {\n            return Err(Error::Invalid);\n        }\n',
+        '        g.interface = this.cast::<Gop>();\n',
+        'hostile:a_forged_graphics_output_is_refused',
+    ),
+    (
         'a partition may reach past its parent',
         'crates/blockdev/src/lib.rs',
         '            .filter(|&l| l <= p.last_block)\n',

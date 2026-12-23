@@ -187,6 +187,9 @@ pub struct Gpu {
     /// A loader has drawn on the display itself (a graphical menu): what is on it is the
     /// loader's, not the firmware's.
     loader_drew: bool,
+    /// The one interface installed for the display, leaked for the boot: the only `This` that
+    /// names it, and where its mode is described.
+    interface: *mut Gop,
 }
 
 #[repr(C)]
@@ -432,18 +435,19 @@ fn pooled_mode_info(mode: u32) -> Result<*mut gop::ModeInformation, Error> {
 }
 
 unsafe extern "efiapi" fn set_mode(this: *mut gop::Protocol, mode: u32) -> Status {
-    if this.is_null() {
-        return Status::INVALID_PARAMETER;
-    }
     let r = GPU.with(|g| {
         let g = g.as_mut().ok_or(Error::Unsupported)?;
+        // An image's copy of the protocol has the image's own memory after it, not a mode.
+        if this.cast::<Gop>() != g.interface {
+            return Err(Error::Invalid);
+        }
         let (w, h) = *g.modes.get(mode as usize).ok_or(Error::Unsupported)?;
         if !g.set_mode(w, h) {
             return Err(Error::Device);
         }
-        // SAFETY: non-null; the caller's word that it is the protocol this driver installed,
-        // which is the first field of a `Gop`.
-        let gop = unsafe { &mut *(this as *mut Gop) };
+        // SAFETY: the `Gop` `add` leaked and recorded, live for the boot; nothing in the
+        // firmware holds a reference to it, and no image runs during the call.
+        let gop = unsafe { &mut *g.interface };
         update_mode_info(gop, mode, g);
         Ok(())
     });
@@ -582,6 +586,7 @@ pub fn add(t: Transport) {
         fb: None,
         pending: Coalescer::new(SHOW_INTERVAL_US),
         loader_drew: false,
+        interface: null_mut(),
     };
     let preferred = g.display_size().unwrap_or(DEFAULT_MODE);
     g.modes.push(preferred);
@@ -619,6 +624,7 @@ pub fn add(t: Transport) {
         gop.mode.info = &mut gop.info;
         gop.proto.mode = &mut gop.mode;
     }
+    g.interface = gp;
     GPU.set(Some(g));
     let mut h: Handle = null_mut();
     // SAFETY: `gp` is a leaked Box the handle database keeps for the rest of the boot.

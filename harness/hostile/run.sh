@@ -27,7 +27,8 @@ qemu-system-aarch64 -M virt -accel hvf -cpu host -m 1024 -smp 1 -bios "$fd" \
     -display none -serial "file:$serial" -monitor none -no-reboot \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=d0,format=raw,readonly=on,file=fat:out/hostile-esp" \
-    -device virtio-blk-device,drive=d0 -device virtio-keyboard-device &
+    -device virtio-blk-device,drive=d0 -device virtio-keyboard-device \
+    -device virtio-gpu-device &
 qemu=$!
 # QEMU's own status is not the verdict: the trap must not replace the exit code (set -e).
 trap 'kill "$qemu" 2>/dev/null || true; wait "$qemu" 2>/dev/null || true' EXIT

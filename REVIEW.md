@@ -70,3 +70,7 @@ is a mismatch.
 - **InstallMultipleProtocolInterfaces and UninstallMultipleProtocolInterfaces take at most 15 pairs**
   and refuse a longer list whole. edk2 walks a list of any length; Cardea reads the variadic arguments
   through a fixed signature. *Pinned by* `a_pair_list_without_room_for_its_terminator_is_refused`.
+- **A closed file handle's address may name a later handle.** The key of a file handle is its
+  address, looked up in a table; when the heap reuses the address, the old pointer and the new handle
+  are the same handle. An image that uses a handle after closing it reaches its own later file,
+  never anything else. *No test.*
