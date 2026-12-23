@@ -282,15 +282,16 @@ impl<K: Key, T> Slots<K, T> {
         }
     }
 
-    /// Remove every value `keep` refuses.
+    /// Remove every value `keep` refuses, visiting the live values oldest first. Never
+    /// allocates, as [`Slots::remove`] never does.
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let gone: Vec<K> = self
-            .iter()
-            .filter(|(_, v)| !keep(v))
-            .map(|(k, _)| k)
-            .collect();
-        for k in gone {
-            self.remove(k);
+        let mut at = 0;
+        while let Some(&k) = self.order.get(at) {
+            let refused = self.get(k).is_some_and(|v| !keep(v));
+            // Removing `k` takes it out of `order`, so the next key is at `at` now.
+            if !(refused && self.remove(k).is_some()) {
+                at += 1;
+            }
         }
     }
 

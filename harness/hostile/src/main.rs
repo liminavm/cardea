@@ -568,8 +568,25 @@ fn starved_file_services_survive() -> Result<(), &'static str> {
 }
 
 fn starved_handle_services_survive() -> Result<(), &'static str> {
-    let mut statuses = [Status::SUCCESS; 4];
+    let mut statuses = [Status::SUCCESS; 5];
+    let mut notify: efi::Event = null_mut();
+    let mut guid = Guid::from_fields(0x5a5a_5a5c, 0x5a5a, 0x5a5a, 0x5a, 0x5a, &[0x5a; 6]);
+    let mut registration: *mut c_void = null_mut();
+    // SAFETY: CreateEvent with no notification, then RegisterProtocolNotify on that event, with
+    // out-parameters.
+    let made = unsafe {
+        (bs().create_event)(0, efi::TPL_APPLICATION, None, null_mut(), &mut notify)
+            == Status::SUCCESS
+            && (bs().register_protocol_notify)(&mut guid, notify, &mut registration)
+                == Status::SUCCESS
+    };
+    if !made {
+        return Err("a protocol-notify registration could not be made");
+    }
     starved(|| {
+        // Closing the event drops its registration, which needs no memory.
+        // SAFETY: the event created above.
+        statuses[4] = unsafe { (bs().close_event)(notify) };
         let (mut n, mut buf): (usize, *mut Handle) = (0, null_mut());
         // SAFETY: LocateHandleBuffer for every handle, with out-parameters.
         statuses[0] = unsafe {

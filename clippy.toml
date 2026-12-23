@@ -23,6 +23,13 @@ disallowed-methods = [
     { path = "alloc::borrow::ToOwned::to_owned", reason = "fallible: try_to_vec" },
     { path = "slice::to_vec", reason = "fallible: try_to_vec" },
     { path = "core::iter::Extend::extend", reason = "fallible: TryVec::try_extend" },
+    { path = "core::iter::Iterator::collect", reason = "fallible: try_collect" },
+    { path = "slice::concat", reason = "allocates with no fallible form" },
+    { path = "slice::join", reason = "allocates with no fallible form" },
+    { path = "slice::sort", reason = "allocates scratch space: sort_unstable" },
+    { path = "slice::sort_by", reason = "allocates scratch space: sort_unstable_by" },
+    { path = "slice::sort_by_key", reason = "allocates scratch space: sort_unstable_by_key" },
+    { path = "slice::sort_by_cached_key", reason = "allocates its keys: sort_unstable_by_key" },
     { path = "alloc::boxed::Box::new", reason = "fallible: mem::try_box" },
 ]
 disallowed-macros = [

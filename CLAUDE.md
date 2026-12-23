@@ -122,9 +122,12 @@ Each property is held by the cheapest checker that can hold it, and every checke
   every later allocation refused, for each k: it must answer success or OutOfMemory, change
   nothing when refused, and leave a volume `fsck_msdos` passes. Its own workspace, since a
   refusing global allocator takes the unsafe code the main one forbids.
+- `cargo test --manifest-path harness/handles-oom/Cargo.toml` — the handle database with
+  allocation refused, the same way: a refused operation answers `OutOfResources` and changes
+  nothing.
 - `harness/sabotage/sweep.py` — breaks each guarded property on purpose and checks its witness
-  (`<package>:<test filter>`, `kani:<package>:<module::proofs::name>` or `hostile:<case>`) goes
-  red. A new guard gets an entry; an entry that survives is a hole.
+  (`<package>:<test filter>`, `kani:<package>:<module::proofs::name>`, `oom:<harness>:<test
+  filter>`, `lint:<package>` or `hostile:<case>`) goes red. A new guard gets an entry; an entry that survives is a hole.
 - Boots, which only a machine can check: `scripts/qemu-boot.sh <disk> [pattern]` on QEMU's
   `virt` with HVF for quick iteration, and limina's suite with `LIMINA_FIRMWARE` and
   `LIMINA_GOP_FIRMWARE` both pointing at the build.

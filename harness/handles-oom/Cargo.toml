@@ -1,0 +1,14 @@
+[package]
+name = "cardea-handles-oom"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Its own workspace: it replaces the global allocator, which takes the unsafe code the main
+# workspace forbids.
+[workspace]
+
+[dependencies]
+cardea-handles = { path = "../../crates/handles" }
+r-efi = "7.1.0"

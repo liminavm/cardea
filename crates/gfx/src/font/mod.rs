@@ -56,10 +56,7 @@ mod tests {
             0x2190, 0x2191, 0x2192, 0x2193, 0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518, 0x251C,
             0x2524, 0x252C, 0x2534, 0x253C, 0x2588, 0x2591, 0x25B2, 0x25BA, 0x25BC, 0x25C4,
         ];
-        for &c in efi
-            .iter()
-            .chain((0x2550..=0x256C).collect::<alloc::vec::Vec<_>>().iter())
-        {
+        for c in efi.iter().copied().chain(0x2550..=0x256C) {
             assert!(glyph(c).is_some(), "U+{c:04X}");
         }
         assert!(glyph(0x00).is_none());

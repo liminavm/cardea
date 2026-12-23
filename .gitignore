@@ -1,4 +1,5 @@
 /target
+/harness/*/target
 /out
 /fuzz/target
 /fuzz/corpus

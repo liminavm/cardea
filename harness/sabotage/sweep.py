@@ -14,7 +14,9 @@ string replacement that must match once, and all targets are checked before anyt
 a refactor that moves a target fails loudly instead of quietly testing nothing.
 
 A witness is `<package>:<cargo test filter>`, `kani:<package>:<harness>` for one Kani proof,
-named as `cargo kani list` names it (`module::proofs::name`), or `hostile:<case>` for one case of
+named as `cargo kani list` names it (`module::proofs::name`), `oom:<harness>:<cargo test filter>`
+for a harness of its own workspace that refuses allocations (`harness/<harness>-oom`),
+`lint:<package>` for a property the compiler or clippy holds, or `hostile:<case>` for one case of
 the hostile loader (`harness/hostile`), run on a firmware built with the sabotage; a case the
 run never reaches, because the firmware died first, is caught too. A witness that runs past
 `WITNESS_TIMEOUT` is killed with everything it started and reported as `TIMEOUT`. A witness that
@@ -119,6 +121,21 @@ SABOTAGES = [
         '        try_collect(self.handles.keys()).map_err(|_| Error::OutOfResources)',
         '        Ok(self.handles.keys().collect())',
         'hostile:starved_handle_services_survive',
+    ),
+    (
+        'closing an event may collect its registrations infallibly',
+        'crates/handles/src/lib.rs',
+        '        let mut at = 0;\n        while let Some(&k) = self.order.get(at) {\n',
+        '        let _: Vec<K> = self.keys().collect();\n'
+        '        let mut at = 0;\n        while let Some(&k) = self.order.get(at) {\n',
+        'oom:handles:an_event_with_registrations_closes_without_memory',
+    ),
+    (
+        'an infallible collect may pass the lint',
+        'crates/handles/src/db.rs',
+        '        try_collect(self.handles.keys()).map_err(|_| Error::OutOfResources)',
+        '        Ok(self.handles.keys().collect())',
+        'lint:cardea-handles',
     ),
     (
         'LoadImage may copy its path infallibly',
@@ -1067,6 +1084,14 @@ def witness(w):
     if w.startswith('kani:'):
         package, harness = w[5:].split(':', 1)
         return ['cargo', 'kani', '-p', package, '--harness', harness, '--exact']
+    if w.startswith('oom:'):
+        harness, test = w[4:].split(':', 1)
+        return ['cargo', 'test', '--quiet', '--target-dir', 'target/oom', '--manifest-path',
+                f'harness/{harness}-oom/Cargo.toml', test]
+    if w.startswith('lint:'):
+        package = w[5:]
+        target = ['--target', 'aarch64-unknown-none'] if package == 'cardea' else []
+        return ['cargo', 'clippy', '-p', package, *target, '--', '-D', 'warnings']
     package, test = w.split(':', 1)
     return ['cargo', 'test', '--quiet', '-p', package, test]
 
@@ -1078,6 +1103,11 @@ def ran_something(w, out):
         return 'VERIFICATION:-' in out
     if w.startswith('hostile:'):
         return 'hostile: start' in out or 'could not compile' in out
+    if w.startswith('lint:'):
+        return 'could not compile' in out or 'Finished' in out
+    if w.startswith('oom:') and 'memory allocation of' in out:
+        # An infallible allocation refused aborts the test binary before it reports.
+        return True
     counts = re.findall(r'test result: \w+\. (\d+) passed; (\d+) failed', out)
     # A build that fails runs no test at all: that is the sabotage caught at compile time.
     return 'could not compile' in out or any(int(p) + int(f) > 0 for p, f in counts)

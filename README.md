@@ -25,6 +25,7 @@ boot manager → OS loader → runtime services.
 | `crates/gfx` | Framebuffer text console, font, BMP decoding |
 | `harness/hostile` | A UEFI application that calls the firmware's services as a hostile image would |
 | `harness/fat-oom` | The FAT driver under an allocator that refuses the k-th and every later allocation |
+| `harness/handles-oom` | The handle database under the same allocator |
 
 The libraries are `no_std` with `alloc` and are tested on the host: `cargo test`.
 

@@ -391,6 +391,10 @@ impl SpecId {
     }
 
     /// The listed algorithms this crate can hash.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "collects into `Banks`, a bitmap: nothing is allocated"
+    )]
     pub fn banks(&self) -> Banks {
         self.algorithms()
             .iter()

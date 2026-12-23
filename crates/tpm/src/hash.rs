@@ -325,6 +325,10 @@ impl DigestList {
     }
 
     /// The banks the list has a digest for.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "collects into `Banks`, a bitmap: nothing is allocated"
+    )]
     pub fn banks(&self) -> Banks {
         self.iter().map(Digest::alg).collect()
     }
@@ -375,6 +379,10 @@ impl MultiHasher {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test code: allocation failure is not what it tests"
+)]
 mod tests {
     use super::*;
 
