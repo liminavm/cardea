@@ -150,6 +150,49 @@ impl Interface {
     }
 }
 
+/// A protocol to install or uninstall: its GUID and its interface.
+pub type Pair = (Guid, *mut c_void);
+
+/// The most pairs one InstallMultipleProtocolInterfaces or UninstallMultipleProtocolInterfaces
+/// call may pass.
+pub const MAX_PAIRS: usize = 15;
+
+/// The pairs those services' variadic arguments pass, read whole or refused.
+#[derive(Debug)]
+pub struct Pairs {
+    list: [Pair; MAX_PAIRS],
+    len: usize,
+}
+
+impl Pairs {
+    /// The pairs in `args`: alternating GUID pointers and interfaces, ended by the pointer `guid`
+    /// has no GUID for (null). A list that has not ended within `args` is refused, since what it
+    /// goes on to say is unknown.
+    pub fn read(
+        args: &[*mut c_void; 2 * MAX_PAIRS + 1],
+        mut guid: impl FnMut(*mut c_void) -> Option<Guid>,
+    ) -> Result<Pairs, Error> {
+        let mut pairs = Pairs {
+            list: [(Guid::from_bytes(&[0; 16]), core::ptr::null_mut()); MAX_PAIRS],
+            len: 0,
+        };
+        for (n, arg) in args.iter().enumerate().step_by(2) {
+            let Some(g) = guid(*arg) else {
+                pairs.len = n / 2;
+                return Ok(pairs);
+            };
+            if let Some(slot) = pairs.list.get_mut(n / 2) {
+                *slot = (g, args[n + 1]);
+            }
+        }
+        Err(Error::OutOfResources)
+    }
+
+    pub fn as_slice(&self) -> &[Pair] {
+        &self.list[..self.len]
+    }
+}
+
 struct Notify {
     guid: Guid,
     event: Event,
@@ -215,9 +258,15 @@ impl Database {
 
     /// The interface of the oldest handle with the protocol (LocateProtocol).
     pub fn first_interface(&self, guid: &Guid) -> Option<*mut c_void> {
+        self.with_protocol(guid).next().map(|(_, p)| p)
+    }
+
+    /// Every handle with the protocol and its interface, oldest first. The walk needs no
+    /// memory, so what it finds never depends on there being any.
+    pub fn with_protocol(&self, guid: &Guid) -> impl Iterator<Item = (Handle, *mut c_void)> {
         self.handles
             .iter()
-            .find_map(|(_, ps)| ps.iter().find(|i| i.guid == *guid).map(|i| i.ptr))
+            .filter_map(move |(h, ps)| ps.iter().find(|i| i.guid == *guid).map(|i| (h, i.ptr)))
     }
 
     /// Every handle, oldest first.
@@ -227,13 +276,7 @@ impl Database {
 
     /// Every handle with the protocol, oldest first.
     pub fn handles_with(&self, guid: &Guid) -> Result<Vec<Handle>, Error> {
-        let mut out = Vec::new();
-        for (h, ps) in self.handles.iter() {
-            if ps.iter().any(|i| i.guid == *guid) {
-                push(&mut out, h)?;
-            }
-        }
-        Ok(out)
+        try_collect(self.with_protocol(guid).map(|(h, _)| h)).map_err(|_| Error::OutOfResources)
     }
 
     /// The protocols on `h`, in the order they were installed.
@@ -251,63 +294,136 @@ impl Database {
         guid: Guid,
         ptr: *mut c_void,
     ) -> Result<(Handle, Vec<Event>), Error> {
-        let h = match handle {
-            Some(h) => {
-                let ps = self.handles.get(h).ok_or(Error::NoSuchHandle)?;
-                if ps.iter().any(|i| i.guid == guid) {
-                    return Err(Error::Duplicate);
-                }
-                h
+        let (h, events) = self.install_many(handle, &[(guid, ptr)])?;
+        Ok((h.expect("a protocol was installed on a handle"), events))
+    }
+
+    /// Install every one of `pairs` on `handle`, or on one new handle when there is none
+    /// (InstallMultipleProtocolInterfaces); on an error, nothing has changed. The handle (none
+    /// when there was neither a handle nor a pair), and the events to signal, as for
+    /// [`Database::install`].
+    pub fn install_many(
+        &mut self,
+        handle: Option<Handle>,
+        pairs: &[Pair],
+    ) -> Result<(Option<Handle>, Vec<Event>), Error> {
+        if pairs.is_empty() {
+            return Ok((handle, Vec::new()));
+        }
+        // Everything that can fail comes first: the checks, then the memory.
+        let already: &[Interface] = match handle {
+            Some(h) => self.handles.get(h).ok_or(Error::NoSuchHandle)?,
+            None => &[],
+        };
+        for (n, (guid, _)) in pairs.iter().enumerate() {
+            if already.iter().any(|i| i.guid == *guid) || pairs[..n].iter().any(|p| p.0 == *guid) {
+                return Err(Error::Duplicate);
             }
+        }
+        let h = match handle {
+            Some(h) => h,
             None => self.handles.insert(Vec::new())?,
+        };
+        let mut events = match self.reserve(h, pairs) {
+            Ok(events) => events,
+            Err(e) => {
+                // A handle made for this install does not outlive its failure.
+                if handle.is_none() {
+                    self.handles.remove(h);
+                }
+                return Err(e.into());
+            }
         };
         let ps = self
             .handles
             .get_mut(h)
             .expect("the handle was just found or made");
-        let pushed = push(
-            ps,
-            Interface {
-                guid,
-                ptr,
-                opens: Vec::new(),
-            },
-        );
-        if let Err(e) = pushed {
-            // A handle made for this install does not outlive its failure.
-            if handle.is_none() {
-                self.handles.remove(h);
-            }
-            return Err(e.into());
+        // From here on nothing fails: every push below was reserved.
+        for &(guid, ptr) in pairs {
+            let _ = push(
+                ps,
+                Interface {
+                    guid,
+                    ptr,
+                    opens: Vec::new(),
+                },
+            );
         }
-        Ok((h, self.notify(h, &guid)))
+        for (guid, _) in pairs {
+            self.notify(h, guid, &mut events);
+        }
+        Ok((Some(h), events))
     }
 
-    /// Queue `h` on every registration for `guid`: their events to signal.
-    fn notify(&mut self, h: Handle, guid: &Guid) -> Vec<Event> {
+    /// Reserve what installing `pairs` on `h` takes: room for the interfaces, and what
+    /// announcing them does.
+    fn reserve(&mut self, h: Handle, pairs: &[Pair]) -> Result<Vec<Event>, OutOfResources> {
+        if let Some(ps) = self.handles.get_mut(h) {
+            ps.try_reserve(pairs.len()).map_err(|_| OutOfResources)?;
+        }
+        self.reserve_notify(pairs.iter().map(|p| &p.0))
+    }
+
+    /// Reserve what announcing `guids` on one handle takes, on every registration for one of
+    /// them: the list [`Database::notify`] fills with their events.
+    fn reserve_notify<'a>(
+        &mut self,
+        guids: impl Iterator<Item = &'a Guid> + Clone,
+    ) -> Result<Vec<Event>, OutOfResources> {
+        let hits = |n: &Notify| guids.clone().filter(|g| **g == n.guid).count();
+        let total = self.notifies.iter().map(|(_, n)| hits(n)).sum();
         let mut events = Vec::new();
-        self.notifies.for_each_mut(|_, n| {
-            // A registration the heap cannot serve misses this handle; the install stands.
-            if n.guid == *guid && push(&mut n.pending, h).is_ok() {
-                let _ = push(&mut events, n.event);
+        events
+            .try_reserve_exact(total)
+            .map_err(|_| OutOfResources)?;
+        let mut short = false;
+        self.notifies
+            .for_each_mut(|_, n| short |= n.pending.try_reserve(hits(n)).is_err());
+        if short {
+            Err(OutOfResources)
+        } else {
+            Ok(events)
+        }
+    }
+
+    /// Queue `h` on every registration for `guid`, and their events on `events`, all within
+    /// what [`Database::reserve_notify`] reserved.
+    fn notify(&mut self, h: Handle, guid: &Guid, events: &mut Vec<Event>) {
+        self.notifies.for_each_mut(|_, r| {
+            if r.guid == *guid {
+                let _ = push(&mut r.pending, h);
+                let _ = push(events, r.event);
             }
         });
-        events
     }
 
     /// Remove `guid`'s interface `ptr` from `h`; a handle with no protocols left is gone.
     pub fn uninstall(&mut self, h: Handle, guid: &Guid, ptr: *mut c_void) -> Result<(), Error> {
-        let ps = self.handles.get_mut(h).ok_or(Error::NoSuchHandle)?;
-        let i = ps
-            .iter()
-            .position(|i| i.guid == *guid && i.ptr == ptr)
-            .ok_or(Error::NotInstalled)?;
-        // A protocol opened BY_DRIVER/EXCLUSIVE cannot be removed without the driver letting go;
-        // the firmware's own drivers never open that way, so any such open is an image's.
-        if ps[i].held() {
-            return Err(Error::InUse);
+        self.uninstall_many(h, &[(*guid, ptr)])
+    }
+
+    /// Remove every one of `pairs` from `h` (UninstallMultipleProtocolInterfaces); on an error,
+    /// nothing has changed. A handle with no protocols left is gone. Never allocates.
+    pub fn uninstall_many(&mut self, h: Handle, pairs: &[Pair]) -> Result<(), Error> {
+        if pairs.is_empty() {
+            return Ok(());
         }
-        ps.remove(i);
+        let ps = self.handles.get_mut(h).ok_or(Error::NoSuchHandle)?;
+        for (n, (guid, ptr)) in pairs.iter().enumerate() {
+            let i = ps
+                .iter()
+                .find(|i| i.guid == *guid && i.ptr == *ptr)
+                .filter(|_| pairs[..n].iter().all(|p| p.0 != *guid))
+                .ok_or(Error::NotInstalled)?;
+            // A protocol opened BY_DRIVER/EXCLUSIVE cannot be removed without the driver letting
+            // go; the firmware's own drivers never open that way, so any such open is an
+            // image's.
+            if i.held() {
+                return Err(Error::InUse);
+            }
+        }
+        // Checked whole: a handle has each protocol once, so its GUID is enough to name it.
+        ps.retain(|i| pairs.iter().all(|p| p.0 != i.guid));
         if ps.is_empty() {
             self.handles.remove(h);
             self.notifies
@@ -325,6 +441,7 @@ impl Database {
         old: *mut c_void,
         new: *mut c_void,
     ) -> Result<Vec<Event>, Error> {
+        let mut events = self.reserve_notify(core::iter::once(guid))?;
         let ps = self.handles.get_mut(h).ok_or(Error::NoSuchHandle)?;
         let i = ps
             .iter_mut()
@@ -335,7 +452,8 @@ impl Database {
             return Err(Error::InUse);
         }
         i.ptr = new;
-        Ok(self.notify(h, guid))
+        self.notify(h, guid, &mut events);
+        Ok(events)
     }
 
     /// OpenProtocol: the interface, recording the open unless it only tests for the protocol.

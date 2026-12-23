@@ -15,11 +15,11 @@ use core::ptr::null_mut;
 
 use cardea_bootmgr::{self as bootmgr, Platform};
 use r_efi::efi::{self, Status};
-use r_efi::protocols::device_path as dp;
+use r_efi::protocols::{device_path as dp, simple_file_system as sfs};
 
 use crate::efi::devpath::DevicePath;
 use crate::efi::{events, handles, image};
-use crate::{block, console, fs, println, tcg, vars};
+use crate::{block, console, println, tcg, vars};
 
 /// The boot manager's view of the firmware.
 struct Firmware;
@@ -46,15 +46,17 @@ impl Platform for Firmware {
     }
 
     fn file_systems(&mut self) -> Vec<Vec<u8>> {
-        fs::file_systems()
-            .into_iter()
-            .filter_map(|h| handles::interface(h, &dp::PROTOCOL_GUID))
-            .map(|p| {
-                // SAFETY: an installed device path interface, which its installer keeps valid
-                // until it uninstalls it (UEFI 2.10 §7.3.2); it is copied before anything runs.
-                unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec()
-            })
-            .collect()
+        handles::DB.with(|db| {
+            db.with_protocol(&sfs::PROTOCOL_GUID)
+                .filter_map(|(h, _)| db.interface(h, &dp::PROTOCOL_GUID))
+                .map(|p| {
+                    // SAFETY: an installed device path interface, which its installer keeps valid
+                    // until it uninstalls it (UEFI 2.10 §7.3.2); it is copied before anything
+                    // runs.
+                    unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec()
+                })
+                .collect()
+        })
     }
 
     fn launch(&mut self, path: &DevicePath, options: &[u8], description: &str) -> bool {

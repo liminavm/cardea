@@ -20,6 +20,11 @@ is a mismatch.
 
 ## Risky patterns
 
+- **Out of memory reported as an answer.** A list cut short, or an empty one, stood for what could not
+  be allocated, and a service answered SUCCESS or NOT_FOUND on it. *Closes it:* walk without
+  allocating, or carry the error to the caller.
+- **A transaction undone by hand.** A rollback that can fail left a handle destroyed or an interface
+  installed. *Closes it:* check and reserve everything first, then commit with steps that cannot fail.
 - **A pointer or handle from an image, trusted.** An interface's `This` and its `Media` were followed
   as given, and a boot option's path was read past its end (f6e923e, 2092aaa). *Closes it:* look the
   value up in a table of what we handed out; parse a path inside its slice.
@@ -59,3 +64,6 @@ is a mismatch.
   a wrong measurement is worse than a stopped boot (e2ab535). *No test.*
 - **The framebuffer is leaked at shutdown** (18f9d21). *No test:* the sign of a regression is the
   serial line "an ExitBootServices notification changed the memory map".
+- **InstallMultipleProtocolInterfaces and UninstallMultipleProtocolInterfaces take at most 15 pairs**
+  and refuse a longer list whole. edk2 walks a list of any length; Cardea reads the variadic arguments
+  through a fixed signature. *Pinned by* `a_pair_list_without_room_for_its_terminator_is_refused`.

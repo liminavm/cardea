@@ -8,10 +8,9 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::ptr::null_mut;
 
-use cardea_fallible::try_collect;
-
-pub use cardea_handles::db::Error;
+pub use cardea_handles::db::{Error, MAX_PAIRS, Pair, Pairs};
 pub use cardea_handles::{Database, Key, OpenAttributes};
 use r_efi::efi::{Guid, Handle};
 
@@ -30,36 +29,27 @@ pub fn handle(k: cardea_handles::Handle) -> Handle {
     core::ptr::without_provenance_mut(k.raw())
 }
 
-/// Grow a vector by one, answering `OutOfResources` rather than aborting when the heap is
-/// exhausted.
-pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), Error> {
-    cardea_handles::push(v, x).map_err(Error::from)
-}
-
 pub fn is_handle(h: Handle) -> bool {
     DB.with(|db| db.is_handle(h.addr()))
 }
 
-/// Install `guid` on `*handle` (a new handle when null). Returns the events of protocol-notify
-/// registrations to signal, which the caller signals after releasing the database.
-pub fn install(
-    handle: &mut Handle,
-    guid: Guid,
-    ptr: *mut c_void,
-) -> Result<Vec<cardea_handles::Event>, Error> {
+/// Install `pairs` on `*handle` (a new handle when null), all or none. Returns the events of
+/// protocol-notify registrations to signal, which the caller signals after releasing the database.
+pub fn install(handle: &mut Handle, pairs: &[Pair]) -> Result<Vec<cardea_handles::Event>, Error> {
     let existing = if handle.is_null() {
         None
     } else {
         Some(key(*handle).ok_or(Error::NoSuchHandle)?)
     };
-    let (h, evs) = DB.with(|db| db.install(existing, guid, ptr))?;
-    *handle = self::handle(h);
+    let (h, evs) = DB.with(|db| db.install_many(existing, pairs))?;
+    *handle = h.map_or(null_mut(), self::handle);
     Ok(evs)
 }
 
-pub fn uninstall(h: Handle, guid: &Guid, ptr: *mut c_void) -> Result<(), Error> {
+/// Remove `pairs` from `h`, all or none.
+pub fn uninstall(h: Handle, pairs: &[Pair]) -> Result<(), Error> {
     let h = key(h).ok_or(Error::NoSuchHandle)?;
-    DB.with(|db| db.uninstall(h, guid, ptr))
+    DB.with(|db| db.uninstall_many(h, pairs))
 }
 
 pub fn reinstall(
@@ -82,21 +72,10 @@ pub fn interface(h: Handle, guid: &Guid) -> Option<*mut c_void> {
     DB.with(|db| db.interface(h, guid))
 }
 
-/// Every handle with the protocol, oldest first; an exhausted heap reads as none.
-pub fn handles_with(guid: &Guid) -> Vec<Handle> {
-    DB.with(|db| db.handles_with(guid))
-        .ok()
-        .and_then(|v| try_collect(v.into_iter().map(handle)).ok())
-        .unwrap_or_default()
-}
-
-/// Convenience for the firmware's own drivers: install several protocols on one handle.
-pub fn install_many(handle: &mut Handle, protocols: &[(Guid, *mut c_void)]) -> Result<(), Error> {
-    for &(guid, ptr) in protocols {
-        let evs = install(handle, guid, ptr)?;
-        for e in evs {
-            events::signal(events::event(e));
-        }
+/// [`install`] for the firmware's own drivers, signalling the events too.
+pub fn install_many(handle: &mut Handle, pairs: &[Pair]) -> Result<(), Error> {
+    for e in install(handle, pairs)? {
+        events::signal(events::event(e));
     }
     Ok(())
 }

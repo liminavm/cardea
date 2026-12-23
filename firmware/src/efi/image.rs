@@ -323,13 +323,8 @@ pub fn load(
     let n = if full_path.is_null() { 1 } else { 2 };
     let mut h: Handle = null_mut();
     if let Err(e) = handles::install_many(&mut h, &protos[..n]) {
-        // The interfaces may be on a handle by now, so they stay allocated; the image's pages
-        // are what matters, and nothing can reach them.
-        if !h.is_null() {
-            for &(guid, ptr) in &protos[..n] {
-                let _ = handles::uninstall(h, &guid, ptr);
-            }
-        }
+        // The interfaces are on no handle and stay allocated; the image's pages are what matters,
+        // and nothing can reach them.
         let _ = mem::free_pages(loaded.base, loaded.pages);
         return Err(e.into());
     }
@@ -383,7 +378,7 @@ pub unsafe extern "efiapi" fn start_image(
         return Status::INVALID_PARAMETER;
     };
     add_kernel_args(handle);
-    let pushed = RUNNING.with(|r| handles::push(r, handle));
+    let pushed = RUNNING.with(|r| r.try_push(handle));
     if pushed.is_err() {
         IMAGES.with(|v| {
             if let Some(i) = v.iter_mut().find(|i| i.handle == handle) {
@@ -544,14 +539,15 @@ fn unload(handle: Handle) {
     handles::close_opens_by(handle);
     let _ = handles::uninstall(
         handle,
-        &loaded_image::PROTOCOL_GUID,
-        img.loaded as *mut c_void,
+        &[(loaded_image::PROTOCOL_GUID, img.loaded as *mut c_void)],
     );
     if !img.path.is_null() {
         let _ = handles::uninstall(
             handle,
-            &loaded_image_device_path::PROTOCOL_GUID,
-            img.path as *mut c_void,
+            &[(
+                loaded_image_device_path::PROTOCOL_GUID,
+                img.path as *mut c_void,
+            )],
         );
     }
     let _ = mem::free_pages(img.base, img.pages);

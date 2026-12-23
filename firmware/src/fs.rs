@@ -770,11 +770,6 @@ pub fn read_file(device: Handle, path: &[u16]) -> Result<Vec<u8>, Error> {
         .inspect(|_| crate::partitions::measure_gpt_of(device))
 }
 
-/// Every handle with a simple file system, in discovery order.
-pub fn file_systems() -> Vec<Handle> {
-    handles::handles_with(&sfs::PROTOCOL_GUID)
-}
-
 /// The block device behind a handle.
 pub fn block_device(h: Handle) -> Option<Key> {
     block::by_handle(h)

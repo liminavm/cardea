@@ -618,6 +618,127 @@ fn starved_handle_services_survive() -> Result<(), &'static str> {
     statuses.into_iter().try_for_each(survives)
 }
 
+/// InstallMultipleProtocolInterfaces and its opposite, with room for two pairs and the
+/// terminator: the services are variadic, which AAPCS64 passes like named arguments.
+type InstallTwo = unsafe extern "efiapi" fn(
+    *mut Handle,
+    *mut Guid,
+    *mut c_void,
+    *mut Guid,
+    *mut c_void,
+    *mut c_void,
+) -> Status;
+type UninstallTwo = unsafe extern "efiapi" fn(
+    Handle,
+    *mut Guid,
+    *mut c_void,
+    *mut Guid,
+    *mut c_void,
+    *mut c_void,
+) -> Status;
+
+fn multiple() -> (InstallTwo, UninstallTwo) {
+    // SAFETY: the services' own addresses, called with a prefix of the variadic list they read,
+    // ended by its null terminator.
+    unsafe {
+        (
+            core::mem::transmute::<usize, InstallTwo>(
+                bs().install_multiple_protocol_interfaces as usize,
+            ),
+            core::mem::transmute::<usize, UninstallTwo>(
+                bs().uninstall_multiple_protocol_interfaces as usize,
+            ),
+        )
+    }
+}
+
+fn has(h: Handle, guid: &mut Guid) -> bool {
+    // SAFETY: OpenProtocol asking only whether the handle has the protocol.
+    let s = unsafe {
+        (bs().open_protocol)(
+            h,
+            guid,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            efi::OPEN_PROTOCOL_TEST_PROTOCOL,
+        )
+    };
+    s == Status::SUCCESS
+}
+
+/// Several protocols are uninstalled together or not at all: a pair that is not there leaves
+/// the handle and its other protocol as they were.
+fn a_refused_uninstall_of_several_protocols_keeps_the_handle() -> Result<(), &'static str> {
+    let (_, uninstall) = multiple();
+    let mut a = Guid::from_fields(0x5a5a_5a5d, 0x5a5a, 0x5a5a, 0x5a, 0x5a, &[0x5a; 6]);
+    let mut b = Guid::from_fields(0x5a5a_5a5e, 0x5a5a, 0x5a5a, 0x5a, 0x5a, &[0x5a; 6]);
+    let mut h: Handle = null_mut();
+    // SAFETY: a new handle with a NULL interface for a GUID nobody else uses.
+    let s = unsafe {
+        (bs().install_protocol_interface)(&mut h, &mut a, efi::NATIVE_INTERFACE, null_mut())
+    };
+    expect("InstallProtocolInterface", s, Status::SUCCESS)?;
+    // SAFETY: two pairs and the terminator; the second protocol is deliberately not installed.
+    let s = unsafe { uninstall(h, &mut a, null_mut(), &mut b, null_mut(), null_mut()) };
+    let kept = has(h, &mut a);
+    // SAFETY: the interface installed above, if the service left it there.
+    let last = unsafe { (bs().uninstall_protocol_interface)(h, &mut a, null_mut()) };
+    expect(
+        "a pair that is not installed was not refused",
+        s,
+        Status::INVALID_PARAMETER,
+    )?;
+    if !kept {
+        return Err("a refused uninstall took the handle's protocol");
+    }
+    expect("UninstallProtocolInterface", last, Status::SUCCESS)
+}
+
+/// Without memory several protocols are installed together, or OUT_OF_RESOURCES is the answer:
+/// never SUCCESS for a handle that was not made. And LocateDevicePath finds what is there.
+fn starved_multiple_installs_do_all_or_nothing() -> Result<(), &'static str> {
+    let (install, uninstall) = multiple();
+    let mut a = Guid::from_fields(0x5a5a_5a5d, 0x5a5a, 0x5a5a, 0x5a, 0x5a, &[0x5a; 6]);
+    let mut b = Guid::from_fields(0x5a5a_5a5e, 0x5a5a, 0x5a5a, 0x5a, 0x5a, &[0x5a; 6]);
+    let mut path = protocol::<r_efi::protocols::device_path::Protocol>(
+        device().ok_or("no boot device")?,
+        &r_efi::protocols::device_path::PROTOCOL_GUID,
+    )
+    .ok_or("the boot device has no path")?;
+    let mut h: Handle = null_mut();
+    let mut found: Handle = null_mut();
+    let mut fs_guid = sfs::PROTOCOL_GUID;
+    let (installed, both, removed, located) = starved(|| {
+        // SAFETY: two pairs of GUIDs nobody else uses with NULL interfaces, and the terminator.
+        let s = unsafe { install(&mut h, &mut a, null_mut(), &mut b, null_mut(), null_mut()) };
+        let both = !h.is_null() && has(h, &mut a) && has(h, &mut b);
+        let r = if both {
+            // SAFETY: the pairs just installed.
+            unsafe { uninstall(h, &mut a, null_mut(), &mut b, null_mut(), null_mut()) }
+        } else {
+            Status::SUCCESS
+        };
+        // SAFETY: LocateDevicePath with an in/out path and an out-parameter.
+        let l = unsafe { (bs().locate_device_path)(&mut fs_guid, &mut path, &mut found) };
+        (s, both, r, l)
+    })?;
+    survives(installed)?;
+    if (installed == Status::SUCCESS) != both {
+        return Err("a starved install's answer and its handle disagree");
+    }
+    expect(
+        "a starved uninstall of both failed",
+        removed,
+        Status::SUCCESS,
+    )?;
+    expect(
+        "a starved LocateDevicePath missed the boot device",
+        located,
+        Status::SUCCESS,
+    )
+}
+
 fn starved_variable_services_survive() -> Result<(), &'static str> {
     let mut statuses = [Status::SUCCESS; 3];
     let rt = st().runtime_services;
@@ -1095,6 +1216,14 @@ const CASES: &[(&str, Case)] = &[
     (
         "starved_handle_services_survive",
         starved_handle_services_survive,
+    ),
+    (
+        "a_refused_uninstall_of_several_protocols_keeps_the_handle",
+        a_refused_uninstall_of_several_protocols_keeps_the_handle,
+    ),
+    (
+        "starved_multiple_installs_do_all_or_nothing",
+        starved_multiple_installs_do_all_or_nothing,
     ),
     (
         "starved_variable_services_survive",

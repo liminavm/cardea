@@ -26,6 +26,14 @@ enum Op {
         handle: u8,
         guid: u8,
     },
+    InstallMany {
+        handle: Option<u8>,
+        guids: [u8; 3],
+    },
+    UninstallMany {
+        handle: u8,
+        guids: [u8; 3],
+    },
     Open {
         handle: u8,
         guid: u8,
@@ -87,6 +95,44 @@ fuzz_target!(|ops: Vec<Op>| {
                     }
                 }
             }
+            Op::InstallMany { handle, guids } => {
+                let h = handle.and_then(|i| pick(&live, i));
+                let pairs = guids.map(|g| (guid(g), iface(g)));
+                let had = h.map_or(vec![], |h| {
+                    live.iter().find(|l| l.0 == h).unwrap().1.clone()
+                });
+                let mut want = had.clone();
+                want.extend(guids.map(|g| g % 4));
+                let distinct = (1..want.len()).all(|n| !want[..n].contains(&want[n]));
+                match db.install_many(h, &pairs) {
+                    Ok((got, _)) => {
+                        assert!(distinct);
+                        let got = got.unwrap();
+                        match live.iter_mut().find(|l| l.0 == got) {
+                            Some(l) => l.1 = want,
+                            None => live.push((got, want)),
+                        }
+                    }
+                    Err(_) => assert!(!distinct),
+                }
+            }
+            Op::UninstallMany { handle, guids } => {
+                let Some(h) = pick(&live, handle) else {
+                    continue;
+                };
+                let pairs = guids.map(|g| (guid(g), iface(g)));
+                if db.uninstall_many(h, &pairs).is_ok() {
+                    let at = live.iter().position(|l| l.0 == h).unwrap();
+                    for g in guids {
+                        assert!(live[at].1.contains(&(g % 4)));
+                    }
+                    live[at].1.retain(|x| guids.iter().all(|g| g % 4 != *x));
+                    if live[at].1.is_empty() {
+                        live.remove(at);
+                        gone.push(h);
+                    }
+                }
+            }
             Op::Open {
                 handle,
                 guid: g,
@@ -118,6 +164,10 @@ fuzz_target!(|ops: Vec<Op>| {
         }
         let want: Vec<Handle> = live.iter().map(|l| l.0).collect();
         assert_eq!(db.handles().unwrap(), want);
+        for (h, guids) in &live {
+            let want: Vec<Guid> = guids.iter().map(|g| guid(*g)).collect();
+            assert_eq!(db.protocols(*h).unwrap(), want);
+        }
         for h in &gone {
             assert!(!db.is_handle(h.raw()));
         }

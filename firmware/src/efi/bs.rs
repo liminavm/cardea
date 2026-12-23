@@ -274,7 +274,7 @@ unsafe extern "efiapi" fn install_protocol_interface(
     if !h.is_null() && !handles::is_handle(h) {
         return Status::INVALID_PARAMETER;
     }
-    match handles::install(&mut h, guid, iface) {
+    match handles::install(&mut h, &[(guid, iface)]) {
         Ok(evs) => {
             handle.set(h);
             signal_all(evs);
@@ -312,7 +312,7 @@ unsafe extern "efiapi" fn uninstall_protocol_interface(
     let Some(guid) = (unsafe { abi::read(guid) }) else {
         return Status::INVALID_PARAMETER;
     };
-    status(handles::uninstall(handle, &guid, iface))
+    status(handles::uninstall(handle, &[(guid, iface)]))
 }
 
 unsafe extern "efiapi" fn handle_protocol(
@@ -447,24 +447,25 @@ unsafe extern "efiapi" fn locate_handle_buffer(
 }
 
 /// The handle supporting `guid` whose device path is the longest prefix of `path`, and how many
-/// bytes of `path` that prefix covers.
+/// bytes of `path` that prefix covers. Needs no memory: a handle that is there is found.
 pub fn locate_device_path_in(guid: &Guid, path: &[u8]) -> Option<(Handle, usize)> {
-    let candidates = handles::handles_with(guid);
-    let mut best: Option<(Handle, usize)> = None;
-    for h in candidates {
-        let Some(p) = handles::interface(h, &dp::PROTOCOL_GUID) else {
-            continue;
-        };
-        // SAFETY: an installed device path interface, which its installer keeps valid until it
-        // uninstalls it (UEFI 2.10 §7.3.2).
-        let hp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
-        if let Some(n) = devpath::prefix_len(hp, path)
-            && best.is_none_or(|(_, b)| n > b)
-        {
-            best = Some((h, n));
+    handles::DB.with(|db| {
+        let mut best: Option<(Handle, usize)> = None;
+        for (h, _) in db.with_protocol(guid) {
+            let Some(p) = db.interface(h, &dp::PROTOCOL_GUID) else {
+                continue;
+            };
+            // SAFETY: an installed device path interface, which its installer keeps valid until it
+            // uninstalls it (UEFI 2.10 §7.3.2).
+            let hp = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
+            if let Some(n) = devpath::prefix_len(hp, path)
+                && best.is_none_or(|(_, b)| n > b)
+            {
+                best = Some((handles::handle(h), n));
+            }
         }
-    }
-    best
+        best
+    })
 }
 
 unsafe extern "efiapi" fn locate_device_path(
@@ -770,7 +771,7 @@ unsafe extern "efiapi" fn locate_protocol(
 /// ones, so a fixed signature with enough parameters reads them: the first seven in registers,
 /// the rest from the caller's stack, stopping at the terminator. The slots past the terminator
 /// are the caller's own frame, read and ignored.
-type Pairs = [*mut c_void; 31];
+type Args = [*mut c_void; 2 * handles::MAX_PAIRS + 1];
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
@@ -807,7 +808,7 @@ unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
     a29: *mut c_void,
     a30: *mut c_void,
 ) -> Status {
-    let args: Pairs = [
+    let args: Args = [
         a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
         a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30,
     ];
@@ -815,9 +816,12 @@ unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
     let Some(mut handle) = (unsafe { InOut::new(handle) }) else {
         return Status::INVALID_PARAMETER;
     };
-    let pairs = collect_pairs(&args);
+    let pairs = match read_pairs(&args) {
+        Ok(p) => p,
+        Err(e) => return e.into(),
+    };
     // A device path being installed must not already belong to another handle.
-    for &(g, p) in &pairs {
+    for &(g, p) in pairs.as_slice() {
         if g == dp::PROTOCOL_GUID {
             // SAFETY: the caller's device path interface, ended by an end node (abi contract).
             let path = unsafe { crate::abi::device_path(p as *const dp::Protocol) };
@@ -829,30 +833,14 @@ unsafe extern "efiapi" fn install_multiple_protocol_interfaces(
         }
     }
     let mut h = handle.get();
-    let fresh = h.is_null();
-    let mut done: Vec<(Guid, *mut c_void)> = Vec::new();
-    for &(g, p) in &pairs {
-        let installed = handles::install(&mut h, g, p)
-            .map_err(Status::from)
-            .and_then(|evs| {
-                handles::push(&mut done, (g, p)).map_err(Status::from)?;
-                Ok(evs)
-            });
-        match installed {
-            Ok(evs) => signal_all(evs),
-            Err(s) => {
-                for (g, p) in done {
-                    let _ = handles::uninstall(h, &g, p);
-                }
-                if fresh {
-                    handle.set(null_mut());
-                }
-                return s;
-            }
+    match handles::install(&mut h, pairs.as_slice()) {
+        Ok(evs) => {
+            handle.set(h);
+            signal_all(evs);
+            Status::SUCCESS
         }
+        Err(e) => e.into(),
     }
-    handle.set(h);
-    Status::SUCCESS
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -890,41 +878,25 @@ unsafe extern "efiapi" fn uninstall_multiple_protocol_interfaces(
     a29: *mut c_void,
     a30: *mut c_void,
 ) -> Status {
-    let args: Pairs = [
+    let args: Args = [
         a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
         a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30,
     ];
-    let pairs = collect_pairs(&args);
-    let mut removed: Vec<(Guid, *mut c_void)> = Vec::new();
-    for &(g, p) in &pairs {
-        if handles::uninstall(handle, &g, p).is_err()
-            || handles::push(&mut removed, (g, p)).is_err()
-        {
-            let mut h = handle;
-            for (g, p) in removed {
-                let _ = handles::install(&mut h, g, p);
-            }
-            return Status::INVALID_PARAMETER;
-        }
+    let pairs = match read_pairs(&args) {
+        Ok(p) => p,
+        Err(e) => return e.into(),
+    };
+    // Whatever keeps a pair from being removed, the answer is INVALID_PARAMETER (UEFI 2.10
+    // §7.3.18), as edk2 answers.
+    match handles::uninstall(handle, pairs.as_slice()) {
+        Ok(()) => Status::SUCCESS,
+        Err(_) => Status::INVALID_PARAMETER,
     }
-    Status::SUCCESS
 }
 
-fn collect_pairs(args: &Pairs) -> Vec<(Guid, *mut c_void)> {
-    let mut out = Vec::new();
-    for pair in args.chunks(2) {
-        if pair.len() < 2 || pair[0].is_null() {
-            break;
-        }
-        // SAFETY: a non-null GUID pointer of the caller's (abi contract).
-        let Some(guid) = (unsafe { abi::read(pair[0] as *const Guid) }) else {
-            break;
-        };
-        if handles::push(&mut out, (guid, pair[1])).is_err() {
-            break;
-        }
-    }
-    out
+fn read_pairs(args: &Args) -> Result<handles::Pairs, handles::Error> {
+    // SAFETY: a GUID pointer of the caller's, or its list's null terminator (abi contract).
+    handles::Pairs::read(args, |p| unsafe { abi::read(p as *const Guid) })
 }
 
 unsafe extern "efiapi" fn calculate_crc32(data: *mut c_void, size: usize, crc: *mut u32) -> Status {

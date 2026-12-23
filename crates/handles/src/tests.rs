@@ -157,6 +157,81 @@ mod database {
     }
 
     #[test]
+    fn several_protocols_install_together_or_not_at_all() {
+        let mut db = Database::new();
+        let pairs = [(guid(1), ptr(1)), (guid(2), ptr(2))];
+        let (h, _) = db.install_many(None, &pairs).unwrap();
+        let h = h.unwrap();
+        assert_eq!(db.protocols(h).unwrap(), [guid(1), guid(2)]);
+        // The last pair is a duplicate, of the handle's or of the list's own.
+        for bad in [guid(1), guid(3)] {
+            assert_eq!(
+                db.install_many(Some(h), &[(guid(3), ptr(3)), (bad, ptr(4))]),
+                Err(DbError::Duplicate)
+            );
+            assert_eq!(db.protocols(h).unwrap(), [guid(1), guid(2)]);
+        }
+        assert_eq!(
+            db.install_many(None, &[(guid(5), ptr(5)), (guid(5), ptr(5))]),
+            Err(DbError::Duplicate)
+        );
+        assert_eq!(db.handles().unwrap(), [h], "no handle was left behind");
+        // An empty list installs nothing and names no new handle.
+        assert_eq!(db.install_many(None, &[]), Ok((None, vec![])));
+        assert_eq!(db.install_many(Some(h), &[]), Ok((Some(h), vec![])));
+    }
+
+    #[test]
+    fn a_refused_uninstall_of_several_protocols_keeps_the_handle() {
+        let mut db = Database::new();
+        let h = new_handle(&mut db, 1);
+        assert_eq!(
+            db.uninstall_many(h, &[(guid(1), ptr(1)), (guid(2), ptr(2))]),
+            Err(DbError::NotInstalled)
+        );
+        assert_eq!(db.interface(h, &guid(1)), Some(ptr(1)));
+        // One protocol named twice is not there the second time.
+        assert_eq!(
+            db.uninstall_many(h, &[(guid(1), ptr(1)), (guid(1), ptr(1))]),
+            Err(DbError::NotInstalled)
+        );
+        assert_eq!(db.interface(h, &guid(1)), Some(ptr(1)));
+        db.install(Some(h), guid(2), ptr(2)).unwrap();
+        db.open(h, &guid(2), h.raw(), h.raw(), OpenAttributes::ByDriver)
+            .unwrap();
+        assert_eq!(
+            db.uninstall_many(h, &[(guid(1), ptr(1)), (guid(2), ptr(2))]),
+            Err(DbError::InUse)
+        );
+        assert_eq!(db.protocols(h).unwrap(), [guid(1), guid(2)]);
+        assert_eq!(db.opens(h, &guid(2)).unwrap().len(), 1);
+        db.close_opens_by(h.raw());
+        db.uninstall_many(h, &[(guid(2), ptr(2)), (guid(1), ptr(1))])
+            .unwrap();
+        assert!(!db.is_handle(h.raw()));
+        assert_eq!(db.uninstall_many(h, &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_pair_list_without_room_for_its_terminator_is_refused() {
+        // A "GUID pointer" here is the GUID's number times 16; null ends the list.
+        let read = |n: usize| {
+            let mut args = [ptr(0); 2 * db::MAX_PAIRS + 1];
+            for (i, a) in args.iter_mut().enumerate().take(2 * n) {
+                *a = ptr(i / 2 + 1);
+            }
+            db::Pairs::read(&args, |p| {
+                (!p.is_null()).then(|| guid((p.addr() / 16) as u8))
+            })
+            .map(|p| p.as_slice().to_vec())
+        };
+        assert_eq!(read(0), Ok(vec![]));
+        assert_eq!(read(2), Ok(vec![(guid(1), ptr(1)), (guid(2), ptr(2))]));
+        assert_eq!(read(db::MAX_PAIRS).unwrap().len(), db::MAX_PAIRS);
+        assert_eq!(read(db::MAX_PAIRS + 1), Err(DbError::OutOfResources));
+    }
+
+    #[test]
     fn a_protocol_held_by_driver_is_not_removed_until_its_agent_is_gone() {
         let mut db = Database::new();
         let h = new_handle(&mut db, 1);
