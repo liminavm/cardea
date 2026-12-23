@@ -136,6 +136,8 @@ a sabotage entry for each guard.
 
 ## Working here
 
+- `REVIEW.md` holds the design review's setup, the risky patterns and the deliberate exceptions. Read
+  it before a change to the ABI boundary or a parser, and record a new exception there.
 - `scripts/build.sh` builds `out/cardea.fd`; `README.md` has the toolchain and the build
   variables.
 - `git config core.hooksPath .githooks` once per clone: the pre-commit hook runs `cargo fmt
