@@ -975,6 +975,22 @@ fn memory_attributes_read_back_what_was_set() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// FreePool of a pointer AllocatePool cannot have returned is refused, not read as a block.
+fn free_pool_refuses_a_misaligned_pointer() -> Result<(), &'static str> {
+    let mut p: *mut c_void = null_mut();
+    // SAFETY: AllocatePool with an out-parameter.
+    let s = unsafe { (bs().allocate_pool)(efi::LOADER_DATA, 64, &mut p) };
+    expect("AllocatePool", s, Status::SUCCESS)?;
+    // SAFETY: deliberately not the block's address, though inside it; the block itself after.
+    let (inside, block) = unsafe { ((bs().free_pool)(p.byte_add(17)), (bs().free_pool)(p)) };
+    expect(
+        "FreePool of a misaligned pointer",
+        inside,
+        Status::INVALID_PARAMETER,
+    )?;
+    expect("FreePool", block, Status::SUCCESS)
+}
+
 /// Whether the page at `at`, which was freed, comes back without attributes.
 fn page_is_clean(m: *mut ma::Protocol, at: u64) -> Result<(), &'static str> {
     let mut a: efi::PhysicalAddress = at;
@@ -1318,6 +1334,10 @@ const CASES: &[(&str, Case)] = &[
     (
         "memory_attributes_read_back_what_was_set",
         memory_attributes_read_back_what_was_set,
+    ),
+    (
+        "free_pool_refuses_a_misaligned_pointer",
+        free_pool_refuses_a_misaligned_pointer,
     ),
     (
         "a_freed_pool_block_loses_its_attributes",

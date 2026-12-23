@@ -165,7 +165,9 @@ impl Memory {
     /// Take a pool block back. A block of whole pages goes back to the map, which the caller ends
     /// ([`give_back`]) once it has released `self`.
     fn free_pool(&mut self, p: *mut u8) -> Result<Option<Freeing>, Error> {
-        if p.is_null() || (p as usize) < HEADER {
+        // Every block is `HEADER`-aligned; anything else is no pointer AllocatePool returned, and
+        // its header could not be read.
+        if (p as usize) < HEADER || !(p as usize).is_multiple_of(HEADER) {
             return Err(Error::InvalidParameter);
         }
         let b = p as usize - HEADER;

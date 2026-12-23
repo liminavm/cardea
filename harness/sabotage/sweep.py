@@ -74,6 +74,13 @@ SABOTAGES = [
         'hostile:memory_attributes_read_back_what_was_set',
     ),
     (
+        'FreePool may read a header at a misaligned address',
+        'firmware/src/mem.rs',
+        '        if (p as usize) < HEADER || !(p as usize).is_multiple_of(HEADER) {\n',
+        '        if (p as usize) < HEADER {\n',
+        'hostile:free_pool_refuses_a_misaligned_pointer',
+    ),
+    (
         'a pool block may go back to the map without the end of its free',
         'firmware/src/mem.rs',
         '        Some(f) => give_back(f),\n        None => Ok(()),\n',
