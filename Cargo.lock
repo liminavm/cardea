@@ -170,6 +170,7 @@ dependencies = [
 name = "cardea-varstore"
 version = "0.1.0"
 dependencies = [
+ "cardea-crc32",
  "cardea-devpath",
  "cardea-fallible",
 ]

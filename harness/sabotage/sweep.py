@@ -39,6 +39,41 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'the store may be compacted in place, over itself',
+        'crates/varstore/src/lib.rs',
+        '            if self.spare.is_some() {\n                return self.compact(Some(',
+        '            if false {\n                return self.compact(Some(',
+        'cardea-varstore:a_write_that_needs_room_is_all_or_nothing',
+    ),
+    (
+        'a compacted copy may replace the store unsealed',
+        'crates/varstore/src/lib.rs',
+        '        self.poke_spare(COPY_STATE, &[SEALED]);\n',
+        '',
+        'cardea-varstore:a_reclaim_loses_nothing',
+    ),
+    (
+        'a compacted copy may be put in place without its checksum',
+        'crates/varstore/src/lib.rs',
+        '        if crc32(&half[FIRST_RECORD..end]) != sum {\n',
+        '        if false && sum != 0 {\n',
+        'cardea-varstore:a_broken_seal_is_not_followed',
+    ),
+    (
+        "a variable's data may pass for a sealed copy",
+        'crates/varstore/src/lib.rs',
+        '        self.erase(half, half + FIRST_RECORD);\n',
+        '',
+        'cardea-varstore:data_an_earlier_firmware_stored_is_no_sealed_copy',
+    ),
+    (
+        'a sealed copy may end past the store',
+        'crates/varstore/src/lib.rs',
+        '    ((FIRST_RECORD..=size.min(half.len())).contains(&end)',
+        '    ((FIRST_RECORD..=half.len()).contains(&end)',
+        'kani:cardea-varstore:proofs::a_sealed_copy_lies_inside_the_store',
+    ),
+    (
         'a caller may write what the firmware says about Secure Boot',
         'crates/varstore/src/stores.rs',
         '        policy::check(name, guid, attributes, data.len())?;\n',
@@ -630,8 +665,8 @@ SABOTAGES = [
     (
         'a damaged variable store header is reformatted',
         'crates/varstore/src/lib.rs',
-        '            Err(OpenError::Erased | OpenError::Blank) => Ok((',
-        '            Err(_) => Ok((',
+        '            Err(OpenError::Erased | OpenError::Blank) => {\n',
+        '            Err(_) => {\n',
         'cardea-varstore:open_or_format_reformats_only_a_blank_or_erased_store',
     ),
     (

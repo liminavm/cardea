@@ -5,7 +5,8 @@
 //!
 //! The non-volatile store is libkrun's `libkrun,efi-variable-store` window, file-backed by the
 //! VMM, in edk2's emulated-NV authenticated format, so a VM keeps its variables across a change
-//! of firmware in either direction. A machine without the window gets a RAM store that lasts
+//! of firmware in either direction. The store takes half the window; the other half makes its
+//! compaction crash-safe (`cardea-varstore`). A machine without the window gets a RAM store that lasts
 //! for the boot.
 //!
 //! The runtime services run here too, after ExitBootServices: nothing on these paths may use
@@ -16,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub use cardea_varstore::Status as Error;
-use cardea_varstore::{HeaderFormat, Phase, Stores, VarStore, VariableInfo, Volatility};
+use cardea_varstore::{HeaderFormat, Opened, Phase, Stores, VarStore, VariableInfo, Volatility};
 use r_efi::efi::{self, Guid};
 
 use crate::machine::Machine;
@@ -47,9 +48,19 @@ fn region(kind: u32, size: usize) -> Option<&'static mut [u8]> {
 /// would turn one bad byte into a lost BootOrder — and this boot runs on RAM instead.
 fn open_window(w: mem::Window) -> Option<VarStore<'static>> {
     match VarStore::open_or_format(w.into_static()) {
-        Ok((store, formatted)) => {
-            if formatted {
-                println!("cardea: formatted the VMM's variable store");
+        Ok((store, opened)) => {
+            match opened {
+                Opened::Store => {}
+                Opened::Formatted => println!("cardea: formatted the VMM's variable store"),
+                Opened::Halved => {
+                    println!("cardea: moved the VMM's variable store into half its window")
+                }
+                Opened::Recovered => {
+                    println!("cardea: finished an interrupted compaction of the variable store")
+                }
+                Opened::Unsplit => println!(
+                    "cardea: the VMM's variable store cannot be halved: compacting it is not crash-safe"
+                ),
             }
             Some(store)
         }

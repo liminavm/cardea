@@ -134,10 +134,10 @@ fn format_and_open() {
 
     let mut erased = vec![0xffu8; 4096];
     assert_eq!(VarStore::open(&mut erased).err(), Some(OpenError::Erased));
-    let (_, formatted) = VarStore::open_or_format(&mut erased).unwrap();
-    assert!(formatted);
-    let (_, formatted) = VarStore::open_or_format(&mut erased).unwrap();
-    assert!(!formatted);
+    let (_, opened) = VarStore::open_or_format(&mut erased).unwrap();
+    assert_eq!(opened, Opened::Formatted);
+    let (_, opened) = VarStore::open_or_format(&mut erased).unwrap();
+    assert_eq!(opened, Opened::Store);
 
     let mut junk = vec![0x11u8; 4096];
     assert_eq!(
@@ -1249,11 +1249,11 @@ fn format_rounds_an_unaligned_buffer_down() {
 #[test]
 fn open_or_format_reformats_only_a_blank_or_erased_store() {
     let mut erased = vec![0xffu8; 4096];
-    let (_, formatted) = VarStore::open_or_format(&mut erased).unwrap();
-    assert!(formatted);
+    let (_, opened) = VarStore::open_or_format(&mut erased).unwrap();
+    assert_eq!(opened, Opened::Formatted);
     let mut blank = vec![0u8; 4096];
-    let (_, formatted) = VarStore::open_or_format(&mut blank).unwrap();
-    assert!(formatted);
+    let (_, opened) = VarStore::open_or_format(&mut blank).unwrap();
+    assert_eq!(opened, Opened::Formatted);
     assert_eq!(&blank[..16], &AUTHENTICATED_VARIABLE_STORE_SIGNATURE);
 
     // Anything that was once a store, or is not recognisably empty, is refused and left as
@@ -1279,6 +1279,15 @@ fn open_or_format_reformats_only_a_blank_or_erased_store() {
         VarStore::open_or_format(&mut junk).err(),
         Some(OpenError::BadSignature)
     );
+    // Half of it is no store: refused, and not touched on the way.
+    let mut small = vec![0xffu8; 100];
+    small[99] = 1;
+    let before = small.clone();
+    assert_eq!(
+        VarStore::open_or_format(&mut small).err(),
+        Some(OpenError::BufferTooSmall)
+    );
+    assert_eq!(small, before);
     let mut tiny = vec![0xffu8; 20];
     assert_eq!(
         VarStore::open_or_format(&mut tiny).err(),
@@ -1292,6 +1301,262 @@ fn open_or_format_reformats_only_a_blank_or_erased_store() {
         VarStore::open(&mut vec![0u8; 4096]).err(),
         Some(OpenError::Blank)
     );
+}
+
+/// The store in half its window: compaction through the other half, and what a crash leaves.
+mod halves {
+    use super::*;
+
+    const WINDOW: usize = 0x1000;
+    const HALF: usize = WINDOW / 2;
+
+    fn open(window: &mut [u8]) -> (VarStore<'_>, Opened) {
+        VarStore::open_or_format(window).unwrap()
+    }
+
+    fn contents(s: &VarStore) -> Vec<(String, u32, Vec<u8>)> {
+        let mut v: Vec<_> = s
+            .variables(BOOT)
+            .map(|v| (format!("{}", v.name), v.attributes.bits(), v.data.to_vec()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A window whose store has no room at its end for another copy of Target, dead records among
+    /// the live ones, and one live record that is only an in-transition copy.
+    fn full() -> Vec<u8> {
+        let mut w = vec![0u8; WINDOW];
+        let (mut s, opened) = open(&mut w);
+        assert_eq!(opened, Opened::Formatted);
+        set(&mut s, &u("Dead"), &VENDOR, NV_BS_RT, &[7; 90], BOOT).unwrap();
+        set(&mut s, &u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT).unwrap();
+        set(&mut s, &u("Dead"), &VENDOR, NV_BS_RT, b"", BOOT).unwrap();
+        set(&mut s, &u("Moved"), &VENDOR, NV_BS, &[3; 201], BOOT).unwrap();
+        let at = s.get(&u("Moved"), &VENDOR, BOOT).unwrap().offset;
+        s.clear_state(at, VAR_IN_DELETED_TRANSITION);
+        let mut fill = 0u8;
+        while s.used_end() + 400 < s.size() {
+            fill += 1;
+            set(&mut s, &u("Target"), &VENDOR, NV_BS_RT, &[fill; 130], BOOT).unwrap();
+        }
+        set(&mut s, &u("Target"), &VENDOR, NV_BS_RT, b"old", BOOT).unwrap();
+        assert!(s.used_end() + 60 + 14 + 400 > s.size(), "not full");
+        w
+    }
+
+    /// Cut `op` on [`full`] short after every number of store writes, and the next open after every
+    /// number of its own: whatever is left holds all of the old state or all of the new one.
+    fn sweep(op: impl Fn(&mut VarStore) -> Result<(), Status>) {
+        let mut before_window = full();
+        let before = contents(&open(&mut before_window).0);
+        let mut after_window = full();
+        let after = {
+            let (mut s, _) = open(&mut after_window);
+            op(&mut s).unwrap();
+            contents(&s)
+        };
+        let (mut kept, mut recovered) = (0, 0);
+        for budget in 0.. {
+            let mut w = full();
+            let completed = {
+                let (mut s, _) = open(&mut w);
+                s.write_budget = Some(budget);
+                let _ = op(&mut s);
+                s.write_budget != Some(0)
+            };
+            // Power lost again while the next open puts the store right.
+            for again in [0, 1, 2, 5, 11, 23] {
+                let mut w = w.clone();
+                {
+                    let (first, second) = w.split_at_mut(HALF);
+                    let mut s = VarStore::open(first).unwrap();
+                    s.spare = Some(second);
+                    s.write_budget = Some(again);
+                    s.recover();
+                }
+                assert!([&before, &after].contains(&&contents(&open(&mut w).0)));
+            }
+            let (mut s, opened) = open(&mut w);
+            let got = contents(&s);
+            assert!(got == before || got == after, "budget {budget}: {got:?}");
+            match opened {
+                Opened::Store => kept += 1,
+                Opened::Recovered => {
+                    recovered += 1;
+                    assert_eq!(
+                        got, after,
+                        "budget {budget}: a sealed copy is the new state"
+                    );
+                }
+                other => panic!("budget {budget}: {other:?}"),
+            }
+            // The store goes on working, and nothing is left to recover.
+            set(&mut s, &u("Later"), &VENDOR, NV_BS_RT, b"later", BOOT).unwrap();
+            let with_later = contents(&s);
+            let (s, opened) = open(&mut w);
+            assert_eq!((contents(&s), opened), (with_later, Opened::Store));
+            if completed {
+                assert_eq!(got, after);
+                break;
+            }
+        }
+        assert!(
+            kept > 5 && recovered > 5,
+            "{kept} kept, {recovered} recovered"
+        );
+    }
+
+    #[test]
+    fn a_write_that_needs_room_is_all_or_nothing() {
+        sweep(|s| set(s, &u("Target"), &VENDOR, NV_BS_RT, &[9; 400], BOOT));
+    }
+
+    #[test]
+    fn an_append_that_needs_room_is_all_or_nothing() {
+        sweep(|s| {
+            set(
+                s,
+                &u("Target"),
+                &VENDOR,
+                NV_BS_RT | EFI_VARIABLE_APPEND_WRITE,
+                &[9; 401],
+                BOOT,
+            )
+        });
+    }
+
+    #[test]
+    fn a_reclaim_loses_nothing() {
+        sweep(|s| s.reclaim());
+    }
+
+    #[test]
+    fn a_full_store_takes_a_new_value_in_the_old_ones_place() {
+        let mut w = vec![0u8; WINDOW];
+        let (mut s, _) = open(&mut w);
+        let room = s.size() - 28 - 60 - 4;
+        set(&mut s, &u("B"), &VENDOR, NV_BS, &vec![1; room], BOOT).unwrap();
+        set(&mut s, &u("B"), &VENDOR, NV_BS, &vec![2; room], BOOT).unwrap();
+        let before = contents(&s);
+        assert_eq!(before, [("B".into(), NV_BS, vec![2; room])]);
+        for (n, len) in [("C", 0), ("B", room + 1)] {
+            assert_eq!(
+                set(&mut s, &u(n), &VENDOR, NV_BS, &vec![3; len.max(1)], BOOT),
+                Err(Status::OutOfResources)
+            );
+            assert_eq!(contents(&s), before, "a refusal changes nothing");
+        }
+    }
+
+    #[test]
+    fn a_broken_seal_is_not_followed() {
+        // Cut short right after the seal, so the second half holds a good copy.
+        let sealed_window = (0..)
+            .find_map(|budget| {
+                let mut w = full();
+                let (mut s, _) = open(&mut w);
+                s.write_budget = Some(budget);
+                s.reclaim().unwrap();
+                (w[HALF + COPY_STATE] == SEALED).then_some(w)
+            })
+            .unwrap();
+        let mut good = sealed_window.clone();
+        let (s, opened) = open(&mut good);
+        assert_eq!(opened, Opened::Recovered);
+        let want = contents(&s);
+        // The signature, the end, the checksum, the state, a record.
+        for at in [0, 15, 16, 18, 20, 23, COPY_STATE, 28, 60, 100] {
+            let mut w = sealed_window.clone();
+            w[HALF + at] ^= 0x10;
+            let (s, opened) = open(&mut w);
+            assert_eq!(opened, Opened::Store, "byte {at}");
+            assert_eq!(contents(&s), want);
+        }
+    }
+
+    /// A store over the whole window, as edk2 and Cardea before the halves left it.
+    fn whole(fill: impl Fn(&mut VarStore)) -> Vec<u8> {
+        let mut w = vec![0u8; WINDOW];
+        let mut s =
+            VarStore::format(&mut w, HeaderFormat::Authenticated, Volatility::NonVolatile).unwrap();
+        fill(&mut s);
+        w
+    }
+
+    #[test]
+    fn a_store_over_the_whole_window_moves_into_half_of_it() {
+        // Within the first half already, and past it with dead records to drop.
+        for churn in [1, 30] {
+            let mut w = whole(|s| {
+                set(s, &u("Other"), &VENDOR, NV_BS_RT, b"bystander", BOOT).unwrap();
+                for i in 0..churn {
+                    set(s, &u("Target"), &VENDOR, NV_BS_RT, &[i; 40], BOOT).unwrap();
+                }
+            });
+            let before = contents(&VarStore::open(&mut w).unwrap());
+            let (s, opened) = open(&mut w);
+            assert_eq!((s.size(), opened), (HALF, Opened::Halved));
+            assert_eq!(contents(&s), before);
+            // Firmware that knows nothing of the halves finds the same store.
+            assert_eq!(contents(&VarStore::open(&mut w).unwrap()), before);
+            assert_eq!(open(&mut w).1, Opened::Store);
+        }
+    }
+
+    #[test]
+    fn a_store_that_does_not_fit_in_half_the_window_is_left_whole() {
+        let mut w = whole(|s| {
+            for n in ["A", "B", "C"] {
+                set(s, &u(n), &VENDOR, NV_BS_RT, &[1; 900], BOOT).unwrap();
+            }
+        });
+        let before = w.clone();
+        let (s, opened) = open(&mut w);
+        assert_eq!((s.size(), opened), (WINDOW, Opened::Unsplit));
+        assert_eq!(s.variables(BOOT).count(), 3);
+        assert_eq!(w, before);
+    }
+
+    #[test]
+    fn data_an_earlier_firmware_stored_is_no_sealed_copy() {
+        // A variable whose data holds a good seal exactly where the second half will start.
+        let mut copy = whole(|s| set(s, &u("PK"), &VENDOR, NV_BS_RT, b"forged", BOOT).unwrap());
+        let end = VarStore::open(&mut copy).unwrap().used_end();
+        copy[..16].copy_from_slice(&COPY_SIGNATURE);
+        copy[16..20].copy_from_slice(&(end as u32).to_le_bytes());
+        let sum = crc32(&copy[28..end]);
+        copy[20..24].copy_from_slice(&sum.to_le_bytes());
+        copy[COPY_STATE] = SEALED;
+        let at = 28 + 60 + 4;
+        let mut data = vec![0u8; HALF - at];
+        data.extend_from_slice(&copy[..end]);
+        // Deleted since, and from a write cut short before its record existed: the second leaves
+        // the data past the end of a store that is within the first half.
+        let deleted = whole(|s| {
+            set(s, &u("V"), &VENDOR, NV_BS_RT, &data, BOOT).unwrap();
+            set(s, &u("V"), &VENDOR, NV_BS_RT, b"", BOOT).unwrap();
+        });
+        let cut = (0..)
+            .map(|budget| {
+                whole(|s| {
+                    s.write_budget = Some(budget);
+                    set(s, &u("V"), &VENDOR, NV_BS_RT, &data, BOOT).unwrap();
+                })
+            })
+            .find(|w| sealed(&w[HALF..], HALF).is_some())
+            .unwrap();
+        for mut w in [deleted, cut] {
+            assert!(
+                sealed(&w[HALF..], HALF).is_some(),
+                "the forgery is in place"
+            );
+            let (s, opened) = open(&mut w);
+            assert_eq!(opened, Opened::Halved);
+            assert_eq!(s.variables(BOOT).count(), 0);
+            assert_eq!(open(&mut w).1, Opened::Store);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

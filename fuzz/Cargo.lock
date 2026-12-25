@@ -46,6 +46,10 @@ name = "cardea-bounds"
 version = "0.1.0"
 
 [[package]]
+name = "cardea-crc32"
+version = "0.1.0"
+
+[[package]]
 name = "cardea-devpath"
 version = "0.1.0"
 dependencies = [
@@ -124,6 +128,9 @@ version = "0.1.0"
 [[package]]
 name = "cardea-partition"
 version = "0.1.0"
+dependencies = [
+ "cardea-crc32",
+]
 
 [[package]]
 name = "cardea-pe"
@@ -150,6 +157,7 @@ dependencies = [
 name = "cardea-varstore"
 version = "0.1.0"
 dependencies = [
+ "cardea-crc32",
  "cardea-devpath",
 ]
 

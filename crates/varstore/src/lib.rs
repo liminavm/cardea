@@ -22,6 +22,15 @@
 //! Every operation works in place on the caller's buffer and never allocates, so the same code
 //! serves the runtime services after ExitBootServices. The firmware keeps volatile variables in
 //! a second, RAM-backed store of the same type ([`VarStore::format`] an empty buffer).
+//!
+//! A store that outlives the boot lives in the first half of its window
+//! ([`VarStore::open_or_format`]), and its `Size` says so. An update appends a record and is
+//! crash-safe by the state machine above. Making room is not an append: live records move over
+//! dead ones, and a crash in the middle would break the chain they form. So the compacted store is
+//! built in the second half first, sealed with its checksum, and only then copied over the first.
+//! A crash before the seal leaves the old store, and one after it leaves a copy that the next open
+//! puts in place. The second half means nothing at any other time, and firmware that knows nothing
+//! of it finds a complete store in the first.
 
 #![no_std]
 
@@ -35,6 +44,8 @@ mod policy;
 mod stores;
 
 pub use stores::Stores;
+
+use cardea_crc32::crc32;
 
 use core::sync::atomic::{Ordering, fence};
 
@@ -278,6 +289,32 @@ const fn header_align(v: usize) -> usize {
 /// First record offset (`GetStartPointer`).
 const FIRST_RECORD: usize = header_align(STORE_HEADER_SIZE);
 
+/// The seal on a compacted copy in the second half of the window: this signature, the copy's end
+/// as an offset in the store (`u32`), the CRC-32 of its records (`u32`), and [`SEALED`], written
+/// last. It takes the place of the store header, which no compaction changes, so a record sits at
+/// the same offset in both halves.
+const COPY_SIGNATURE: Guid = guid(
+    0x5e0f2c1d,
+    0x7a43,
+    0x4c9b,
+    [0x9d, 0x26, 0x31, 0xe8, 0xb4, 0x0a, 0x57, 0xc3],
+);
+const COPY_STATE: usize = 24;
+const SEALED: u8 = 0x5A;
+/// How much of a copy one store write moves.
+const COPY_CHUNK: usize = 64;
+
+/// The end and checksum a sealed copy claims, if `half` holds one for a store of `size` bytes.
+fn sealed(half: &[u8], size: usize) -> Option<(usize, u32)> {
+    let seal = half.get(..FIRST_RECORD)?;
+    if seal[..16] != COPY_SIGNATURE || seal[COPY_STATE] != SEALED {
+        return None;
+    }
+    let end = rd32(seal, 16) as usize;
+    ((FIRST_RECORD..=size.min(half.len())).contains(&end) && end.is_multiple_of(HEADER_ALIGNMENT))
+        .then(|| (end, rd32(seal, 20)))
+}
+
 /// Which variable header the store uses, chosen by its signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderFormat {
@@ -381,6 +418,22 @@ impl core::fmt::Display for OpenError {
             OpenError::BadSize => "has a Size outside the window or not a multiple of 4",
         })
     }
+}
+
+/// What [`VarStore::open_or_format`] found in its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// A store, in the first half.
+    Store,
+    /// Nothing had written the window: it holds an empty store now.
+    Formatted,
+    /// A store over the whole window, as edk2 lays it out; it is in the first half now.
+    Halved,
+    /// A compaction had been cut short; it is finished now.
+    Recovered,
+    /// A store that keeps the size it had, and so has no second half to compact through: its live
+    /// variables do not fit in half the window, or it was smaller than that to begin with.
+    Unsplit,
 }
 
 /// Whether the caller runs before or after ExitBootServices. At runtime, variables without
@@ -544,6 +597,9 @@ impl Record {
 /// The UEFI variable store over a caller-provided region.
 pub struct VarStore<'a> {
     buf: &'a mut [u8],
+    /// The window's second half, where a compaction is built (see the module docs). A store
+    /// without one compacts in place.
+    spare: Option<&'a mut [u8]>,
     format: HeaderFormat,
     volatility: Volatility,
     /// The store's `Size`: records live in `[FIRST_RECORD, end)`.
@@ -553,6 +609,16 @@ pub struct VarStore<'a> {
     /// Simulated power loss: the number of store writes still allowed to land.
     #[cfg(test)]
     write_budget: Option<usize>,
+}
+
+/// A record to be written: what a compaction leaves the old copies out for.
+struct New<'d> {
+    name: &'d [u16],
+    guid: &'d Guid,
+    attributes: Attributes,
+    /// The record whose data comes first (an append).
+    prefix: Option<Record>,
+    data: &'d [u8],
 }
 
 fn rd16(b: &[u8], o: usize) -> u16 {
@@ -581,6 +647,11 @@ fn name_size(name: &[u16]) -> Result<usize, Status> {
 }
 
 impl<'a> VarStore<'a> {
+    /// Whether a store of `size` bytes has room for its header and a record, and a `Size` for it.
+    fn fits(size: usize, format: HeaderFormat) -> bool {
+        size >= FIRST_RECORD + format.header_size() && u32::try_from(size).is_ok()
+    }
+
     /// Writes an empty store over `buf`: the header for `format`, the rest erased to 0xFF. The
     /// store's `Size` is the buffer's length rounded down to the record alignment; any bytes
     /// past it are erased and never used.
@@ -590,7 +661,7 @@ impl<'a> VarStore<'a> {
         volatility: Volatility,
     ) -> Result<Self, OpenError> {
         let end = buf.len() & !(HEADER_ALIGNMENT - 1);
-        if end < FIRST_RECORD + format.header_size() || u32::try_from(end).is_err() {
+        if !Self::fits(end, format) {
             return Err(OpenError::BufferTooSmall);
         }
         let size = end as u32;
@@ -639,26 +710,93 @@ impl<'a> VarStore<'a> {
         Ok((format, size))
     }
 
-    /// [`open`](Self::open)s `buf`, or formats it as an authenticated store when it is
-    /// [`Erased`](OpenError::Erased) or [`Blank`](OpenError::Blank): a region nothing has
-    /// written yet. Any other refusal is returned with `buf` untouched, so a damaged store is
-    /// never wiped. The flag reports whether it was formatted.
-    pub fn open_or_format(buf: &'a mut [u8]) -> Result<(Self, bool), OpenError> {
-        match Self::check_header(buf) {
-            Ok((format, size)) => {
-                Ok((Self::new(buf, format, Volatility::NonVolatile, size), false))
+    /// The store that outlives the boot, in the first half of `window`: opened, or formatted as an
+    /// authenticated store when the window is [`Erased`](OpenError::Erased) or
+    /// [`Blank`](OpenError::Blank), a region nothing has written yet. Any other refusal is returned
+    /// with `window` untouched, so a damaged store is never wiped.
+    ///
+    /// A store over the whole window moves into the first half when its live variables fit there.
+    /// That takes one compaction in place when its records reach past the half, the last one that
+    /// a crash could cut short.
+    pub fn open_or_format(window: &'a mut [u8]) -> Result<(Self, Opened), OpenError> {
+        let half = (window.len() / 2) & !(HEADER_ALIGNMENT - 1);
+        let (format, size) = match Self::check_header(window) {
+            Ok(h) => h,
+            Err(OpenError::Erased | OpenError::Blank) => {
+                let (first, second) = window.split_at_mut(half);
+                if !Self::fits(first.len(), HeaderFormat::Authenticated) {
+                    return Err(OpenError::BufferTooSmall);
+                }
+                second.fill(ERASED);
+                let mut s =
+                    Self::format(first, HeaderFormat::Authenticated, Volatility::NonVolatile)?;
+                s.spare = Some(second);
+                return Ok((s, Opened::Formatted));
             }
-            Err(OpenError::Erased | OpenError::Blank) => Ok((
-                Self::format(buf, HeaderFormat::Authenticated, Volatility::NonVolatile)?,
-                true,
-            )),
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+        let mut opened = Opened::Store;
+        if size > half {
+            let mut whole = VarStore::new(&mut *window, format, Volatility::NonVolatile, size);
+            if !whole.move_below(half) {
+                let s = Self::new(window, format, Volatility::NonVolatile, size);
+                return Ok((s, Opened::Unsplit));
+            }
+            opened = Opened::Halved;
+        } else if size < half {
+            // Not a layout anything here writes: a store of its own size, left at it.
+            let s = Self::new(window, format, Volatility::NonVolatile, size);
+            return Ok((s, Opened::Unsplit));
         }
+        let (first, second) = window.split_at_mut(half);
+        let mut s = Self::new(first, format, Volatility::NonVolatile, half);
+        s.spare = Some(second);
+        if s.recover() {
+            opened = Opened::Recovered;
+        }
+        Ok((s, opened))
+    }
+
+    /// Bring a store over the whole window below `half` and end it there; false, with nothing
+    /// changed, when its live variables do not fit.
+    fn move_below(&mut self, half: usize) -> bool {
+        let live: usize = self
+            .records()
+            .filter(|r| self.is_the_copy(r))
+            .map(|r| r.next - r.offset)
+            .sum();
+        if FIRST_RECORD + live > half || !Self::fits(half, self.format) {
+            return false;
+        }
+        if self.used_end() > half {
+            self.reclaim_in_place();
+        }
+        // What is past the half is no longer the store's, and until now a variable's data could
+        // sit there: it must not read as a sealed copy once `Size` makes it the second half.
+        self.erase(half, half + FIRST_RECORD);
+        self.poke(16, &(half as u32).to_le_bytes());
+        true
+    }
+
+    /// Finish a compaction a crash cut short after its copy was sealed. Whether there was one.
+    fn recover(&mut self) -> bool {
+        let Some(half) = &self.spare else {
+            return false;
+        };
+        let Some((end, sum)) = sealed(half, self.end) else {
+            return false;
+        };
+        if crc32(&half[FIRST_RECORD..end]) != sum {
+            return false;
+        }
+        self.settle(end);
+        true
     }
 
     fn new(buf: &'a mut [u8], format: HeaderFormat, volatility: Volatility, end: usize) -> Self {
         VarStore {
             buf,
+            spare: None,
             format,
             volatility,
             end,
@@ -806,6 +944,22 @@ impl<'a> VarStore<'a> {
             } else {
                 !self.has_added_twin(r)
             }
+    }
+
+    /// Whether the record is the one copy of its variable a compaction keeps: the live one, and
+    /// of several in deleted transition the last, which is the one `find` returns.
+    fn is_the_copy(&self, r: &Record) -> bool {
+        self.is_live(r)
+            && (r.state == VAR_ADDED
+                || !Records {
+                    store: self,
+                    offset: r.next,
+                }
+                .any(|o| {
+                    o.is_candidate()
+                        && o.state == VAR_ADDED_IN_TRANSITION
+                        && self.same_variable(&o, r)
+                }))
     }
 
     fn visible(r: &Record, phase: Phase) -> bool {
@@ -1012,6 +1166,121 @@ impl<'a> VarStore<'a> {
         fence(Ordering::SeqCst);
     }
 
+    /// [`poke`](Self::poke), into the second half.
+    fn poke_spare(&mut self, offset: usize, bytes: &[u8]) {
+        if !self.may_write() {
+            return;
+        }
+        if let Some(half) = &mut self.spare {
+            half[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Copies `len` bytes of the store at `src` to `dst` in the second half.
+    fn stage(&mut self, src: usize, dst: usize, len: usize) {
+        for at in (0..len).step_by(COPY_CHUNK) {
+            if !self.may_write() {
+                return;
+            }
+            let n = COPY_CHUNK.min(len - at);
+            if let Some(half) = &mut self.spare {
+                half[dst + at..dst + at + n].copy_from_slice(&self.buf[src + at..src + at + n]);
+            }
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Puts the sealed copy ending at `end` in place of the store's records, then breaks the seal.
+    /// Cut short anywhere, it is done again from the start by the next open: the copy it reads
+    /// is not touched until the store is complete.
+    fn settle(&mut self, end: usize) {
+        for at in (FIRST_RECORD..end).step_by(COPY_CHUNK) {
+            if !self.may_write() {
+                return;
+            }
+            let to = (at + COPY_CHUNK).min(end);
+            if let Some(half) = &self.spare {
+                self.buf[at..to].copy_from_slice(&half[at..to]);
+            }
+            fence(Ordering::SeqCst);
+        }
+        self.erase(end, self.end);
+        self.poke_spare(COPY_STATE, &[ERASED]);
+    }
+
+    /// Compacts the store through its second half, writing `new` in the same step: the live
+    /// records but `new`'s variable, in order, then `new`. The store holds either what it held or
+    /// all of the result, whenever it is cut short. `OutOfResources`, with nothing changed, when
+    /// the result does not fit.
+    fn compact(&mut self, new: Option<&New<'_>>) -> Result<(), Status> {
+        let hdr = self.format.header_size();
+        let kept = |s: &Self, r: &Record| {
+            s.is_the_copy(r) && !new.is_some_and(|n| s.matches_units(r, n.name, n.guid))
+        };
+        let live: usize = self
+            .records()
+            .filter(|r| kept(self, r))
+            .map(|r| r.next - r.offset)
+            .sum();
+        let new_size = new.map_or(0, |n| {
+            let prefix = n.prefix.map_or(0, |p| p.data_size);
+            header_align(hdr + (n.name.len() + 1) * 2 + prefix + n.data.len())
+        });
+        if FIRST_RECORD + live + new_size > self.end {
+            return Err(Status::OutOfResources);
+        }
+
+        // Whatever seal is there covers the bytes about to change.
+        self.poke_spare(COPY_STATE, &[ERASED]);
+        let mut to = FIRST_RECORD;
+        let mut offset = FIRST_RECORD;
+        while let Some(r) = self.record(offset) {
+            offset = r.next;
+            if !kept(self, &r) {
+                continue;
+            }
+            self.stage(r.offset, to, r.next - r.offset);
+            self.poke_spare(to + 2, &[VAR_ADDED]);
+            to += r.next - r.offset;
+        }
+        if let Some(n) = new {
+            let name_size = (n.name.len() + 1) * 2;
+            let prefix_size = n.prefix.map_or(0, |p| p.data_size);
+            let data_size = prefix_size + n.data.len();
+            let mut h = self.header(n.attributes, name_size, data_size, n.guid);
+            h[2] = VAR_ADDED;
+            self.poke_spare(to, &h[..hdr]);
+            let mut at = to + hdr;
+            for u in n.name.iter().chain(core::iter::once(&0)) {
+                self.poke_spare(at, &u.to_le_bytes());
+                at += 2;
+            }
+            if let Some(p) = n.prefix {
+                self.stage(p.data, at, p.data_size);
+                at += p.data_size;
+            }
+            self.poke_spare(at, n.data);
+            at += n.data.len();
+            to += new_size;
+            let pad = [ERASED; HEADER_ALIGNMENT];
+            self.poke_spare(at, &pad[..to - at]);
+        }
+
+        let sum = self
+            .spare
+            .as_ref()
+            .map_or(0, |h| crc32(&h[FIRST_RECORD..to]));
+        let mut seal = [ERASED; COPY_STATE];
+        seal[..16].copy_from_slice(&COPY_SIGNATURE);
+        seal[16..20].copy_from_slice(&(to as u32).to_le_bytes());
+        seal[20..24].copy_from_slice(&sum.to_le_bytes());
+        self.poke_spare(0, &seal);
+        self.poke_spare(COPY_STATE, &[SEALED]);
+        self.settle(to);
+        Ok(())
+    }
+
     /// Copies `len` bytes within the store from `src` to a later, non-overlapping `dst`.
     fn poke_copy(&mut self, src: usize, dst: usize, len: usize) {
         if len == 0 || !self.may_write() {
@@ -1074,9 +1343,12 @@ impl<'a> VarStore<'a> {
     ///
     /// An update is crash-safe in edk2's order: the old record is marked in deleted transition,
     /// the new one is written (data, then a `VAR_HEADER_VALID_ONLY` header, then `VAR_ADDED`),
-    /// then the old copies are marked deleted. When the free space at the end is too small the
-    /// store is reclaimed first; if it still does not fit, the old copy's space is reused, a
-    /// path that (like edk2's emulated-NV reclaim) is not crash-safe.
+    /// then the old copies are marked deleted. When the free space at the end is too small, the
+    /// store is compacted with the new record in it, which is one crash-safe step when the store
+    /// has a second half to do it in. Without one it is reclaimed in place, and if the record
+    /// still does not fit the old copy's space is reused: neither is crash-safe (nor is edk2's
+    /// emulated-NV reclaim), and only a volatile store or an [`Unsplit`](Opened::Unsplit) one gets
+    /// there.
     pub fn set(
         &mut self,
         name: &[u16],
@@ -1201,6 +1473,15 @@ impl<'a> VarStore<'a> {
 
         let mut at = self.used_end();
         if at + aligned > self.end {
+            if self.spare.is_some() {
+                return self.compact(Some(&New {
+                    name,
+                    guid,
+                    attributes,
+                    prefix,
+                    data,
+                }));
+            }
             self.reclaim_in_place();
             at = self.used_end();
         }
@@ -1303,17 +1584,20 @@ impl<'a> VarStore<'a> {
         fence(Ordering::SeqCst);
     }
 
-    /// Garbage-collects the store in place: live records move towards the start, keeping
-    /// their order, and the space after them is erased. Not crash-safe (neither is edk2's
-    /// emulated-NV reclaim); it allocates nothing, so it may run at runtime.
+    /// Garbage-collects the store: live records move towards the start, keeping their order, and
+    /// the space after them is erased. It allocates nothing, so it may run at runtime.
     pub fn reclaim(&mut self) -> Result<(), Status> {
         if self.read_only {
             return Err(Status::WriteProtected);
+        }
+        if self.spare.is_some() {
+            return self.compact(None);
         }
         self.reclaim_in_place();
         Ok(())
     }
 
+    /// The compaction of a store with no second half; not crash-safe.
     fn reclaim_in_place(&mut self) {
         // Pass 1: settle every variable on exactly one VAR_ADDED copy — the one `find` returns.
         // A record whose attribute word is no combination a variable can have is nobody's copy
@@ -1334,16 +1618,7 @@ impl<'a> VarStore<'a> {
                     }
                 }
                 VAR_ADDED_IN_TRANSITION => {
-                    let later_transition = Records {
-                        store: self,
-                        offset: r.next,
-                    }
-                    .any(|o| {
-                        o.is_candidate()
-                            && o.state == VAR_ADDED_IN_TRANSITION
-                            && self.same_variable(&o, &r)
-                    });
-                    if self.has_added_twin(&r) || later_transition {
+                    if !self.is_the_copy(&r) {
                         self.clear_state(r.offset, VAR_DELETED);
                     } else {
                         // Flash could not set the bit back; RAM can, and the copy is now the
@@ -1424,6 +1699,21 @@ mod proofs {
             assert!(size <= len);
             assert!(size.is_multiple_of(HEADER_ALIGNMENT));
             assert!(size >= FIRST_RECORD);
+        }
+    }
+
+    /// A seal is believed only for a copy whose records lie inside both halves, on the record
+    /// grid, for every seal and every pair of sizes.
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn a_sealed_copy_lies_inside_the_store() {
+        let bytes: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        let size: usize = kani::any();
+        kani::assume(len <= 64);
+        if let Some((end, _)) = sealed(&bytes[..len], size) {
+            assert!(end >= FIRST_RECORD && end <= len && end <= size);
+            assert!(end.is_multiple_of(HEADER_ALIGNMENT));
         }
     }
 
