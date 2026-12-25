@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright © 2026 Gustavo Noronha Silva
 
-//! The reset vector: copy the image from its load address to RAM, set up a stack, enable the
-//! FP/SIMD unit and the exception vectors, and enter Rust with the device tree address the VMM
-//! left in x0.
+//! The reset vector: copy the image from its load address to RAM, and its initialized data from
+//! there to where it runs, set up a stack, enable the FP/SIMD unit and the exception vectors, and
+//! enter Rust with the device tree address the VMM left in x0.
 //!
 //! Nothing here may use an absolute address before the copy: the code runs at the load address
 //! (0) while it was linked to run at `RAM_BASE`. Literal-pool loads (`ldr xN, =sym`) are fine: the
@@ -34,7 +34,16 @@ _start:
 2:  ldr     x4, =3f
     br      x4
 
-3:  ldr     x1, =__bss_start
+3:  ldr     x1, =__data_load
+    ldr     x2, =__data_start
+    ldr     x3, =__data_end
+30: cmp     x2, x3
+    b.hs    31f
+    ldp     x4, x5, [x1], #16
+    stp     x4, x5, [x2], #16
+    b       30b
+
+31: ldr     x1, =__bss_start
     ldr     x2, =__bss_end
 4:  cmp     x1, x2
     b.hs    5f

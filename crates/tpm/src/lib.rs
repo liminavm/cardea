@@ -55,7 +55,7 @@
 //!    digest of the volume's bytes. [`events::platform_firmware_blob`]. (Firmware volumes
 //!    found inside it are not measured again; with errata 105 this is
 //!    `EV_EFI_PLATFORM_FIRMWARE_BLOB2` with a `"Fv(<guid>)"` description.) Cardea, which has
-//!    no firmware volumes, measures its own image here.
+//!    no firmware volumes, measures its own image here, which is the firmware file byte for byte.
 //!
 //! DXE, when the variable write architectural protocol is installed (Tcg2Dxe
 //! `MeasureSecureBootPolicy`):

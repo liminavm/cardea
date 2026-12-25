@@ -291,7 +291,8 @@ extern "C" fn boot_services_phase() -> ! {
     if let Some(tpm) = m.tpm {
         let (start, _) = image_range();
         let end = core::ptr::addr_of!(__image_end) as u64;
-        // SAFETY: the firmware's own image, between linker symbols; it is never written.
+        // SAFETY: the firmware's own image, between linker symbols. It is never written: what the
+        // firmware writes, `.data` included, is linked outside it (`link.ld` asserts that).
         let image =
             unsafe { core::slice::from_raw_parts(start as *const u8, (end - start) as usize) };
         tcg::init(tpm, image);
