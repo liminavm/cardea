@@ -6,7 +6,8 @@
 //! These run after ExitBootServices, called by the OS at the physical addresses the firmware
 //! runs at: Cardea does not support SetVirtualAddressMap (the RT properties table says so, and
 //! Linux then keeps a 1:1 mapping for runtime calls), so nothing here is relocated. Nothing here
-//! may touch the heap, which is boot-services memory the OS has reclaimed; the state lives in a
+//! may use the heap, which is boot-services memory the OS has reclaimed (`mem` refuses it from
+//! ExitBootServices on); the state lives in a
 //! `Global` in the firmware's data, which the map describes as runtime-services memory.
 
 use cardea_time::Time;

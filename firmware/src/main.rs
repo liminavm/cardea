@@ -225,17 +225,25 @@ fn init_memory(m: &machine::Machine) {
                 Err(e) => note("the variable store", Err(e)),
             }
         }
-        if let Some(rtc) = m.rtc {
-            let g = mem::RUNTIME_GRANULE;
-            note(
-                "the real-time clock",
-                map.add(
-                    rtc & !(g - 1),
-                    g / mem::PAGE,
-                    uefi::MEMORY_MAPPED_IO,
-                    uefi::MEMORY_UC | uefi::MEMORY_RUNTIME,
-                ),
-            );
+        // The registers a runtime service reaches: the clock's, and the UART's, for what the
+        // firmware has to say when one goes wrong. The OS maps only what is described here, so a
+        // message to an undescribed UART would fault inside the OS's call. The two may share a
+        // granule.
+        let granule = |base: u64| base & !(mem::RUNTIME_GRANULE - 1);
+        let rtc = m.rtc.map(granule);
+        let uart = m.uart.map(granule).filter(|&u| Some(u) != rtc);
+        for (what, base) in [("the real-time clock", rtc), ("the UART", uart)] {
+            if let Some(base) = base {
+                note(
+                    what,
+                    map.add(
+                        base,
+                        mem::RUNTIME_GRANULE / mem::PAGE,
+                        uefi::MEMORY_MAPPED_IO,
+                        uefi::MEMORY_UC | uefi::MEMORY_RUNTIME,
+                    ),
+                );
+            }
         }
     });
 }

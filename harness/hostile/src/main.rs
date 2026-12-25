@@ -8,6 +8,9 @@
 //! last line, which `run.sh` counts as a failure.
 //!
 //! It boots from a read-only disk (`run.sh`), so it may also probe write protection.
+//!
+//! Its last cases run after ExitBootServices, as the OS does, on the firmware's own page tables:
+//! there is no console by then, so they report straight to the UART of QEMU's `virt` machine.
 
 #![no_std]
 #![no_main]
@@ -31,9 +34,30 @@ fn st() -> &'static SystemTable {
 }
 
 fn bs() -> &'static efi::BootServices {
-    // SAFETY: the system table's boot services, valid until ExitBootServices, which the app
-    // never calls.
+    // SAFETY: the system table's boot services, valid until ExitBootServices; the cases after it
+    // use what `leave` kept.
     unsafe { &*st().boot_services }
+}
+
+/// QEMU `virt`'s PL011, and its virtio-mmio slots (`hw/arm/virt.c`, `a15memmap`).
+const UART: usize = 0x0900_0000;
+const VIRTIO_MMIO: usize = 0x0a00_0000;
+const VIRTIO_MMIO_STRIDE: usize = 0x200;
+const VIRTIO_MMIO_SLOTS: usize = 32;
+
+/// The boot services' allocators, kept past ExitBootServices as a careless runtime driver would.
+struct Kept {
+    allocate_pool: efi::BootAllocatePool,
+    allocate_pages: efi::BootAllocatePages,
+}
+static mut KEPT: Option<Kept> = None;
+
+fn uart_put(b: u8) {
+    // SAFETY: the machine's UART, which the firmware's page tables map as a device.
+    unsafe {
+        while core::ptr::read_volatile((UART + 0x18) as *const u32) & (1 << 5) != 0 {}
+        core::ptr::write_volatile(UART as *mut u32, b as u32);
+    }
 }
 
 /// Console output, through the firmware's ConOut (which also reaches the serial line).
@@ -41,6 +65,10 @@ struct Con;
 
 impl Write for Con {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        if st().con_out.is_null() {
+            s.bytes().for_each(uart_put);
+            return Ok(());
+        }
         let mut buf = [0u16; 128];
         let mut n = 0;
         for c in s.encode_utf16().chain("\0".encode_utf16()) {
@@ -1359,6 +1387,114 @@ const CASES: &[(&str, Case)] = &[
     ),
 ];
 
+/// Call ExitBootServices as an OS loader does: again with a fresh map when a notification changed
+/// it.
+fn leave() -> Result<(), &'static str> {
+    static mut MAP: [u64; 8192] = [0; 8192];
+    let kept = Kept {
+        allocate_pool: bs().allocate_pool,
+        allocate_pages: bs().allocate_pages,
+    };
+    let (get_memory_map, exit) = (bs().get_memory_map, bs().exit_boot_services);
+    for _ in 0..3 {
+        let (mut size, mut key, mut desc, mut version) = (8192 * 8, 0usize, 0usize, 0u32);
+        // SAFETY: a static buffer of `size` bytes and out-parameters; then the app's own handle.
+        unsafe {
+            let map = (&raw mut MAP).cast();
+            if get_memory_map(&mut size, map, &mut key, &mut desc, &mut version) != Status::SUCCESS
+            {
+                return Err("GetMemoryMap failed");
+            }
+            if exit(IMAGE, key) == Status::SUCCESS {
+                KEPT = Some(kept);
+                return Ok(());
+            }
+        }
+    }
+    Err("ExitBootServices kept refusing")
+}
+
+/// Memory is the OS's after ExitBootServices: the firmware hands out none of it, whoever asks.
+fn no_memory_is_handed_out_after_exit_boot_services() -> Result<(), &'static str> {
+    // SAFETY: set by `leave`, which these cases run after.
+    let Some(kept) = (unsafe { &*(&raw const KEPT) }) else {
+        return Err("ExitBootServices was not called");
+    };
+    let mut p: *mut c_void = null_mut();
+    let mut a = 0u64;
+    // SAFETY: the firmware's own functions, with out-parameters: calling them this late is the
+    // case under test.
+    let (pool, pages) = unsafe {
+        (
+            (kept.allocate_pool)(efi::BOOT_SERVICES_DATA, 64, &mut p),
+            (kept.allocate_pages)(efi::ALLOCATE_ANY_PAGES, efi::BOOT_SERVICES_DATA, 1, &mut a),
+        )
+    };
+    if pool == Status::SUCCESS {
+        return Err("the pool handed out the OS's memory");
+    }
+    if pages == Status::SUCCESS {
+        return Err("the page allocator handed out the OS's memory");
+    }
+    Ok(())
+}
+
+/// The OS's drivers find every virtio device in its reset state, with no queue the device could
+/// still write through.
+fn every_device_is_reset_for_the_os() -> Result<(), &'static str> {
+    let mut devices = 0;
+    for slot in 0..VIRTIO_MMIO_SLOTS {
+        let base = VIRTIO_MMIO + slot * VIRTIO_MMIO_STRIDE;
+        // SAFETY: the machine's virtio-mmio registers, mapped as devices.
+        let (id, status) = unsafe {
+            (
+                core::ptr::read_volatile((base + 0x08) as *const u32),
+                core::ptr::read_volatile((base + 0x70) as *const u32),
+            )
+        };
+        if id == 0 {
+            continue;
+        }
+        devices += 1;
+        if status != 0 {
+            return Err("a device still has the firmware's driver on it");
+        }
+    }
+    // The run's own disk, keyboard, display and entropy source: fewer means the wrong place was
+    // looked at.
+    if devices < 4 {
+        return Err("the machine's virtio devices were not found");
+    }
+    Ok(())
+}
+
+/// The cases that run once the OS owns the machine.
+const CASES_AFTER: &[(&str, Case)] = &[
+    (
+        "no_memory_is_handed_out_after_exit_boot_services",
+        no_memory_is_handed_out_after_exit_boot_services,
+    ),
+    (
+        "every_device_is_reset_for_the_os",
+        every_device_is_reset_for_the_os,
+    ),
+];
+
+/// Run `cases`, report each, and answer how many failed.
+fn run(cases: &[(&str, Case)]) -> usize {
+    let mut failed = 0;
+    for (name, case) in cases {
+        match case() {
+            Ok(()) => say!("hostile: PASS {name}"),
+            Err(why) => {
+                failed += 1;
+                say!("hostile: FAIL {name}: {why}");
+            }
+        }
+    }
+    failed
+}
+
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> Status {
     // SAFETY: the firmware's arguments, stored once before anything reads them.
@@ -1366,15 +1502,13 @@ pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -
         ST = system_table;
         IMAGE = image;
     }
-    say!("hostile: start, {} cases", CASES.len());
-    let mut failed = 0;
-    for (name, case) in CASES {
-        match case() {
-            Ok(()) => say!("hostile: PASS {name}"),
-            Err(why) => {
-                failed += 1;
-                say!("hostile: FAIL {name}: {why}");
-            }
+    say!("hostile: start, {} cases", CASES.len() + CASES_AFTER.len());
+    let mut failed = run(CASES);
+    match leave() {
+        Ok(()) => failed += run(CASES_AFTER),
+        Err(why) => {
+            failed += 1;
+            say!("hostile: FAIL leaving boot services: {why}");
         }
     }
     say!("hostile: done, {failed} failed");

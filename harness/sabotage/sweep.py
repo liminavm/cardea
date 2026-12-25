@@ -39,6 +39,13 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'memory may be handed out after ExitBootServices',
+        'firmware/src/efi/bs.rs',
+        '    mem::hand_over();\n',
+        '',
+        'hostile:no_memory_is_handed_out_after_exit_boot_services',
+    ),
+    (
         'the memory attributes table may go stale after ReadyToBoot',
         'firmware/src/memattr.rs',
         '    if TABLE.with(|t| t.is_some_and(|(_, d)| d != runtime_regions())) {\n',

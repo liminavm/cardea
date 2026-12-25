@@ -66,9 +66,10 @@ accesses and barriers.
 **Make bad state unrepresentable.** UEFI is a soup of `u64`s and `usize`s: LBAs and byte offsets,
 clusters and sectors, pages and bytes, physical and virtual addresses, handles, TPLs, attribute
 masks. Each gets its own type, built only by the code that validated it. Inside the firmware an
-error is a `Result`, and `efi::Status` exists only at the ABI. Where something is valid in one
-phase only, the phase is a type: boot services are not reachable after `ExitBootServices`, and a
-variable's attributes are one of the combinations the specification allows, not a mask.
+error is a `Result`, and `efi::Status` exists only at the ABI. A variable's attributes are one of
+the combinations the specification allows, not a mask. Where something is valid in one phase only,
+its owner knows the phase and refuses in the others: `mem` hands out nothing after
+`ExitBootServices`, so runtime code that allocates gets an error, never the OS's memory.
 
 **Untrusted input never panics the firmware.** A panic stops the boot with nothing to recover
 to. Malformed input is an error status: arithmetic on its values is checked, indexing goes through

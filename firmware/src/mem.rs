@@ -17,6 +17,7 @@ use core::ptr::null_mut;
 pub use cardea_memmap::{Alloc, Error, Freeing, Origin, PAGE, RUNTIME_GRANULE, granular};
 use r_efi::efi;
 
+use crate::println;
 use crate::sync::Global;
 
 const MAX_DESCRIPTORS: usize = 1024;
@@ -58,6 +59,8 @@ const MAX_POOLS: usize = 16;
 
 pub struct Memory {
     pub map: MemoryMap,
+    /// ExitBootServices succeeded: every page is the OS's (see [`hand_over`]).
+    handed_over: bool,
     pools: [Pool; MAX_POOLS],
     npools: usize,
 }
@@ -66,6 +69,7 @@ impl Memory {
     const fn new() -> Self {
         Self {
             map: MemoryMap::new(),
+            handed_over: false,
             pools: [Pool {
                 kind: 0,
                 free: [0; CLASSES],
@@ -211,6 +215,24 @@ fn request(how: efi::AllocateType, addr: u64) -> Result<Alloc, Error> {
     }
 }
 
+/// ExitBootServices succeeded. The OS reclaims boot-services memory and owns the map from here, so
+/// nothing is allocated or freed any more: either would write to pages Linux already uses.
+pub fn hand_over() {
+    MEMORY.with(|m| m.handed_over = true);
+}
+
+/// Run an allocation or a free, unless the memory has been handed over: that is a firmware bug,
+/// refused rather than halted on, since it runs inside a call the OS made.
+fn serve<R>(f: impl FnOnce(&mut Memory) -> Result<R, Error>) -> Result<R, Error> {
+    match MEMORY.with(|m| (!m.handed_over).then(|| f(m))) {
+        Some(r) => r,
+        None => {
+            println!("cardea: memory asked for after ExitBootServices: refused");
+            Err(Error::OutOfResources)
+        }
+    }
+}
+
 /// Pages for the firmware itself.
 pub fn allocate_pages(
     how: efi::AllocateType,
@@ -219,7 +241,7 @@ pub fn allocate_pages(
     addr: u64,
 ) -> Result<u64, Error> {
     let how = request(how, addr)?;
-    MEMORY.with(|m| m.map.allocate(how, kind, pages, Origin::Firmware))
+    serve(|m| m.map.allocate(how, kind, pages, Origin::Firmware))
 }
 
 /// Pages for an image (AllocatePages): what its FreePages may later release.
@@ -230,21 +252,21 @@ pub fn allocate_image_pages(
     addr: u64,
 ) -> Result<u64, Error> {
     let how = request(how, addr)?;
-    MEMORY.with(|m| m.map.allocate(how, kind, pages, Origin::Image))
+    serve(|m| m.map.allocate(how, kind, pages, Origin::Image))
 }
 
 pub fn allocate_aligned(kind: u32, pages: u64, align: u64) -> Result<u64, Error> {
-    MEMORY.with(|m| m.map.allocate_aligned(kind, pages, align, Origin::Firmware))
+    serve(|m| m.map.allocate_aligned(kind, pages, align, Origin::Firmware))
 }
 
 /// Free pages the firmware allocated.
 pub fn free_pages(start: u64, pages: u64) -> Result<(), Error> {
-    give_back(MEMORY.with(|m| m.map.begin_free(start, pages, Origin::Firmware))?)
+    give_back(serve(|m| m.map.begin_free(start, pages, Origin::Firmware))?)
 }
 
 /// Free pages an image allocated (FreePages).
 pub fn free_image_pages(start: u64, pages: u64) -> Result<(), Error> {
-    give_back(MEMORY.with(|m| m.map.begin_free(start, pages, Origin::Image))?)
+    give_back(serve(|m| m.map.begin_free(start, pages, Origin::Image))?)
 }
 
 /// End a free: the one place pages become conventional memory, once they have lost their memory
@@ -323,7 +345,7 @@ impl Pages {
 
     /// `pages` pages as low in memory as they fit.
     pub fn lowest(kind: u32, pages: u64) -> Result<Self, Error> {
-        let start = MEMORY.with(|m| m.map.allocate_lowest(kind, pages))?;
+        let start = serve(|m| m.map.allocate_lowest(kind, pages))?;
         Ok(Self::zeroed(start, pages))
     }
 
@@ -421,17 +443,19 @@ pub fn copy_low_window(base: u64, out: &mut [u8]) -> Result<(), Error> {
 }
 
 pub fn allocate_pool(kind: u32, size: usize) -> Result<*mut u8, Error> {
-    MEMORY.with(|m| m.allocate_pool(kind, size))
+    serve(|m| m.allocate_pool(kind, size))
 }
 
 pub fn free_pool(p: *mut u8) -> Result<(), Error> {
-    match MEMORY.with(|m| m.free_pool(p))? {
+    match serve(|m| m.free_pool(p))? {
         Some(f) => give_back(f),
         None => Ok(()),
     }
 }
 
-/// The firmware's own heap: boot-services pool memory. Runtime-services code must not use it.
+/// The firmware's own heap: boot-services pool memory. Runtime-services code has none: from
+/// ExitBootServices on, an allocation is refused with null, which fallible code answers as
+/// OUT_OF_RESOURCES.
 struct Allocator;
 
 // SAFETY: `alloc` returns blocks of at least `layout.size()` bytes at `layout.align()` (pool
