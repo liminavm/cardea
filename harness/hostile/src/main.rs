@@ -45,8 +45,9 @@ const VIRTIO_MMIO: usize = 0x0a00_0000;
 const VIRTIO_MMIO_STRIDE: usize = 0x200;
 const VIRTIO_MMIO_SLOTS: usize = 32;
 
-/// The boot services' allocators, kept past ExitBootServices as a careless runtime driver would.
+/// Boot services and a protocol, kept past ExitBootServices as a careless runtime driver would.
 struct Kept {
+    disk: *mut block_io::Protocol,
     allocate_pool: efi::BootAllocatePool,
     allocate_pages: efi::BootAllocatePages,
 }
@@ -1392,6 +1393,7 @@ const CASES: &[(&str, Case)] = &[
 fn leave() -> Result<(), &'static str> {
     static mut MAP: [u64; 8192] = [0; 8192];
     let kept = Kept {
+        disk: boot_block_io()?.0,
         allocate_pool: bs().allocate_pool,
         allocate_pages: bs().allocate_pages,
     };
@@ -1439,6 +1441,46 @@ fn no_memory_is_handed_out_after_exit_boot_services() -> Result<(), &'static str
     Ok(())
 }
 
+/// A disk is the OS's after ExitBootServices: a read through a kept BlockIo is refused, at once and
+/// not after waiting on a device the firmware has reset.
+fn a_read_after_exit_boot_services_fails_at_once() -> Result<(), &'static str> {
+    // SAFETY: set by `leave`, which these cases run after.
+    let Some(kept) = (unsafe { &*(&raw const KEPT) }) else {
+        return Err("ExitBootServices was not called");
+    };
+    let ticks = || {
+        let t: u64;
+        // SAFETY: reads the virtual counter.
+        unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) t, options(nostack)) };
+        t
+    };
+    let per_second: u64;
+    // SAFETY: reads the counter's frequency.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) per_second, options(nomem, nostack)) };
+    let mut sector = [0u8; 4096];
+    let start = ticks();
+    // SAFETY: the firmware's protocol, still in memory the app has not reused, and a buffer of the
+    // block size `media` names, which is at most a page here.
+    let s = unsafe {
+        let media = (*kept.disk).media;
+        let size = (*media).block_size as usize;
+        ((*kept.disk).read_blocks)(
+            kept.disk,
+            (*media).media_id,
+            0,
+            size,
+            sector.as_mut_ptr().cast(),
+        )
+    };
+    if s == Status::SUCCESS {
+        return Err("the disk was still read");
+    }
+    if ticks() - start > per_second {
+        return Err("the read waited on a device that is the OS's");
+    }
+    Ok(())
+}
+
 /// The OS's drivers find every virtio device in its reset state, with no queue the device could
 /// still write through.
 fn every_device_is_reset_for_the_os() -> Result<(), &'static str> {
@@ -1473,6 +1515,10 @@ const CASES_AFTER: &[(&str, Case)] = &[
     (
         "no_memory_is_handed_out_after_exit_boot_services",
         no_memory_is_handed_out_after_exit_boot_services,
+    ),
+    (
+        "a_read_after_exit_boot_services_fails_at_once",
+        a_read_after_exit_boot_services_fails_at_once,
     ),
     (
         "every_device_is_reset_for_the_os",

@@ -8,19 +8,26 @@
 //! This module is one of the firmware's `unsafe` homes: the ring is memory the device reads and
 //! writes by DMA, reached only through the volatile accessors of [`Ring`], and the device's
 //! registers only through `mmio`.
+//!
+//! It also owes the OS every device back in its reset state. [`Transport::negotiate`], the only
+//! way a driver gets a device, records it, and [`hand_over`] resets all of them: a driver has
+//! nothing to remember.
 
 pub mod blk;
 pub mod gpu;
 pub mod input;
 pub mod rng;
 
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
+use cardea_fallible::TryVec;
 pub use cardea_virtqueue::{Buf, Error, Received};
 use cardea_virtqueue::{Device, Layout};
 use r_efi::efi;
 
+use crate::sync::Global;
 use crate::{arch, mem, mmio, println};
 
 const MAGIC: usize = 0x000;
@@ -63,6 +70,30 @@ const TIMEOUT_US: u64 = 30_000_000;
 /// reported and abandoned rather than waited on forever: it runs on the ExitBootServices path.
 const RESET_TIMEOUT_US: u64 = 1_000_000;
 
+/// The devices the firmware's drivers have taken.
+struct Taken {
+    devices: Vec<Transport>,
+    /// They are the OS's again: no driver reaches a device from here on.
+    handed_over: bool,
+}
+
+static TAKEN: Global<Taken> = Global::new(Taken {
+    devices: Vec::new(),
+    handed_over: false,
+});
+
+/// Hand every device a driver took to the OS in its reset state, as the OS's drivers expect and
+/// so that none writes to memory the OS has reclaimed. The drivers' queues are dead from now on.
+/// Whatever a driver still has to show or send comes before this.
+pub fn hand_over() {
+    TAKEN.with(|t| {
+        t.handed_over = true;
+        for d in &t.devices {
+            d.reset();
+        }
+    });
+}
+
 #[derive(Clone, Copy)]
 pub struct Transport {
     pub base: u64,
@@ -104,10 +135,20 @@ impl Transport {
         true
     }
 
+    /// Record the device as a driver's, for [`hand_over`] to reset; false when it cannot be.
+    fn take(&self) -> bool {
+        TAKEN.with(|t| {
+            !t.handed_over
+                && (t.devices.iter().any(|d| d.base == self.base)
+                    || t.devices.try_push(*self).is_ok())
+        })
+    }
+
     /// Reset and negotiate: the device's features intersected with `wanted` (VERSION_1 is always
-    /// required). Returns the accepted set.
+    /// required). Returns the accepted set. From here the device is reset for the OS, whatever
+    /// becomes of its driver.
     pub fn negotiate(&self, wanted: u64) -> Option<u64> {
-        if !self.reset() {
+        if !self.take() || !self.reset() {
             return None;
         }
         self.w(STATUS, STATUS_ACKNOWLEDGE);
@@ -255,7 +296,9 @@ impl Device for Ring {
     }
 }
 
-/// One of a device's virtqueues: the ring in its pages and the driver's view of it.
+/// One of a device's virtqueues: the ring in its pages and the driver's view of it. The pages stay
+/// allocated when it is dropped: the OS takes every boot-services page back anyway, and nothing
+/// may free memory a device that ignored its reset could still write.
 pub struct Queue {
     ring: Ring,
     queue: cardea_virtqueue::Queue,
@@ -266,12 +309,22 @@ impl Queue {
         self.queue.size()
     }
 
+    /// The device is the OS's after [`hand_over`]: its queues are gone and its doorbell is not
+    /// ours to ring.
+    fn ours(&self) -> Result<(), Error> {
+        if TAKEN.with(|t| t.handed_over) {
+            return Err(Error::Dead);
+        }
+        Ok(())
+    }
+
     /// Submit one request and wait for the device to complete it. Returns the number of bytes
     /// the device wrote. Requests are serialised: the firmware never has two in flight on a
     /// queue. The buffers stay lent until this returns, and it returns only once the device
     /// completed the request or acknowledged a reset, so no DMA lands in them afterwards; it
     /// panics when the device does neither.
     pub fn request(&mut self, bufs: &[Buf<'_>]) -> Result<u32, Error> {
+        self.ours()?;
         let r = self.queue.request(&mut self.ring, bufs, TIMEOUT_US);
         self.ring.transport.ack_interrupts();
         if let Err(e) = r {
@@ -286,11 +339,13 @@ impl Queue {
     /// Give the device buffers to fill at its own pace (input events): descriptor `i` is
     /// buffer `i`.
     pub fn post_receive<T>(&mut self, bufs: &'static mut [T]) -> Result<Received<T>, Error> {
+        self.ours()?;
         self.queue.post_receive(&mut self.ring, bufs)
     }
 
     /// A buffer the device has completed since the last call: (descriptor index, length).
     pub fn poll_used(&mut self) -> Result<Option<(u16, u32)>, Error> {
+        self.ours()?;
         let r = self.queue.poll_used(&mut self.ring);
         if r.is_ok() {
             self.ring.transport.ack_interrupts();
@@ -300,14 +355,7 @@ impl Queue {
 
     /// Hand descriptor `i` (already describing its buffer) back to the device.
     pub fn recycle(&mut self, i: u16) -> Result<(), Error> {
+        self.ours()?;
         self.queue.recycle(&mut self.ring, i)
-    }
-
-    /// Reset the device so the OS finds it fresh. The ring's pages stay allocated: the OS
-    /// takes every boot-services page back at ExitBootServices anyway, and nothing may free
-    /// memory a device that ignored its reset could still write.
-    pub fn shutdown(self) -> bool {
-        let Queue { mut ring, queue } = self;
-        queue.shutdown(&mut ring)
     }
 }

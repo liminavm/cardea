@@ -259,7 +259,8 @@ impl<B, P> Devices<B, P> {
         (0..self.entries.len()).map(Key)
     }
 
-    /// Every disk's backend, for shutting them down.
+    /// Every disk's backend.
+    #[cfg(test)]
     pub fn disks_mut(&mut self) -> impl Iterator<Item = &mut B> {
         self.entries.iter_mut().filter_map(|e| match &mut e.kind {
             Kind::Disk(b) => Some(b),

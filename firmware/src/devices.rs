@@ -50,10 +50,8 @@ pub fn connect(m: &machine::Machine) {
     .expect("an ExitBootServices event");
 }
 
-/// Hand the devices to the OS in their reset state, as its drivers expect.
+/// The drivers' last work, then every device goes to the OS in its reset state.
 extern "efiapi" fn exit_boot_services(_e: efi::Event, _ctx: *mut core::ffi::c_void) {
-    block::shutdown();
-    virtio::gpu::shutdown();
-    virtio::input::shutdown();
-    virtio::rng::shutdown();
+    virtio::gpu::last_frame();
+    virtio::hand_over();
 }

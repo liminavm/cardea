@@ -39,6 +39,20 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a driver may take a device nobody resets for the OS',
+        'firmware/src/virtio/mod.rs',
+        '                    || t.devices.try_push(*self).is_ok())\n',
+        '                    || self.base != 0)\n',
+        'hostile:every_device_is_reset_for_the_os',
+    ),
+    (
+        'a request may reach a device that is the OS\'s',
+        'firmware/src/virtio/mod.rs',
+        '        if TAKEN.with(|t| t.handed_over) {\n',
+        '        if false {\n',
+        'hostile:a_read_after_exit_boot_services_fails_at_once',
+    ),
+    (
         'memory may be handed out after ExitBootServices',
         'firmware/src/efi/bs.rs',
         '    mem::hand_over();\n',

@@ -38,8 +38,7 @@ struct Header {
 
 pub struct VirtioBlk {
     transport: Transport,
-    /// None once the device was reset for the OS.
-    queue: Option<Queue>,
+    queue: Queue,
     pub block_size: u32,
     /// Capacity in 512-byte sectors.
     pub sectors: u64,
@@ -83,7 +82,7 @@ impl VirtioBlk {
             block_size,
             read_only: features & F_RO != 0,
             flush: features & F_FLUSH != 0,
-            queue: Some(queue),
+            queue,
         })
     }
 
@@ -99,7 +98,6 @@ impl VirtioBlk {
         index: usize,
         data: Buf<'_>,
     ) -> Result<(), IoError> {
-        let queue = self.queue.as_mut().ok_or(IoError)?;
         let header = Header {
             kind,
             reserved: 0,
@@ -108,7 +106,7 @@ impl VirtioBlk {
                 .ok_or(IoError)?,
         };
         let mut status = 0xffu8;
-        queue
+        self.queue
             .request(&[
                 Buf::device_reads(&header),
                 data,
@@ -146,28 +144,15 @@ impl VirtioBlk {
         if !self.flush {
             return Ok(());
         }
-        let queue = self.queue.as_mut().ok_or(IoError)?;
         let header = Header {
             kind: T_FLUSH,
             reserved: 0,
             sector: 0,
         };
         let mut status = 0xffu8;
-        queue
+        self.queue
             .request(&[Buf::device_reads(&header), Buf::device_writes(&mut status)])
             .map_err(|_| IoError)?;
         if status == S_OK { Ok(()) } else { Err(IoError) }
-    }
-
-    /// Reset the device for the OS; every later request is an error.
-    pub fn shutdown(&mut self) {
-        match self.queue.take() {
-            Some(q) => {
-                q.shutdown();
-            }
-            None => {
-                self.transport.reset();
-            }
-        }
     }
 }

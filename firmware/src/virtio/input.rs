@@ -74,7 +74,7 @@ pub fn add(t: Transport) {
     t.driver_ok();
     let buffers = alloc::vec![Event::default(); queue.size() as usize].leak();
     let Ok(events) = queue.post_receive(buffers) else {
-        queue.shutdown();
+        t.reset();
         return;
     };
     KEYBOARDS.with(|k| k.push(Keyboard { queue, events }));
@@ -195,12 +195,4 @@ pub fn poll() {
             break;
         }
     }
-}
-
-pub fn shutdown() {
-    KEYBOARDS.with(|ks| {
-        for k in ks.drain(..) {
-            k.queue.shutdown();
-        }
-    });
 }

@@ -440,11 +440,6 @@ impl Queue {
         self.publish(dev, i);
         Ok(())
     }
-
-    /// Reset the device and consume the queue: the OS finds the device as a fresh driver would.
-    pub fn shutdown(self, dev: &mut impl Device) -> bool {
-        dev.reset()
-    }
 }
 
 #[cfg(test)]

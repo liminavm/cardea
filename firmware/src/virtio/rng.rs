@@ -140,11 +140,3 @@ pub fn add(t: Transport) {
         );
     }
 }
-
-pub fn shutdown() {
-    QUEUE.with(|q| {
-        if let Some(q) = q.take() {
-            q.shutdown();
-        }
-    });
-}

@@ -642,13 +642,12 @@ pub fn add(t: Transport) {
     }
 }
 
-/// Reset the device so the OS driver finds it fresh.
-pub fn shutdown() {
+/// Show whatever is still held back and give the display up, before the device goes to the OS: the
+/// host keeps the last frame until the OS's driver draws.
+pub fn last_frame() {
     GPU.with(|g| {
         if let Some(mut g) = g.take() {
-            // The OS driver resets the device but the host keeps the last frame until then.
             g.show();
-            g.queue.shutdown();
             // Freeing them would change the memory map inside an ExitBootServices
             // notification; they are boot-services data, which the OS takes back anyway.
             g.fb.map(mem::Pages::leak);

@@ -416,11 +416,3 @@ fn a_device_completing_the_same_buffer_twice_is_malformed() {
         Err(Error::Malformed(Malformed::Id(0)))
     );
 }
-
-#[test]
-fn shutdown_resets_and_consumes() {
-    let mut dev = Fake::new(4, Answer::Complete);
-    let q = Queue::new(0, dev.layout);
-    assert!(q.shutdown(&mut dev));
-    assert_eq!(dev.resets, 1);
-}

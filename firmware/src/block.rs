@@ -290,18 +290,11 @@ pub fn install(k: Key) -> Result<(), AddError> {
     Ok(())
 }
 
-/// Add and install a virtio disk; None, with the disk reset, for a block size or capacity the
-/// table refuses.
-pub fn add_virtio(mut blk: VirtioBlk) -> Option<Key> {
+/// Add and install a virtio disk; None for a block size or capacity the table refuses.
+pub fn add_virtio(blk: VirtioBlk) -> Option<Key> {
     let (bs, sectors, ro) = (blk.block_size, blk.sectors, blk.read_only);
-    if cardea_blockdev::check_disk(bs, sectors).is_err() {
-        blk.shutdown();
-        return None;
-    }
-    let Ok(path) = DevicePath::virtio_mmio(blk.base()) else {
-        blk.shutdown();
-        return None;
-    };
+    cardea_blockdev::check_disk(bs, sectors).ok()?;
+    let path = DevicePath::virtio_mmio(blk.base()).ok()?;
     let k = DEVICES
         .with(|d| d.add_disk(blk, bs, sectors, ro, Interfaces::new(path)))
         .ok()?;
@@ -312,9 +305,4 @@ pub fn add_virtio(mut blk: VirtioBlk) -> Option<Key> {
 /// The device installed on `h`.
 pub fn by_handle(h: Handle) -> Option<Key> {
     DEVICES.with(|d| d.keys().find(|&k| d.payload(k).handle == h))
-}
-
-/// Reset every virtio disk: the OS must find them as a fresh driver would.
-pub fn shutdown() {
-    DEVICES.with(|d| d.disks_mut().for_each(VirtioBlk::shutdown));
 }
