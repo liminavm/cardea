@@ -1710,4 +1710,152 @@ mod two_stores {
         let ram = s.query_info(BS_RT, BOOT).unwrap();
         assert!(nv.maximum_variable_storage_size > ram.maximum_variable_storage_size);
     }
+
+    /// The variables only the firmware writes (edk2's VarCheckUefiLib, plus the two modes of UEFI
+    /// 2.10 §32.3 it has no entry for).
+    const FIRMWARES: [&str; 11] = [
+        "SecureBoot",
+        "SetupMode",
+        "AuditMode",
+        "DeployedMode",
+        "SignatureSupport",
+        "VendorKeys",
+        "PKDefault",
+        "KEKDefault",
+        "dbDefault",
+        "dbxDefault",
+        "dbtDefault",
+    ];
+
+    #[test]
+    fn a_caller_cannot_write_or_delete_what_the_firmware_says() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        for n in FIRMWARES {
+            let n = u(n);
+            for phase in [BOOT, RT] {
+                for (attrs, data) in [
+                    (0, &b""[..]),
+                    (BS_RT, b""),
+                    (BS_RT, b"\x01"),
+                    (NV_BS_RT, b"\x01"),
+                ] {
+                    assert_eq!(
+                        s.set(&n, &EFI_GLOBAL_VARIABLE, attrs, data, phase),
+                        Err(Status::WriteProtected)
+                    );
+                }
+            }
+            // The firmware's own writes do not pass the policy.
+            s.set_own(&n, &EFI_GLOBAL_VARIABLE, BS_RT, b"\x00", BOOT)
+                .unwrap();
+            assert_eq!(
+                s.set(&n, &EFI_GLOBAL_VARIABLE, 0, b"", BOOT),
+                Err(Status::WriteProtected)
+            );
+            assert_eq!(
+                s.get(&n, &EFI_GLOBAL_VARIABLE, None, RT),
+                Ok((BS_RT, 1)),
+                "still what the firmware wrote"
+            );
+            // The same name under another vendor is anyone's.
+            s.set(&n, &VENDOR, NV_BS_RT, b"\x01", BOOT).unwrap();
+        }
+        // The rest of what the firmware publishes is the caller's to change.
+        for n in ["PlatformLang", "Timeout", "OsIndications"] {
+            s.set(&u(n), &EFI_GLOBAL_VARIABLE, NV_BS_RT, b"\x01\x00", BOOT)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_key_variable_without_its_signature_is_refused() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut s = stores(&mut a, &mut b);
+        for (n, g) in [
+            ("PK", EFI_GLOBAL_VARIABLE),
+            ("KEK", EFI_GLOBAL_VARIABLE),
+            ("db", EFI_IMAGE_SECURITY_DATABASE),
+            ("dbx", EFI_IMAGE_SECURITY_DATABASE),
+            ("dbt", EFI_IMAGE_SECURITY_DATABASE),
+        ] {
+            let n = u(n);
+            for (attrs, data) in [
+                (NV_BS_RT, &b"key"[..]),
+                (BS_RT, b"key"),
+                (NV_BS_RT | EFI_VARIABLE_APPEND_WRITE, b"key"),
+                (NV_BS_RT | EFI_VARIABLE_APPEND_WRITE, b""),
+            ] {
+                for phase in [BOOT, RT] {
+                    assert_eq!(
+                        s.set(&n, &g, attrs, data, phase),
+                        Err(Status::InvalidParameter)
+                    );
+                }
+            }
+            // With the attribute it is an authenticated write, which nothing here can check.
+            assert_eq!(
+                s.set(
+                    &n,
+                    &g,
+                    NV_BS_RT | EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS,
+                    b"key",
+                    BOOT
+                ),
+                Err(Status::Unsupported)
+            );
+            // One an earlier firmware let in can still be deleted.
+            s.set_own(&n, &g, NV_BS_RT, b"key", BOOT).unwrap();
+            s.set(&n, &g, NV_BS_RT, b"", RT).unwrap();
+            assert_eq!(s.get(&n, &g, None, BOOT), Err(Status::NotFound));
+        }
+    }
+
+    #[test]
+    fn a_stored_record_does_not_speak_for_the_firmware() {
+        let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+        let mut nv =
+            VarStore::format(&mut a, HeaderFormat::Authenticated, Volatility::NonVolatile).unwrap();
+        let write = Request::write(Attributes::NV_BS_RT);
+        for n in FIRMWARES {
+            nv.set(&u(n), &EFI_GLOBAL_VARIABLE, write, b"\x01", BOOT)
+                .unwrap();
+        }
+        nv.set(
+            &u("BootOrder"),
+            &EFI_GLOBAL_VARIABLE,
+            write,
+            b"\x01\x00",
+            BOOT,
+        )
+        .unwrap();
+        // One written through a signature check speaks for the firmware no more than the rest.
+        let r = nv
+            .find(&u("SecureBoot"), &EFI_GLOBAL_VARIABLE, BOOT, true)
+            .unwrap();
+        nv.buf[r.offset + 4] |= EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS as u8;
+        let volatile =
+            VarStore::format(&mut b, HeaderFormat::Authenticated, Volatility::Volatile).unwrap();
+        let mut s = Stores::new(nv, volatile);
+        for n in FIRMWARES {
+            assert_eq!(
+                s.get(&u(n), &EFI_GLOBAL_VARIABLE, None, BOOT),
+                Err(Status::NotFound),
+                "{n}"
+            );
+        }
+        assert!(
+            s.get(&u("BootOrder"), &EFI_GLOBAL_VARIABLE, None, BOOT)
+                .is_ok()
+        );
+        // So the firmware can publish its own.
+        s.set_own(&u("SecureBoot"), &EFI_GLOBAL_VARIABLE, BS_RT, b"\x00", BOOT)
+            .unwrap();
+        let mut out = [0xffu8];
+        assert_eq!(
+            s.get(&u("SecureBoot"), &EFI_GLOBAL_VARIABLE, Some(&mut out), RT),
+            Ok((BS_RT, 1))
+        );
+        assert_eq!(out, [0]);
+    }
 }

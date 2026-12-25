@@ -39,6 +39,27 @@ WITNESS_TIMEOUT = 1800
 # (name, file, what to replace, what with, witness)
 SABOTAGES = [
     (
+        'a caller may write what the firmware says about Secure Boot',
+        'crates/varstore/src/stores.rs',
+        '        policy::check(name, guid, attributes, data.len())?;\n',
+        '',
+        'hostile:the_secure_boot_state_is_the_firmwares',
+    ),
+    (
+        'a key variable may be written without its signature',
+        'crates/varstore/src/policy.rs',
+        '    if !delete && KEYS',
+        '    if false && !delete && KEYS',
+        'cardea-varstore:a_key_variable_without_its_signature_is_refused',
+    ),
+    (
+        'a record from an earlier boot may speak for the firmware',
+        'crates/varstore/src/stores.rs',
+        '            nv.remove(&units[..n], &EFI_GLOBAL_VARIABLE);\n',
+        '            let _ = n;\n',
+        'cardea-varstore:a_stored_record_does_not_speak_for_the_firmware',
+    ),
+    (
         'a driver may take a device nobody resets for the OS',
         'firmware/src/virtio/mod.rs',
         '                    || t.devices.try_push(*self).is_ok())\n',

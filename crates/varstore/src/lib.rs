@@ -31,6 +31,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod load_option;
+mod policy;
 mod stores;
 
 pub use stores::Stores;
@@ -58,6 +59,13 @@ pub const EFI_GLOBAL_VARIABLE: Guid = guid(
     0x93ca,
     0x11d2,
     [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c],
+);
+/// `EFI_IMAGE_SECURITY_DATABASE_GUID`: db, dbx, dbt.
+pub const EFI_IMAGE_SECURITY_DATABASE: Guid = guid(
+    0xd719b2cb,
+    0x3d3a,
+    0x4596,
+    [0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f],
 );
 /// `gEfiAuthenticatedVariableGuid`, the signature of a store of authenticated headers.
 pub const AUTHENTICATED_VARIABLE_STORE_SIGNATURE: Guid = guid(
@@ -1145,6 +1153,16 @@ impl<'a> VarStore<'a> {
         }
         let keep = append.then_some(existing);
         self.write(name, guid, stored, keep, data)
+    }
+
+    /// Deletes a variable whatever its attributes, on the firmware's own authority. Whether there
+    /// was one.
+    pub(crate) fn remove(&mut self, name: &[u16], guid: &Guid) -> bool {
+        let Some(r) = self.find(name, guid, Phase::BootServices, true) else {
+            return false;
+        };
+        self.retire(&r, None);
+        true
     }
 
     /// Marks every copy of `r`'s variable other than `keep` deleted, `r` itself last so an

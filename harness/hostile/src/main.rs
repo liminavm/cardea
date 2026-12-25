@@ -1381,12 +1381,53 @@ const CASES: &[(&str, Case)] = &[
         the_memory_attributes_table_describes_runtime_memory,
     ),
     ("runtime_services_keep_x18", runtime_services_keep_x18),
+    (
+        "the_secure_boot_state_is_the_firmwares",
+        the_secure_boot_state_is_the_firmwares,
+    ),
     // Last: a firmware that dies here leaves the cases before it reported.
     (
         "a_scribbled_console_mode_is_survived",
         a_scribbled_console_mode_is_survived,
     ),
 ];
+
+/// What the firmware says about Secure Boot, and measures into PCR 7, is not a caller's to change:
+/// SecureBoot cannot be deleted, nor made non-volatile to outlive the boot, and a platform key
+/// without its signature is no key.
+fn the_secure_boot_state_is_the_firmwares() -> Result<(), &'static str> {
+    const NV_BS_RT: u32 = efi::VARIABLE_NON_VOLATILE | BS_RT;
+    const BS_RT: u32 = efi::VARIABLE_BOOTSERVICE_ACCESS | efi::VARIABLE_RUNTIME_ACCESS;
+    // SAFETY: the firmware's runtime services table.
+    let rt = unsafe { &*st().runtime_services };
+    let mut guid = efi::GLOBAL_VARIABLE;
+    let mut one = [1u8];
+    let mut set = |name: &mut [u16; 32], attributes: u32, len: usize| {
+        // SAFETY: a NUL-terminated name, a GUID and `len` (at most 1) bytes of data.
+        unsafe {
+            (rt.set_variable)(
+                name.as_mut_ptr(),
+                &mut guid,
+                attributes,
+                len,
+                one.as_mut_ptr().cast(),
+            )
+        }
+    };
+    let mut secure_boot = utf16::<32>("SecureBoot");
+    if set(&mut secure_boot, 0, 0) != Status::WRITE_PROTECTED {
+        return Err("SecureBoot can be deleted");
+    }
+    if set(&mut secure_boot, NV_BS_RT, 1) != Status::WRITE_PROTECTED
+        || set(&mut secure_boot, BS_RT, 1) != Status::WRITE_PROTECTED
+    {
+        return Err("SecureBoot can be written");
+    }
+    if set(&mut utf16::<32>("PK"), NV_BS_RT, 1) != Status::INVALID_PARAMETER {
+        return Err("a platform key without a signature is accepted");
+    }
+    Ok(())
+}
 
 /// Call ExitBootServices as an OS loader does: again with a fresh map when a notification changed
 /// it.

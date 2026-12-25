@@ -6,8 +6,10 @@
 //! store first, enumeration walks the volatile store and then the non-volatile one, and a write
 //! that would move a variable between them is refused, as its attributes would no longer match.
 
+use crate::policy;
 use crate::{
-    EFI_VARIABLE_NON_VOLATILE, Guid, Phase, Request, Status, VarStore, Variable, VariableInfo,
+    EFI_GLOBAL_VARIABLE, EFI_VARIABLE_NON_VOLATILE, Guid, Phase, Request, Status, VarStore,
+    Variable, VariableInfo,
 };
 
 pub struct Stores<'a> {
@@ -16,7 +18,19 @@ pub struct Stores<'a> {
 }
 
 impl<'a> Stores<'a> {
-    pub fn new(nv: VarStore<'a>, volatile: VarStore<'a>) -> Self {
+    /// The two stores as the services see them. A non-volatile record under a name that is the
+    /// firmware's is removed first: the firmware says those anew on every boot, and a record left
+    /// by an earlier one would speak for it.
+    pub fn new(mut nv: VarStore<'a>, volatile: VarStore<'a>) -> Self {
+        for name in policy::FIRMWARES {
+            let mut units = [0u16; 32];
+            let mut n = 0;
+            for (o, c) in units.iter_mut().zip(name.encode_utf16()) {
+                *o = c;
+                n += 1;
+            }
+            nv.remove(&units[..n], &EFI_GLOBAL_VARIABLE);
+        }
         Self { nv, volatile }
     }
 
@@ -88,7 +102,8 @@ impl<'a> Stores<'a> {
         Ok((v.guid, v.name.size_with_nul()))
     }
 
-    /// SetVariable, with the caller's attribute word.
+    /// SetVariable, with the caller's attribute word: what the name allows ([`policy`]) is decided
+    /// before the store is looked at.
     pub fn set(
         &mut self,
         name: &[u16],
@@ -98,6 +113,31 @@ impl<'a> Stores<'a> {
         phase: Phase,
     ) -> Result<(), Status> {
         let request = Request::decode(attributes)?;
+        policy::check(name, guid, attributes, data.len())?;
+        self.store(name, guid, request, data, phase)
+    }
+
+    /// The firmware's own write, which the policy does not hold: the variables it keeps callers
+    /// from are the firmware's to publish.
+    pub fn set_own(
+        &mut self,
+        name: &[u16],
+        guid: &Guid,
+        attributes: u32,
+        data: &[u8],
+        phase: Phase,
+    ) -> Result<(), Status> {
+        self.store(name, guid, Request::decode(attributes)?, data, phase)
+    }
+
+    fn store(
+        &mut self,
+        name: &[u16],
+        guid: &Guid,
+        request: Request,
+        data: &[u8],
+        phase: Phase,
+    ) -> Result<(), Status> {
         let deleting = request.attributes.is_none() || (data.is_empty() && !request.append);
         // A variable lives in one store: a delete goes where it is, and a change of volatility
         // is refused, as the variable's attributes must match.

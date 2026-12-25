@@ -64,6 +64,9 @@ is a mismatch.
 
 - **An authenticated variable write is refused as `UNSUPPORTED`.** edk2 would check the payload;
   Cardea has no Secure Boot. *Pinned by* `attribute_rules`.
+- **AuditMode and DeployedMode are read-only to callers**, beside the names edk2's VarCheckUefiLib
+  marks so. The specification lets some modes be left by writing them; Cardea has no such
+  transition. *Pinned by* `a_caller_cannot_write_or_delete_what_the_firmware_says`.
 - **Active PCR banks that Cardea cannot hash are left alone**, with a message on the serial line.
   edk2 would reallocate the banks and reset the machine. *No test* of the choice itself.
 - **The boot manager and the variable reads it makes halt when memory is short**, before the first

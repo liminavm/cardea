@@ -181,12 +181,18 @@ pub fn read16(name: &[u16], guid: &Guid) -> Option<alloc::vec::Vec<u8>> {
     })
 }
 
+/// A variable written by the firmware itself (`Stores::set_own`).
 pub fn write(name: &str, guid: &Guid, attrs: u32, data: &[u8]) -> Result<(), Error> {
     let mut buf = [0u16; 64];
     let Some(n) = units(name, &mut buf) else {
         return Err(Error::InvalidParameter);
     };
-    set(&buf[..n], &guid_bytes(guid), attrs, data)
+    let ph = phase();
+    STORES.with(|s| {
+        s.as_mut()
+            .ok_or(Error::NotFound)?
+            .set_own(&buf[..n], &guid_bytes(guid), attrs, data, ph)
+    })
 }
 
 pub fn delete(name: &str, guid: &Guid) {
