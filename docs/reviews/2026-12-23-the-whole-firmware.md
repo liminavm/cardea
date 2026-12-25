@@ -15,18 +15,18 @@ Process: limina's `docs/reviews/README.md`. The reviewers and verifiers read cod
 | O7 | The firmware design document still describes a different variable store, and the crate list is out of date | mismatch | low | confirmed | fixed in f0cc8f8 and in limina |
 | O8 | Code that production never uses is hidden by a bring-up `allow(dead_code)` | cleanup | low | confirmed | fixed in 761d8ac |
 | A1 | A full TCG event log makes every LoadImage fail; edk2 lets the image load | bug | medium | confirmed | fixed in 8d7f2e1 |
-| A2 | The Secure Boot variables have no policy, so the state recorded in PCR 7 can be forged across boots | mismatch | medium | confirmed | agreed: a name policy in the store, for the names edk2 makes read-only and the key variables |
+| A2 | The Secure Boot variables have no policy, so the state recorded in PCR 7 can be forged across boots | mismatch | medium | confirmed | done in 8648dc1 |
 | A3 | Authenticated variables need signature checks at runtime, where the design allows no heap | design-change | medium | confirmed | agreed as a rule for Secure Boot: the verifier allocates only from a fixed arena of its own in runtime memory, or not at all |
-| A4 | The store format has no room for an atomic commit, and the documents disagree about whether it will | design-change | medium | partly | agreed: two halves within the present 256 KiB; the store is not enlarged |
+| A4 | The store format has no room for an atomic commit, and the documents disagree about whether it will | design-change | medium | partly | done in 7bef70d, within the present 256 KiB: the second half stages a compaction, and the store is always the first |
 | A5 | The VMM's extra kernel arguments are added after everything has been measured | design-change | low | partly | agreed as a rule: the kernel stub measures the appended arguments (PCR 9), the firmware does not; whether they may be added under Secure Boot is decided with it |
-| A6 | Each driver must remember to reset its device for the OS, in its own code and in a central list | design-change | low | confirmed | agreed: the transport owns the reset, after the drivers' last work |
+| A6 | Each driver must remember to reset its device for the OS, in its own code and in a central list | design-change | low | confirmed | done in b96f596 |
 | A7 | A crate-wide `allow(dead_code)` left from bring-up hides unused code and settings nothing varies | cleanup | low | confirmed | fixed in 761d8ac |
 | T1 | Install/UninstallMultipleProtocolInterfaces are not all-or-nothing: a failed uninstall can destroy the handle, and low memory can report success for work not done | bug | medium | confirmed | fixed in d5a56ac |
 | T2 | The memory attributes table is published before it is recorded, so a notification that allocates runtime memory leaves the OS a freed table | bug | low | confirmed | fixed in 3e65416 |
 | T3 | GOP SetMode writes through the caller's `This` without looking it up, the pattern REVIEW.md lists as closed | mismatch | medium | confirmed | fixed in 09a1dd0 |
 | T4 | The boot manager halts the machine when a returned image leaves no memory, and REVIEW.md records only 'before any image runs' | mismatch | low | partly | documented in 3a6b196 |
 | T5 | Deliberate differences from the specification and edk2 are missing from the exceptions list | mismatch | low | partly | documented in 3a6b196 |
-| T6 | The heap keeps serving after ExitBootServices, and 'runtime code never allocates' is only a comment | design-change | low | confirmed | agreed: the allocator refuses once boot services have ended, with a serial line |
+| T6 | The heap keeps serving after ExitBootServices, and 'runtime code never allocates' is only a comment | design-change | low | confirmed | done in ff85260 |
 | T7 | `unsafe` and `static mut` live outside the places CLAUDE.md allows, and the lint does not hold the list | mismatch | low | partly | fixed in a6d7355 |
 | T8 | A crate-wide dead_code allowance hides unused functions, and several documents no longer match the code | cleanup | low | confirmed | fixed in 761d8ac, efa53c0 and f0cc8f8 |
 
