@@ -22,7 +22,6 @@
 
 extern crate alloc;
 
-mod crc32;
 mod el_torito;
 mod gpt;
 mod mbr;
@@ -31,7 +30,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroU64;
 
-pub use crc32::{Crc32, crc32};
+pub use cardea_crc32::{Crc32, crc32};
 
 /// A failed block read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

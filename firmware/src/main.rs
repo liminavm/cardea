@@ -15,7 +15,6 @@ mod bds;
 mod block;
 mod boot;
 mod console;
-mod crc32;
 mod devices;
 mod efi;
 mod exception;
@@ -39,7 +38,7 @@ use core::arch::global_asm;
 
 use r_efi::efi as uefi;
 
-pub use crc32::crc32;
+pub use cardea_crc32::crc32;
 
 /// Verbose firmware diagnostics on the serial console.
 pub const DEBUG: bool = option_env!("CARDEA_DEBUG").is_some();

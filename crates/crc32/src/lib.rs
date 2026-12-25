@@ -5,6 +5,8 @@
 //! `0xFFFF_FFFF` (UEFI 2.10 §4.2 for table headers, §5.3.2 for GPT, and the `CalculateCrc32`
 //! boot service).
 
+#![no_std]
+
 const fn make_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut i = 0;

@@ -29,6 +29,7 @@ boot manager → OS loader → runtime services.
 | `crates/fdt` | The flattened device tree |
 | `crates/time` | `EFI_TIME` and the seconds a real-time clock counts |
 | `crates/bounds` | The bounds checks on what a caller passes the protocol entry points |
+| `crates/crc32` | The CRC-32 of table headers, GPT and the variable store |
 | `crates/fallible` | Allocation that reports failure instead of halting |
 | `harness/hostile` | A UEFI application that calls the firmware's services as a hostile image would |
 | `harness/fat-oom` | The FAT driver under an allocator that refuses the k-th and every later allocation |

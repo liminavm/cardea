@@ -42,6 +42,7 @@ dependencies = [
  "cardea-blockdev",
  "cardea-bootmgr",
  "cardea-bounds",
+ "cardea-crc32",
  "cardea-devpath",
  "cardea-fallible",
  "cardea-fat",
@@ -83,6 +84,10 @@ dependencies = [
 
 [[package]]
 name = "cardea-bounds"
+version = "0.1.0"
+
+[[package]]
+name = "cardea-crc32"
 version = "0.1.0"
 
 [[package]]
@@ -133,6 +138,9 @@ version = "0.1.0"
 [[package]]
 name = "cardea-partition"
 version = "0.1.0"
+dependencies = [
+ "cardea-crc32",
+]
 
 [[package]]
 name = "cardea-pe"
