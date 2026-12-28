@@ -59,6 +59,26 @@ impl Platform for Firmware {
         })
     }
 
+    fn read_only_file_systems(&mut self) -> Vec<Vec<u8>> {
+        let read_only: Vec<_> = block::DEVICES.with(|d| {
+            d.keys()
+                .filter(|k| d.media(*k).read_only)
+                .map(|k| d.payload(k).handle)
+                .collect()
+        });
+        handles::DB.with(|db| {
+            db.with_protocol(&sfs::PROTOCOL_GUID)
+                .filter(|(h, _)| read_only.contains(&handles::handle(*h)))
+                .filter_map(|(h, _)| db.interface(h, &dp::PROTOCOL_GUID))
+                .map(|p| {
+                    // SAFETY: as in `file_systems`: an installed device path interface, kept
+                    // valid by its installer until uninstalled, and copied before anything runs.
+                    unsafe { crate::abi::device_path(p as *const dp::Protocol) }.to_vec()
+                })
+                .collect()
+        })
+    }
+
     fn launch(&mut self, path: &DevicePath, options: &[u8], description: &str) -> bool {
         launch(path, options, description) == Status::SUCCESS
     }
@@ -100,7 +120,7 @@ pub fn boot() -> ! {
     // Measured once the variables exist, so PCR 7 describes what the OS reads back.
     tcg::secure_boot_policy();
     loop {
-        bootmgr::run(&mut fw);
+        bootmgr::run(&mut fw, crate::machine().boot_disc);
         console::reveal("no bootable device");
         console::print("\r\nCardea: no bootable device found. Press any key to try again.\r\n");
         console::wait_key();

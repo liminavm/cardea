@@ -3,7 +3,8 @@
 
 //! The boot manager's policy (UEFI 2.10 §3): which option boots, from which paths, in what
 //! order. BootNext first, then BootOrder, then the removable-media default path
-//! `\EFI\BOOT\BOOTAA64.EFI` on every file system.
+//! `\EFI\BOOT\BOOTAA64.EFI` on every file system. A platform that asks for the disc this boot
+//! has the default path on read-only media tried before the three.
 //!
 //! Options written by an edk2 firmware keep working: short-form paths (starting at a hard-drive
 //! or file node) are expanded as edk2's BmExpandPartitionDevicePath and BmExpandMediaDevicePath
@@ -58,6 +59,8 @@ pub trait Platform {
     fn block_devices(&mut self) -> Vec<Vec<u8>>;
     /// The device path of every file system.
     fn file_systems(&mut self) -> Vec<Vec<u8>>;
+    /// The device path of every file system on media that cannot be written: a disc in a drive.
+    fn read_only_file_systems(&mut self) -> Vec<Vec<u8>>;
     /// Load and start the image at `path` with `options`. Whether it started and returned
     /// success; returns only if it did not take over the machine.
     fn launch(&mut self, path: &DevicePath, options: &[u8], description: &str) -> bool;
@@ -264,10 +267,24 @@ pub fn try_option(p: &mut impl Platform, number: u16) -> bool {
 /// One pass: BootNext (removed before it is tried, so a failing one is not tried again), then
 /// every BootOrder option, then the default loader on each file system until one succeeds.
 ///
+/// With `disc_first`, the platform's request for this boot, the default loader of each file
+/// system on read-only media is tried before all of that, and the variables are left for the
+/// boot that follows: an installed system's options otherwise always win over a disc, which
+/// only the last step reaches.
+///
 /// An option whose image returns, even with success, does not end the pass: with no boot
 /// manager menu to fall back to, the next option is tried, as edk2's BootBootOptions does
 /// without one (UEFI 2.10 §3.1.2 has the menu take over only where there is one).
-pub fn run(p: &mut impl Platform) {
+pub fn run(p: &mut impl Platform, disc_first: bool) {
+    if disc_first {
+        for fs in p.read_only_file_systems() {
+            if let Some(path) = default_loader_on(&fs)
+                && p.launch(&path, &[], "the disc's loader")
+            {
+                break;
+            }
+        }
+    }
     if let Some(next) = p.read("BootNext") {
         p.delete("BootNext");
         if let Some(n) = boot_next(&next) {
