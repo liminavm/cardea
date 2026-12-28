@@ -558,6 +558,20 @@ SABOTAGES = [
         'cardea-bootmgr:boot_next_goes_first_and_is_removed_before_it_runs',
     ),
     (
+        'a disc the platform asked for may wait behind the boot options',
+        'crates/bootmgr/src/lib.rs',
+        '    if disc_first {\n        for fs in p.read_only_file_systems() {',
+        '    if false {\n        for fs in p.read_only_file_systems() {',
+        'cardea-bootmgr:a_disc_asked_for_is_tried_before_every_option_and_they_are_kept',
+    ),
+    (
+        'a disc nobody asked for may boot ahead of the installed system',
+        'crates/bootmgr/src/lib.rs',
+        '    if disc_first {\n        for fs in p.read_only_file_systems() {',
+        '    {\n        for fs in p.read_only_file_systems() {',
+        'cardea-bootmgr:a_disc_nobody_asked_for_waits_its_turn',
+    ),
+    (
         'an inactive boot option may run',
         'crates/bootmgr/src/lib.rs',
         '        if !lo.is_active() {\n            return Err(Skip::Inactive);\n        }\n',

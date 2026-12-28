@@ -25,6 +25,7 @@ struct Fake {
     vars: BTreeMap<String, (u32, Vec<u8>)>,
     blocks: Vec<Vec<u8>>,
     fss: Vec<Vec<u8>>,
+    discs: Vec<Vec<u8>>,
     boots: Vec<Vec<u8>>,
     unwritable: Vec<&'static str>,
     launched: Vec<(Vec<u8>, Vec<u8>, String)>,
@@ -58,6 +59,10 @@ impl Platform for Fake {
 
     fn file_systems(&mut self) -> Vec<Vec<u8>> {
         self.fss.clone()
+    }
+
+    fn read_only_file_systems(&mut self) -> Vec<Vec<u8>> {
+        self.discs.clone()
     }
 
     fn launch(&mut self, path: &DevicePath, options: &[u8], description: &str) -> bool {
@@ -122,7 +127,7 @@ fn boot_next_goes_first_and_is_removed_before_it_runs() {
         let o = option(LOAD_OPTION_ACTIVE, d, shim.as_bytes(), b"");
         f.vars.insert(option_name(n), (NV_BS_RT, o));
     }
-    run(&mut f);
+    run(&mut f, false);
     assert_eq!(names(&f.launched), ["Once", "Fedora"]);
     let deleted = f.log.iter().position(|l| l == "delete BootNext").unwrap();
     let ran = f.log.iter().position(|l| l == "launch Once").unwrap();
@@ -142,7 +147,7 @@ fn every_option_in_boot_order_is_tried_and_boot_current_names_it() {
     }
     // An image that returns success does not end the pass: there is no menu to go to.
     f.boots.push(path.as_bytes().to_vec());
-    run(&mut f);
+    run(&mut f, false);
     assert_eq!(names(&f.launched), ["three", "one", "two"]);
     assert_eq!(
         f.launched[1].1,
@@ -172,7 +177,7 @@ fn options_the_boot_manager_must_not_run_are_skipped() {
     f.vars
         .insert(option_name(3), (NV_BS_RT, vec![1, 0, 0, 0, 9]));
     // Option 4 does not exist.
-    run(&mut f);
+    run(&mut f, false);
     assert!(f.launched.is_empty());
     assert!(
         f.log
@@ -297,12 +302,63 @@ fn without_options_each_file_systems_default_loader_runs_until_one_boots() {
     };
     f.boots
         .push(default_loader_on(&f.fss[1]).unwrap().into_bytes());
-    run(&mut f);
+    run(&mut f, false);
     assert_eq!(f.launched.len(), 2);
     assert_eq!(
         f.launched[1].0,
         default_loader_on(&f.fss[1]).unwrap().into_bytes()
     );
+}
+
+/// An installed system with a disc in the drive, and a one-time option set.
+fn installed_with_a_disc() -> Fake {
+    let shim = partition(0xa00_0000, 1, 7)
+        .file(&utf16("\\EFI\\fedora\\shimaa64.efi"))
+        .unwrap();
+    let disc = partition(0xa00_0400, 2, 9).into_bytes();
+    let mut f = Fake {
+        fss: vec![partition(0xa00_0000, 1, 7).into_bytes(), disc.clone()],
+        discs: vec![disc],
+        ..Fake::default()
+    };
+    f.vars
+        .insert("BootNext".into(), (NV_BS_RT, boot_order(&[1])));
+    f.vars
+        .insert("BootOrder".into(), (NV_BS_RT, boot_order(&[1])));
+    let o = option(LOAD_OPTION_ACTIVE, "Fedora", shim.as_bytes(), b"");
+    f.vars.insert(option_name(1), (NV_BS_RT, o));
+    f
+}
+
+#[test]
+fn a_disc_asked_for_is_tried_before_every_option_and_they_are_kept() {
+    let mut f = installed_with_a_disc();
+    run(&mut f, true);
+    assert_eq!(
+        f.launched[0].0,
+        default_loader_on(&f.discs[0]).unwrap().into_bytes()
+    );
+    assert_eq!(f.launched[0].2, "the disc's loader");
+    let disc = f
+        .log
+        .iter()
+        .position(|l| l == "launch the disc's loader")
+        .unwrap();
+    let next = f.log.iter().position(|l| l == "delete BootNext").unwrap();
+    assert!(
+        disc < next,
+        "the one-time option is untouched while the disc runs"
+    );
+    // A disc that did not take the machine over leaves the boot as it would have been.
+    assert_eq!(names(&f.launched)[1..3], ["Fedora", "Fedora"]);
+}
+
+#[test]
+fn a_disc_nobody_asked_for_waits_its_turn() {
+    let mut f = installed_with_a_disc();
+    run(&mut f, false);
+    assert_eq!(names(&f.launched)[..2], ["Fedora", "Fedora"]);
+    assert!(!names(&f.launched).contains(&"the disc's loader"));
 }
 
 #[test]
