@@ -15,6 +15,7 @@
 //!   `fonts/LICENSE-spleen`, the BDF source in `fonts/`, the converter in `tools/bdf2rs.py`).
 //! - [`bmp`]: BMP parsing/decoding and the boot logo's placement; the raw file stays
 //!   available for the ACPI BGRT table.
+//! - [`notice`]: the message a boot that crashed leaves on the display.
 //! - [`quiet`]: quiet boot, the logo kept on the display while loaders print.
 
 #![no_std]
@@ -25,9 +26,11 @@ pub mod bmp;
 pub mod console;
 pub mod font;
 pub mod framebuffer;
+pub mod notice;
 pub mod quiet;
 
 pub use bmp::{Bmp, BmpError, draw_bmp, draw_logo, logo_position};
 pub use console::{ConsoleError, ModeState, Output, TextConsole, TextMode};
 pub use framebuffer::{Coalescer, Damage, Framebuffer, LinearFramebuffer, Pixel, Rect};
+pub use notice::Notice;
 pub use quiet::{QuietBoot, TextGrid};

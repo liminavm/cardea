@@ -684,6 +684,13 @@ SABOTAGES = [
         'cardea-gfx:reads_with_long_pauses_between_them_never_reveal',
     ),
     (
+        'a crash notice may draw text past the edge of a small display',
+        'crates/gfx/src/notice.rs',
+        'let text = &line.text[..line.len.min(columns)];',
+        'let text = &line.text[..line.len];',
+        'cardea-gfx:a_display_too_small_for_the_text_shows_what_fits',
+    ),
+    (
         'a short burst of keyboard reads reveals the quiet boot',
         'crates/gfx/src/quiet.rs',
         '        now - start >= READING_US && self.reveal()',

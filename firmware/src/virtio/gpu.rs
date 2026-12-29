@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
-use cardea_gfx::{Coalescer, Pixel, Rect as Area};
+use cardea_gfx::{Coalescer, LinearFramebuffer, Notice, Pixel, Rect as Area};
 use r_efi::efi::{self, Handle, Status};
 use r_efi::protocols::{device_path as dp, graphics_output as gop};
 
@@ -383,6 +383,22 @@ pub fn loader_drew() -> bool {
 /// Run `f` on the display, if there is one.
 pub fn with_display<R>(f: impl FnOnce(&mut Gpu) -> R) -> Option<R> {
     GPU.with(|g| g.as_mut().filter(|g| g.fb.is_some()).map(f))
+}
+
+/// Clear the display and show `notice` on it, at once: for the exception report, so nothing when
+/// the exception interrupted the driver itself, or when the display is the OS's already.
+pub fn show_notice(notice: &Notice) {
+    GPU.try_with(|g| {
+        let Some(g) = g.as_mut().filter(|g| g.fb.is_some()) else {
+            return;
+        };
+        let (w, h) = (g.width, g.height);
+        if let Ok(mut fb) = LinearFramebuffer::new(g.pixels(), w, h, w as usize) {
+            notice.draw(&mut fb);
+        }
+        g.damage(0, 0, w, h);
+        g.show();
+    });
 }
 
 /// What QueryMode and the mode structure say about a `width`×`height` mode: Blt-only.

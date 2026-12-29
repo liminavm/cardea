@@ -56,7 +56,8 @@ The boot is quiet: loaders' text goes to the serial line, and the display keeps 
 person is needed. The text is shown, from then on and with what was printed while quiet, when a
 keystroke reaches a loader, when a loader keeps reading the keyboard for half a second (a menu, a
 prompt), or when the firmware finds nothing to boot. A loader that draws its own screen (GRUB's
-graphical menu) keeps it.
+graphical menu) keeps it. When a loader or the firmware takes an exception, the display says so and
+names the file the loader was started from; the registers are on the serial line.
 
 ## The machine contract
 

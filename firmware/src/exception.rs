@@ -7,8 +7,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::{at_el2, read_sysreg};
 use crate::println;
+use crate::virtio::gpu;
+use cardea_gfx::Notice;
 
-/// The report has started on naming the image.
+/// The report has started on what reads the firmware's state: the image's name, the display.
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 
 const KINDS: [&str; 4] = ["synchronous", "IRQ", "FIQ", "SError"];
@@ -58,6 +60,28 @@ extern "C" fn cardea_exception(kind: u64, regs: *const u64) -> ! {
     // Last, and once: the image may have scribbled on what this reads, and fault again.
     if !DESCRIBED.swap(true, Ordering::Relaxed) {
         crate::efi::image::describe_address(elr);
+        show(elr);
     }
     crate::halt()
+}
+
+/// Say on the display that the boot stopped, and whose code stopped it: the report above is on
+/// the serial line, which the person at the screen does not see.
+fn show(elr: u64) {
+    let (start, end) = crate::image_range();
+    let mut n = Notice::new();
+    n.line(format_args!("This machine could not start."));
+    n.line(format_args!(""));
+    if (start..end).contains(&elr) {
+        n.line(format_args!("The firmware crashed."));
+    } else {
+        n.line(format_args!("The boot loader crashed."));
+    }
+    crate::efi::image::with_running_file(|file| {
+        n.line(format_args!("It was started from {file}"));
+    });
+    n.line(format_args!(""));
+    n.line(format_args!("It stopped at address {elr:#x}."));
+    n.line(format_args!("The serial console has the full report."));
+    gpu::show_notice(&n);
 }

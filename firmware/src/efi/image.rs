@@ -163,6 +163,19 @@ pub fn describe_address(addr: u64) {
     }
 }
 
+/// Run `f` on the file the innermost running image was loaded from, for exception reports: like
+/// [`describe_address`] it needs no memory, and does nothing when the lists are in use.
+pub fn with_running_file(f: impl FnOnce(devpath::FilePathText<'_>)) {
+    let Some(handle) = RUNNING.try_with(|r| r.last().copied()).flatten() else {
+        return;
+    };
+    let path = IMAGES.try_with(|v| v.iter().find(|i| i.handle == handle).map(|i| i.path));
+    if let Some(path) = path.flatten().filter(|p| !p.is_null()) {
+        // SAFETY: the path `load` built and leaked for this image, kept until it is unloaded.
+        f(devpath::file_path_text(unsafe { abi::device_path(path) }));
+    }
+}
+
 /// Read an image from the file system a device path names.
 fn read_from_path(path: &[u8]) -> Result<(Vec<u8>, Handle, usize), Status> {
     let (dev, n) =
