@@ -521,14 +521,14 @@ pub fn parse_log(log: &[u8]) -> Result<(SpecId, Events<'_>), ParseError> {
         algorithms: [(0, 0); 8],
         algorithm_count: n,
     };
-    for i in 0..n {
+    for (i, slot) in spec.algorithms.iter_mut().enumerate().take(n) {
         let id = le16(data, 28 + 4 * i).ok_or(ParseError::BadSpecId)?;
         let size = le16(data, 30 + 4 * i).ok_or(ParseError::BadSpecId)?;
         let known = HashAlg::from_id(id).map(|a| a.digest_size() as u16);
         if known.is_some_and(|k| k != size) || (id == TPM_ALG_SM3_256 && size != 32) {
             return Err(ParseError::BadSpecId);
         }
-        spec.algorithms[i] = (id, size);
+        *slot = (id, size);
     }
     let vendor = usize::from(data[28 + 4 * n]);
     if data.len() != 28 + 4 * n + 1 + vendor {
